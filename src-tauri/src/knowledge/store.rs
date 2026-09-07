@@ -1973,6 +1973,10 @@ pub fn create_handoff(
 
 /// Split a document just after its first H1 so a section can be prepended
 /// without displacing the title.
+///
+/// A writing rule — an HTML comment directly under the H1, blank lines
+/// allowed — stays in the head too, so the prepended section lands below it
+/// instead of pushing it under the newest entry where nobody reads it.
 fn split_after_h1(text: &str) -> (String, String) {
     let mut lines = text.split('\n');
     let mut head = String::new();
@@ -1986,7 +1990,17 @@ fn split_after_h1(text: &str) -> (String, String) {
     if head.is_empty() {
         return (String::new(), text.to_string());
     }
-    let rest: Vec<&str> = lines.collect();
+    let mut rest: Vec<&str> = lines.collect();
+    if let Some(first) = rest.iter().position(|l| !l.trim().is_empty()) {
+        if rest[first].trim_start().starts_with("<!--") {
+            if let Some(close) = rest[first..].iter().position(|l| l.contains("-->")) {
+                for line in rest.drain(..=first + close) {
+                    head.push_str(line);
+                    head.push('\n');
+                }
+            }
+        }
+    }
     (head, rest.join("\n"))
 }
 
@@ -2105,7 +2119,7 @@ fn parse_list(raw: &str) -> Vec<String> {
 fn all_tasks(conn: &Connection) -> Result<Vec<Task>, String> {
     let mut stmt = conn
         .prepare_cached(
-            "SELECT id,title,detail,status,assignee,created_at,created_by,updated_at,updated_by \
+            "SELECT id,title,detail,status,assignee,created_at,created_by,updated_at,updated_by,revision \
              FROM tasks ORDER BY created_at",
         )
         .map_err(|e| format!("all_tasks: {e}"))?;
@@ -2121,6 +2135,7 @@ fn all_tasks(conn: &Connection) -> Result<Vec<Task>, String> {
                 created_by: r.get(6)?,
                 updated_at: r.get(7)?,
                 updated_by: r.get(8)?,
+                revision: r.get(9)?,
             })
         })
         .map_err(|e| format!("all_tasks: {e}"))?;
@@ -2130,10 +2145,10 @@ fn all_tasks(conn: &Connection) -> Result<Vec<Task>, String> {
 
 pub fn list_tasks(conn: &Connection, include_done: bool) -> Result<Vec<Task>, String> {
     let sql = if include_done {
-        "SELECT id,title,detail,status,assignee,created_at,created_by,updated_at,updated_by \
+        "SELECT id,title,detail,status,assignee,created_at,created_by,updated_at,updated_by,revision \
          FROM tasks WHERE status!='archived' ORDER BY created_at"
     } else {
-        "SELECT id,title,detail,status,assignee,created_at,created_by,updated_at,updated_by \
+        "SELECT id,title,detail,status,assignee,created_at,created_by,updated_at,updated_by,revision \
          FROM tasks WHERE status IN ('open','in-progress') ORDER BY created_at"
     };
     let mut stmt = conn.prepare_cached(sql).map_err(|e| format!("list_tasks: {e}"))?;
@@ -2149,6 +2164,7 @@ pub fn list_tasks(conn: &Connection, include_done: bool) -> Result<Vec<Task>, St
                 created_by: r.get(6)?,
                 updated_at: r.get(7)?,
                 updated_by: r.get(8)?,
+                revision: r.get(9)?,
             })
         })
         .map_err(|e| format!("list_tasks: {e}"))?;
@@ -2174,6 +2190,7 @@ pub fn create_task(
         assignee: None,
         created_at: now,
         created_by: actor.byline(),
+        revision: 1,
         updated_at: now,
         updated_by: actor.byline(),
     };
@@ -2187,7 +2204,7 @@ pub fn create_task(
 fn insert_task_row(conn: &Connection, task: &Task) -> Result<(), String> {
     conn.prepare_cached(
         "INSERT INTO tasks(id,title,detail,status,assignee,created_at,created_by,updated_at,\
-                           updated_by) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                           updated_by,revision) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
     )
     .and_then(|mut s| {
         s.execute(params![
@@ -2199,46 +2216,74 @@ fn insert_task_row(conn: &Connection, task: &Task) -> Result<(), String> {
             task.created_at,
             task.created_by,
             task.updated_at,
-            task.updated_by
+            task.updated_by,
+            task.revision
         ])
     })
     .map(|_| ())
     .map_err(|e| format!("insert task: {e}"))
 }
 
+/// Change a task, stating the revision the caller read.
+///
+/// The revision check and the write are ONE statement: `WHERE revision=?base`
+/// plus `revision=revision+1`, so two writers racing on the same base cannot
+/// both win. A stale base is an answer, not an error — the current task comes
+/// back with `status: conflict` so the caller can rebase without another
+/// round trip. Only a missing task is an `Err`.
 pub fn update_task(
     inner: &mut Inner,
     id: &str,
+    base_revision: i64,
     status: Option<String>,
     title: Option<String>,
     detail: Option<String>,
     assignee: Option<String>,
     actor: &Actor,
-) -> Result<Task, String> {
+) -> Result<TaskCommit, String> {
     let now = now_ms();
     let changed = inner
         .conn
         .prepare_cached(
             "UPDATE tasks SET status=COALESCE(?2,status), title=COALESCE(?3,title), \
                               detail=COALESCE(?4,detail), assignee=COALESCE(?5,assignee), \
-                              updated_at=?6, updated_by=?7 WHERE id=?1",
+                              updated_at=?6, updated_by=?7, revision=revision+1 \
+             WHERE id=?1 AND revision=?8",
         )
         .and_then(|mut s| {
-            s.execute(params![id, status, title, detail, assignee, now, actor.byline()])
+            s.execute(params![
+                id,
+                status,
+                title,
+                detail,
+                assignee,
+                now,
+                actor.byline(),
+                base_revision
+            ])
         })
         .map_err(|e| format!("update task: {e}"))?;
     if changed == 0 {
-        return Err(format!("task {id} not found"));
+        // Not-found and stale are told apart by reading the row: a missing
+        // task is an error, a task that moved on is the conflict answer.
+        let current = get_task(&inner.conn, id)?;
+        return Ok(TaskCommit {
+            status: STATUS_CONFLICT.into(),
+            task: current,
+        });
     }
     record_event(inner, EV_TASK_UPDATED, Some(id), actor, "task updated")?;
     regenerate_tasks_doc(inner, actor)?;
     super::events::record(inner, EV_TASK_UPDATED, Some(id), actor);
-    get_task(&inner.conn, id)
+    Ok(TaskCommit {
+        status: STATUS_OK.into(),
+        task: get_task(&inner.conn, id)?,
+    })
 }
 
 pub fn get_task(conn: &Connection, id: &str) -> Result<Task, String> {
     conn.prepare_cached(
-        "SELECT id,title,detail,status,assignee,created_at,created_by,updated_at,updated_by \
+        "SELECT id,title,detail,status,assignee,created_at,created_by,updated_at,updated_by,revision \
          FROM tasks WHERE id=?1",
     )
     .and_then(|mut s| {
@@ -2253,6 +2298,7 @@ pub fn get_task(conn: &Connection, id: &str) -> Result<Task, String> {
                 created_by: r.get(6)?,
                 updated_at: r.get(7)?,
                 updated_by: r.get(8)?,
+                revision: r.get(9)?,
             })
         })
     })
@@ -2404,7 +2450,8 @@ pub fn import_task_lines(inner: &mut Inner, text: &str, actor: &Actor) -> Result
                     inner
                         .conn
                         .prepare_cached(
-                            "UPDATE tasks SET status=?2, updated_at=?3, updated_by=?4 WHERE id=?1",
+                            "UPDATE tasks SET status=?2, updated_at=?3, updated_by=?4, \
+                             revision=revision+1 WHERE id=?1",
                         )
                         .and_then(|mut s| {
                             s.execute(params![task.id, want, now, actor.byline()])
@@ -2420,6 +2467,7 @@ pub fn import_task_lines(inner: &mut Inner, text: &str, actor: &Actor) -> Result
                     detail: None,
                     status: if line.done { "done".into() } else { "open".into() },
                     assignee: None,
+                    revision: 1,
                     created_at: now,
                     created_by: actor.byline(),
                     updated_at: now,
@@ -2893,7 +2941,7 @@ mod tests {
         assert!(body.contains(TASKS_BEGIN) && body.contains(TASKS_END));
         assert!(body.contains(&format!("<!--task:{}-->", task.id)));
 
-        update_task(&mut f.inner, &task.id, Some("done".into()), None, None, None, &Actor::user())
+        update_task(&mut f.inner, &task.id, 1, Some("done".into()), None, None, None, &Actor::user())
             .expect("update");
         let body = note_content(&f.inner.conn, &doc.id).unwrap();
         assert!(body.contains("## Done"));
@@ -3183,5 +3231,241 @@ mod tests {
         .expect("adopt");
         assert_eq!(created.status, STATUS_OK);
         assert!(list_conflicts(&mut f.inner).expect("conflicts").is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // Scaffold v2 (docs/nexusmind/scaffold-v2-backlog.md items 1–4): the core
+    // docs must tell three different CLIs HOW to write, not just what belongs
+    // there, or multi-agent output drifts.
+    // -----------------------------------------------------------------------
+
+    /// Every byte of a starter recurs in every `get_context` prompt, so the
+    /// writing rule is one terse HTML comment and the whole body stays small.
+    #[test]
+    fn scaffold_starters_are_terse_and_carry_one_writing_rule() {
+        for (file, _, title, starter) in projector::CORE_DOCS {
+            assert!(
+                starter.starts_with(&format!("# {title}\n")),
+                "{file} must open with its H1"
+            );
+            assert!(
+                starter.len() <= 512,
+                "{file} starter is {} bytes; every byte recurs in every prompt",
+                starter.len()
+            );
+            let has_rule = starter
+                .match_indices("<!--")
+                .any(|(i, _)| !starter[i..].starts_with("<!-- made:") && !starter[i..].starts_with("<!--task:"));
+            assert!(has_rule, "{file} has no writing-rule comment");
+        }
+    }
+
+    /// "Nothing recorded yet." was a trap: a polite agent appends below it and
+    /// the placeholder sits above real content forever. Every placeholder now
+    /// reads as an instruction to replace it.
+    #[test]
+    fn scaffold_placeholders_tell_the_writer_to_replace_them() {
+        for (file, note_type, _, starter) in projector::CORE_DOCS {
+            assert!(!starter.contains("Nothing recorded yet"), "{file}");
+            if !matches!(*note_type, "project" | "state" | "architecture") {
+                continue;
+            }
+            let sections: Vec<&str> = starter.split("\n## ").skip(1).collect();
+            assert!(sections.len() >= 2, "{file} needs a section skeleton");
+            for section in sections {
+                assert!(
+                    section.contains("Replace"),
+                    "{file} section is not self-replacing: {section:?}"
+                );
+            }
+        }
+    }
+
+    /// The adapter advertises direct file writes as the fallback, so the entry
+    /// shape hand-writers copy from the header must be byte-for-byte what
+    /// `append_entry` renders — otherwise two shapes accumulate in files that
+    /// are never cleaned.
+    #[test]
+    fn decisions_and_learnings_headers_show_the_shape_append_entry_writes() {
+        for (note_type, body) in [
+            ("decisions", "What was decided, and what it ruled out."),
+            ("learnings", "Symptom, root cause, fix."),
+        ] {
+            let rendered = render_entry("Title", body, &["tag".into()], &Actor::from_byline("who"));
+            let (head, _stamp) = rendered.rsplit_once(", ").expect("byline has a timestamp");
+            let template = format!("{head}, when");
+            let starter = projector::CORE_DOCS
+                .iter()
+                .find(|(_, t, _, _)| *t == note_type)
+                .map(|(_, _, _, s)| *s)
+                .unwrap();
+            assert!(
+                starter.contains(&template),
+                "{note_type} header does not show the rendered entry shape:\n{template}\n---\n{starter}"
+            );
+        }
+    }
+
+    /// A bare `# Tasks` had no managed block, so a task somebody typed by hand
+    /// was ignored until the first tool-created task brought the block in.
+    /// The scaffold ships the block in the renderer's own zero-task form: no
+    /// junk task is minted from it, regenerating over it changes nothing, and a
+    /// hand-typed line inside it becomes a task on the first import.
+    #[test]
+    fn scaffolded_tasks_doc_imports_hand_typed_lines_from_day_one() {
+        let mut f = fixture();
+        scaffold(&mut f.inner).expect("scaffold");
+        let doc = f.inner.graph.by_type("tasks").cloned().unwrap();
+        let body = note_content(&f.inner.conn, &doc.id).unwrap();
+        assert!(body.contains(TASKS_BEGIN) && body.contains(TASKS_END), "{body}");
+        assert!(parse_task_lines(&body).is_empty(), "scaffold text minted a task");
+
+        regenerate_tasks_doc(&mut f.inner, &Actor::system()).expect("regenerate");
+        let after = f.inner.graph.by_type("tasks").cloned().unwrap();
+        assert_eq!(after.revision, doc.revision, "zero-task regeneration must be a no-op");
+
+        let edited = body.replace("_none_", "- [ ] Ship it");
+        assert_ne!(edited, body, "the zero-task block must show where lines go");
+        assert!(import_task_lines(&mut f.inner, &edited, &Actor::user()).expect("import"));
+        let tasks = list_tasks(&f.inner.conn, true).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].title, "Ship it");
+    }
+
+    /// The handoff doc's writing rule sits directly under the H1; prepending a
+    /// handoff must land below that comment, not push it under the newest
+    /// entry where nobody reads it.
+    #[test]
+    fn handoff_prepend_keeps_the_writing_rule_above_the_newest_entry() {
+        let mut f = fixture();
+        scaffold(&mut f.inner).expect("scaffold");
+        let doc = f.inner.graph.by_type("handoffs").cloned().unwrap();
+        for task in ["First handoff", "Second handoff"] {
+            create_handoff(
+                &mut f.inner,
+                HandoffInput {
+                    task: task.into(),
+                    ..Default::default()
+                },
+                &Actor::agent("claude", None, None),
+            )
+            .expect("create handoff");
+        }
+        let body = note_content(&f.inner.conn, &doc.id).unwrap();
+        let rule = body.find("<!--").expect("writing rule survived");
+        let second = body.find("Second handoff").unwrap();
+        let first = body.find("First handoff").unwrap();
+        assert!(body.starts_with("# Handoffs\n"));
+        assert!(rule < second && second < first, "order broke:\n{body}");
+    }
+
+    // -----------------------------------------------------------------------
+    // Task optimistic concurrency (roadmap tier 1 item 3, 2026-09-07): the
+    // same compare-and-bump contract notes have, applied to the tasks table.
+    // -----------------------------------------------------------------------
+
+    /// A task update states the revision it read. A stale base commits
+    /// nothing and hands back the current task so the caller can rebase
+    /// without another round trip; a fresh base bumps the revision.
+    #[test]
+    fn update_task_refuses_a_stale_base_and_returns_the_current_task() {
+        let mut f = fixture();
+        scaffold(&mut f.inner).expect("scaffold");
+        let task = create_task(&mut f.inner, "Wire it", None, &Actor::user()).expect("create");
+        assert_eq!(task.revision, 1);
+        assert_eq!(
+            serde_json::to_value(&task).unwrap()["revision"],
+            1,
+            "revision must be published so a reader can send it back"
+        );
+
+        let claude = Actor::agent("claude", None, None);
+        let codex = Actor::agent("codex", None, None);
+        let first = update_task(
+            &mut f.inner, &task.id, 1, Some("in-progress".into()), None, None, None, &claude,
+        )
+        .expect("fresh base");
+        assert_eq!(first.status, STATUS_OK);
+        assert_eq!(first.task.revision, 2);
+        assert_eq!(first.task.status, "in-progress");
+
+        let stale = update_task(&mut f.inner, &task.id, 1, Some("done".into()), None, None, None, &codex)
+            .expect("a stale base is an answer, not an error");
+        assert_eq!(stale.status, STATUS_CONFLICT);
+        assert_eq!(stale.task.revision, 2, "the current task comes back");
+        assert_eq!(stale.task.status, "in-progress", "nothing was written");
+        assert_eq!(stale.task.updated_by, "claude");
+
+        let fresh = update_task(&mut f.inner, &task.id, 2, Some("done".into()), None, None, None, &codex)
+            .expect("rebased");
+        assert_eq!(fresh.status, STATUS_OK);
+        assert_eq!(fresh.task.revision, 3);
+        assert_eq!(get_task(&f.inner.conn, &task.id).unwrap().status, "done");
+
+        // An unknown id is still not-found, never dressed up as a conflict.
+        assert!(update_task(
+            &mut f.inner, "tk_missing", 1, Some("done".into()), None, None, None, &codex
+        )
+        .is_err());
+    }
+
+    /// A tick typed into TASKS.md is a write like any other: it bumps the
+    /// task's revision, so an agent holding the older one is told to look
+    /// again instead of silently undoing the human's tick.
+    #[test]
+    fn a_checkbox_flip_from_the_file_bumps_the_task_revision() {
+        let mut f = fixture();
+        scaffold(&mut f.inner).expect("scaffold");
+        let task = create_task(&mut f.inner, "Existing", None, &Actor::user()).expect("create");
+        let doc = f.inner.graph.by_type("tasks").cloned().unwrap();
+        let body = note_content(&f.inner.conn, &doc.id).unwrap();
+
+        let ticked = body.replace("- [ ] Existing", "- [x] Existing");
+        assert_ne!(ticked, body);
+        assert!(import_task_lines(&mut f.inner, &ticked, &Actor::external()).expect("import"));
+        let now = get_task(&f.inner.conn, &task.id).unwrap();
+        assert_eq!(now.status, "done");
+        assert_eq!(now.revision, 2);
+
+        let stale = update_task(
+            &mut f.inner, &task.id, 1, Some("open".into()), None, None, None,
+            &Actor::agent("claude", None, None),
+        )
+        .expect("answer");
+        assert_eq!(stale.status, STATUS_CONFLICT);
+        assert_eq!(stale.task.status, "done", "the human's tick survived");
+
+        // A line typed by hand becomes a task at revision 1.
+        let typed = ticked.replace(TASKS_END, &format!("- [ ] Typed by hand\n{TASKS_END}"));
+        assert!(import_task_lines(&mut f.inner, &typed, &Actor::external()).expect("import"));
+        let by_hand = list_tasks(&f.inner.conn, true)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.title == "Typed by hand")
+            .expect("adopted");
+        assert_eq!(by_hand.revision, 1);
+    }
+
+    /// Databases created before the revision column exist in the wild;
+    /// migrating one must give every task revision 1, not fail the open.
+    #[test]
+    fn a_v1_database_gains_task_revisions_at_one() {
+        let dir = TestDir::new();
+        let conn = open_db(&dir.path().join("k.db"), false).expect("open");
+        conn.execute_batch(schema::MIGRATIONS[0]).expect("v1 ddl");
+        conn.execute_batch("PRAGMA user_version=1").unwrap();
+        conn.execute(
+            "INSERT INTO tasks(id,title,status,created_at,created_by,updated_at,updated_by) \
+             VALUES('tk_old','Old task','open',1,'user',1,'user')",
+            [],
+        )
+        .expect("v1 row");
+
+        assert_eq!(run_migrations(&conn).expect("migrate"), None);
+        let v: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, schema::CURRENT_SCHEMA_VERSION);
+        assert!(v >= 2, "the revision migration must exist");
+        let old = get_task(&conn, "tk_old").expect("row survives");
+        assert_eq!(old.revision, 1);
     }
 }

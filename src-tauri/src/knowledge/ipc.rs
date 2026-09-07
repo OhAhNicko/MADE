@@ -1018,16 +1018,33 @@ fn dispatch(
             actor
         )
         .map_err(internal)?)),
-        "update_task" => Ok(json!(store::update_task(
-            inner,
-            &need("id")?,
-            s("status"),
-            s("title"),
-            s("detail"),
-            s("assignee"),
-            actor
-        )
-        .map_err(internal)?)),
+        "update_task" => {
+            // Required, never defaulted — the same rule as update_note.
+            let commit = store::update_task(
+                inner,
+                &need("id")?,
+                need_i("baseRevision")?,
+                s("status"),
+                s("title"),
+                s("detail"),
+                s("assignee"),
+                actor,
+            )
+            .map_err(internal)?;
+            if commit.status == store::STATUS_CONFLICT {
+                Err(WireErr::with_data(
+                    "conflict",
+                    &format!(
+                        "this task changed since the revision you read — it is now revision {}. \
+                         Re-read it and retry with that baseRevision",
+                        commit.task.revision
+                    ),
+                    json!(commit),
+                ))
+            } else {
+                Ok(json!(commit.task))
+            }
+        }
         "link_entities" => {
             let id = store::link_entities(
                 inner,
@@ -1173,6 +1190,50 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("mine"));
+    }
+
+    /// `update_task` states the revision it read, exactly like `update_note`:
+    /// omitting it is an incomplete call, a stale one is a structured conflict
+    /// carrying the current task.
+    #[test]
+    fn update_task_requires_the_revision_the_caller_read() {
+        let mut f = fixture();
+        store::scaffold(&mut f.inner).expect("scaffold");
+        let task = store::create_task(&mut f.inner, "Wire it", None, &Actor::user()).expect("create");
+        let actor = Actor::agent("claude", None, None);
+
+        let err = dispatch(
+            &mut f.inner,
+            "update_task",
+            &json!({ "id": task.id, "status": "done" }),
+            &actor,
+        )
+        .expect_err("no base revision");
+        assert_eq!(err.code, "invalid-params");
+        assert!(err.message.contains("baseRevision"), "{}", err.message);
+
+        let ok = dispatch(
+            &mut f.inner,
+            "update_task",
+            &json!({ "id": task.id, "baseRevision": 1, "status": "in-progress" }),
+            &actor,
+        )
+        .expect("fresh base");
+        assert_eq!(ok["revision"], 2);
+        assert_eq!(ok["status"], "in-progress");
+
+        let err = dispatch(
+            &mut f.inner,
+            "update_task",
+            &json!({ "id": task.id, "baseRevision": 1, "status": "done" }),
+            &actor,
+        )
+        .expect_err("stale base");
+        assert_eq!(err.code, "conflict");
+        let data = err.data.expect("conflict data");
+        assert_eq!(data["status"], "conflict");
+        assert_eq!(data["task"]["revision"], 2);
+        assert_eq!(data["task"]["status"], "in-progress");
     }
 
     #[test]

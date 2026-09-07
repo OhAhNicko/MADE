@@ -181,7 +181,8 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "knowledge_list_tasks",
         method: wire::M_LIST_TASKS,
-        description: "The project's shared task list, as tracked in TASKS.md.",
+        description: "The project's shared task list, as tracked in TASKS.md. Each task carries \
+             the revision to pass back to knowledge_update_task.",
         schema: || {
             json!({
                 "type": "object",
@@ -321,13 +322,19 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "knowledge_update_task",
         method: wire::M_UPDATE_TASK,
-        description: "Change a task's status, title, detail or assignee.",
+        description: "Change a task's status, title, detail or assignee. Pass the revision you \
+             read (knowledge_list_tasks carries it); if the task has moved on since, the answer \
+             carries the current task so you can retry rather than undo someone else's change.",
         schema: || {
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "id": { "type": "string" },
+                    "baseRevision": {
+                        "type": "integer",
+                        "description": "The task's revision as you read it from knowledge_list_tasks."
+                    },
                     "status": {
                         "type": "string",
                         "enum": ["open", "in-progress", "done", "archived"]
@@ -336,7 +343,7 @@ const TOOLS: &[ToolDef] = &[
                     "detail": { "type": "string" },
                     "assignee": { "type": "string" }
                 },
-                "required": ["id"]
+                "required": ["id", "baseRevision"]
             })
         },
     },
@@ -935,10 +942,12 @@ fn success(value: Value) -> CallToolResult {
 fn failure(tool: &str, err: ServiceError) -> CallToolResult {
     match err {
         ServiceError::Service(e) if e.code == wire::ERR_CONFLICT => {
+            // The service names what moved on (a note, a task); the adapter
+            // only adds the way out.
             let mut result = CallToolResult::success(vec![ContentBlock::text(format!(
-                "Not saved — this note changed since the revision you edited.\n\n{}\n\nRe-read \
-                 the note, merge your change into the current content, and call {tool} again \
-                 with the new baseRevision.",
+                "Not saved — {}\n\n{}\n\nRe-read it, carry your change over onto the current \
+                 version, and call {tool} again with the new baseRevision.",
+                e.message,
                 e.data.as_ref().map(pretty).unwrap_or_default()
             ))]);
             result.structured_content = e.data;
@@ -988,10 +997,10 @@ fn incomplete_call(tool: &str, what_happened: &str, wants_revision: bool) -> Cal
     if wants_revision {
         text.push_str(
             "`baseRevision` is the revision you READ, not one to guess or leave out. Read the \
-             entity first — knowledge_get_note, or the matching knowledge:// resource, both of \
-             which carry `revision` — then send that number back. It is what detects that \
-             someone else changed the document while you were working; without it a write \
-             silently overwrites whatever they did.\n\n",
+             entity first — knowledge_get_note or the matching knowledge:// resource for a \
+             note, knowledge_list_tasks for a task; all carry `revision` — then send that \
+             number back. It is what detects that someone else changed it while you were \
+             working; without it a write silently overwrites whatever they did.\n\n",
         );
     }
     text.push_str(&format!("Supply every required field and call {tool} again."));
@@ -1282,7 +1291,7 @@ mod tests {
             ("knowledge_add_learning", &["title", "content"][..]),
             ("knowledge_create_handoff", &["task"][..]),
             ("knowledge_create_task", &["title"][..]),
-            ("knowledge_update_task", &["id"][..]),
+            ("knowledge_update_task", &["id", "baseRevision"][..]),
             ("knowledge_link_entities", &["sourceId", "targetId"][..]),
         ] {
             let schema = (find_tool(name).expect(name).schema)();
@@ -1297,16 +1306,13 @@ mod tests {
             }
         }
 
-        // knowledge_update_task deliberately does NOT require a baseRevision:
-        // the service's update_task has no such parameter (it COALESCEs each
-        // supplied field over the row), so asking for one would make the model
-        // send a number that is silently discarded — a concurrency check that
-        // looks present and is not.
+        // knowledge_update_task advertises baseRevision only because the
+        // service performs the check (tasks.revision, compare-and-bump, since
+        // 2026-09-07). Before that the schema deliberately omitted it: a number
+        // the service discards is a concurrency check that looks present and
+        // is not.
         let update_task = (find_tool("knowledge_update_task").unwrap().schema)();
-        assert!(
-            update_task["properties"].get("baseRevision").is_none(),
-            "do not advertise a revision check update_task does not perform"
-        );
+        assert_eq!(update_task["properties"]["baseRevision"]["type"], "integer");
     }
 
     #[test]
@@ -1464,6 +1470,42 @@ mod tests {
         let text = block_text(&result);
         assert!(text.contains("baseRevision"), "no retry instruction: {text}");
         assert!(text.contains("currentRevision"), "no rebase data: {text}");
+    }
+
+    /// A task conflict is described as a task. The service's own message
+    /// carries what changed; the adapter must not narrate it as a note.
+    #[test]
+    fn a_task_conflict_is_described_in_the_services_words() {
+        let data = json!({
+            "status": "conflict",
+            "task": { "id": "tk_1", "title": "Wire it", "status": "in-progress", "revision": 2 }
+        });
+        let result = failure(
+            "knowledge_update_task",
+            ServiceError::Service(WireErr {
+                code: wire::ERR_CONFLICT.into(),
+                message: "this task changed since revision 1 — it is now revision 2".into(),
+                data: Some(data.clone()),
+            }),
+        );
+        assert_eq!(result.is_error, Some(false));
+        assert_eq!(result.structured_content, Some(data));
+        let text = block_text(&result);
+        assert!(text.contains("now revision 2"), "service message dropped: {text}");
+        assert!(text.contains("knowledge_update_task"), "no retry target: {text}");
+        assert!(text.contains("baseRevision"), "no retry instruction: {text}");
+        assert!(!text.contains("this note"), "a task conflict narrated as a note: {text}");
+    }
+
+    /// The revision lecture names where a TASK revision comes from too.
+    #[test]
+    fn the_revision_lecture_names_where_a_task_revision_comes_from() {
+        let text = block_text(&incomplete_call(
+            "knowledge_update_task",
+            "knowledge_update_task was called without `baseRevision`",
+            true,
+        ));
+        assert!(text.contains("knowledge_list_tasks"), "{text}");
     }
 
     #[test]

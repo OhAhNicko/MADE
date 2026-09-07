@@ -582,10 +582,24 @@ pub struct Task {
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assignee: Option<String>,
+    /// Bumped by every accepted write; the value a writer must send back as
+    /// `baseRevision`. See `store::update_task`.
+    pub revision: i64,
     pub created_at: i64,
     pub created_by: String,
     pub updated_at: i64,
     pub updated_by: String,
+}
+
+/// The answer to a task write: `ok` with the task as written, or `conflict`
+/// with the task as it currently is, so the caller can rebase without a
+/// second round trip. Mirrors `CommitResult` for notes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCommit {
+    /// ok | conflict
+    pub status: String,
+    pub task: Task,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

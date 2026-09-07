@@ -936,6 +936,8 @@ pub async fn knowledge_create_task(
 #[serde(rename_all = "camelCase")]
 pub struct TaskEdit {
     pub id: String,
+    /// The revision the caller read; a stale one comes back as a conflict.
+    pub base_revision: i64,
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
@@ -950,12 +952,13 @@ pub struct TaskEdit {
 pub async fn knowledge_update_task(
     project_path: String,
     input: TaskEdit,
-) -> Result<Task, String> {
+) -> Result<TaskCommit, String> {
     let p = writable(&project_path)?;
     p.with_inner(|inner| {
         store::update_task(
             inner,
             &input.id,
+            input.base_revision,
             input.status,
             input.title,
             input.detail,

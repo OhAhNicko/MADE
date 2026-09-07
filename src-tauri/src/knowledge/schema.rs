@@ -191,4 +191,13 @@ CREATE TRIGGER notes_au AFTER UPDATE OF title, content, tags ON notes BEGIN
   VALUES (new.rowid, new.title, new.content, new.tags);
 END;
 "#,
+    // ---- v2 (2026-09-07) ---------------------------------------------------
+    // Optimistic concurrency for tasks. Every accepted `update_task` is a
+    // compare-and-bump on this column, so a writer holding a stale revision
+    // is refused with the current row instead of overwriting a change it
+    // never saw — the contract notes have had since v1. Rows created before
+    // the column start at 1, exactly like a fresh task.
+    r#"
+ALTER TABLE tasks ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;
+"#,
 ];

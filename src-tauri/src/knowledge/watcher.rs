@@ -1109,6 +1109,7 @@ mod tests {
         store::update_task(
             &mut f.inner,
             &task.id,
+            task.revision,
             Some("done".into()),
             None,
             None,
@@ -1145,6 +1146,7 @@ mod tests {
         store::update_task(
             &mut f.inner,
             &task.id,
+            task.revision,
             Some("archived".into()),
             None,
             None,
