@@ -41,48 +41,103 @@ const LEDGER_CAP: usize = 256;
 
 /// The seven singleton documents, in the order the sidebar shows them.
 /// `(file_path, type, title, starter body)`.
+///
+/// Scaffold v2 (2026-09-07): three different CLIs write these across many
+/// sessions, so each starter says HOW to write, not only what belongs there —
+/// one terse HTML-comment rule (it is injected into every `get_context`
+/// prompt, so every byte recurs), a section skeleton whose placeholders read
+/// as "replace me", and for the append-only docs the exact entry shape
+/// `store::render_entry` produces. TASKS.md ships the managed block in the
+/// renderer's zero-task form so a hand-typed line imports from day one; the
+/// store tests pin all of this against the real renderers.
 pub const CORE_DOCS: &[(&str, &str, &str, &str)] = &[
     (
         "PROJECT.md",
         "project",
         "Project",
-        "# Project\n\nWhat this project is, who it is for, and the constraints that\nare not obvious from the code.\n",
+        "# Project\n\n\
+         <!-- The current picture, not a log: rewrite sections in place. Empty while \
+         the repo is not? Read README, docs and git log, then fill this in first. -->\n\n\
+         ## What and for whom\n\n\
+         Replace with one paragraph: what this project is and who it is for.\n\n\
+         ## Constraints\n\n\
+         - Replace with the constraints that are not obvious from the code.\n",
     ),
     (
         "STATE.md",
         "state",
         "State",
-        "# State\n\n## Current work\n\nNothing recorded yet.\n\n## Next\n\n-\n",
+        "# State\n\n\
+         <!-- Read first by every new session. Replace each section's content \
+         entirely on every update; never append below old state. -->\n\n\
+         ## Current work\n\n\
+         Replace with what is being worked on right now, and where it stands.\n\n\
+         ## Next\n\n\
+         - Replace with the next concrete step.\n",
     ),
     (
         "ARCHITECTURE.md",
         "architecture",
         "Architecture",
-        "# Architecture\n\nHow the pieces fit together, and why.\n",
+        "# Architecture\n\n\
+         <!-- The shape and the reasons behind it, kept current in place. Link \
+         related notes as [[Title]]. -->\n\n\
+         ## Overview\n\n\
+         Replace with how the pieces fit together, and why.\n\n\
+         ## Components\n\n\
+         - Replace with one line per piece: what it owns and what it talks to.\n",
     ),
     (
         "DECISIONS.md",
         "decisions",
         "Decisions",
-        "# Decisions\n\nAppend-only. Each entry records what was decided and what it\nruled out.\n",
+        "# Decisions\n\n\
+         Append-only: what was decided and what it ruled out. knowledge_add_decision \
+         writes entries; by hand, copy this shape exactly:\n\n\
+         <!--\n\
+         ## Title\n\n\
+         What was decided, and what it ruled out.\n\n\
+         #tag\n\n\
+         \u{2014} who, when\n\
+         -->\n",
     ),
     (
         "LEARNINGS.md",
         "learnings",
         "Learnings",
-        "# Learnings\n\nAppend-only. Things that cost time once and should not cost it\nagain.\n",
+        "# Learnings\n\n\
+         Append-only: things that cost time once and should not cost it again. \
+         knowledge_add_learning writes entries; by hand, copy this shape exactly:\n\n\
+         <!--\n\
+         ## Title\n\n\
+         Symptom, root cause, fix.\n\n\
+         #tag\n\n\
+         \u{2014} who, when\n\
+         -->\n",
     ),
     (
         "TASKS.md",
         "tasks",
         "Tasks",
-        "# Tasks\n",
+        // The block below must stay byte-identical to what
+        // `store::render_tasks_region` + `replace_managed_region` produce for
+        // zero tasks, or the first regeneration bumps a revision for nothing.
+        "# Tasks\n\n\
+         <!-- One task per line inside the block: `- [ ] title`, `[x]` when done. \
+         MADE syncs checkboxes both ways and anchors each line with an id; text \
+         outside the block is left alone. -->\n\n\
+         <!-- made:tasks:begin -->\n\n\
+         ## Open\n\n\
+         _none_\n\
+         <!-- made:tasks:end -->\n",
     ),
     (
         "HANDOFFS.md",
         "handoffs",
         "Handoffs",
-        "# Handoffs\n\nNewest first.\n",
+        "# Handoffs\n\n\
+         <!-- Newest first. MADE writes entries from knowledge_create_handoff; text \
+         added here by hand is kept but never read back. -->\n",
     ),
 ];
 
