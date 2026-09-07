@@ -175,6 +175,13 @@ const WM_APP_MAIN_MINIMIZED: u32 = WM_APP + 5;
 const RESIZE_SETTLE_TIMER_ID: usize = 4;
 const RESIZE_SETTLE_MS: u32 = 150;
 
+/// Max consecutive settle-timer retries of a failing `resize_pty_sync` before
+/// the timer chain stops (40 × 150ms ≈ 6s). Only the TIMER re-arm is capped —
+/// `pty_acked_dims` stays mismatched, so any later commit (a real resize, a
+/// font or dpr change, a re-attach) attempts the ioctl again with a fresh
+/// streak budget.
+const PTY_RESIZE_RETRY_MAX: u8 = 40;
+
 /// Surface-loss retry timer id. One-shot: armed via `render_with_retry`
 /// (the WM_PAINT arm and the P4a WM_SIZE synchronous repaint) whenever
 /// `render()` did NOT present (SurfaceError::Lost/Outdated reconfigure-and-
@@ -220,6 +227,23 @@ struct ChildState {
     /// so the wnd_proc (which only has access to ChildState via GWLP_USERDATA)
     /// can forward WM_CHAR / WM_KEYDOWN bytes to the PTY writer directly.
     pty_id: Option<u32>,
+    /// Last (cols, rows) the PTY ACKNOWLEDGED (resize_pty_sync returned true,
+    /// or the attach-time spawn dims). `commit_dims` compares its target
+    /// against THIS, never against the alacritty grid: the grid resize and the
+    /// PTY ioctl are separate fallible steps, and using the grid as a proxy
+    /// for both made one silently-failed ConPTY resize permanent — every later
+    /// commit at the same dims no-oped on the grid compare and the app inside
+    /// stayed at the stale size forever (text wrapping early in a wide pane,
+    /// orphaned TUI panels, clicks landing outside the app's believed area).
+    /// None = no PTY attached / acked size unknown, so the next commit always
+    /// sends the ioctl.
+    pty_acked_dims: Option<(u16, u16)>,
+    /// Consecutive resize_pty_sync failures for the CURRENT target dims.
+    /// Bounds the settle-timer retry chain (see PTY_RESIZE_RETRY_MAX) so a
+    /// permanently-dead PTY doesn't tick a 150ms timer until detach. Reset on
+    /// success; a later commit (real resize, font/dpr change) always retries
+    /// once regardless because `pty_acked_dims` still mismatches.
+    pty_resize_fail_streak: u8,
     /// AppHandle stored at create time so event arms (WM_IME_*, WM_RBUTTONDOWN,
     /// WM_MOUSEMOVE) can emit per-pane Tauri events without a global lookup.
     /// Set by `PlatformWindow::set_app_handle` after `new()`.
@@ -453,6 +477,8 @@ impl PlatformWindow {
                 renderer: None,
                 hwnd: HWND(std::ptr::null_mut()),
                 pty_id: None,
+                pty_acked_dims: None,
+                pty_resize_fail_streak: 0,
                 app: None,
                 term_id: None,
                 dpr,
@@ -1073,6 +1099,12 @@ impl NativeTermWindow for PlatformWindow {
             // Mirror the pty_id into ChildState so wnd_proc's key handlers
             // can locate the PTY writer when forwarding keystrokes.
             state.pty_id = Some(pty_id);
+            // The JS-proposed cols/rows are what the PTY was spawned at (or
+            // resized to) before this attach, so they seed the acked-dims
+            // baseline; the tail commit_dims below corrects any drift.
+            state.pty_acked_dims =
+                Some((cols.min(u16::MAX as usize) as u16, rows.min(u16::MAX as usize) as u16));
+            state.pty_resize_fail_streak = 0;
             // Mirror the Term Arc so wnd_proc can drive scroll + selection.
             state.term = Some(term_arc);
             // P3b: install the wake + reset the watchdog baseline (a fresh
@@ -1155,6 +1187,8 @@ impl NativeTermWindow for PlatformWindow {
                 r.set_interactive_resize(false);
             }
             state.pty_id = None;
+            state.pty_acked_dims = None;
+            state.pty_resize_fail_streak = 0;
             state.term = None;
             state.lbutton_down = false;
             state.last_cell_hover = None;
@@ -1794,8 +1828,10 @@ unsafe fn snap_to_bottom_on_input(state: &mut ChildState, hwnd: HWND) {
 /// renderer CellGrid → PTY → `resized` Tauri event. Fired from the
 /// resize-settle timer (WM_TIMER / RESIZE_SETTLE_TIMER_ID, armed by
 /// `prepare_move` on pane changes and by WM_SIZE on window growth) and once
-/// at the end of `attach_pty`. Whole-chain no-op when the grid already
-/// matches, so re-fires are cheap and attach-time drift correction is exact.
+/// at the end of `attach_pty`. The grid compare and the PTY compare are
+/// SEPARATE: the grid leg no-ops when the alacritty grid already matches, and
+/// the PTY leg no-ops when `pty_acked_dims` already matches — never gate one
+/// on the other. Re-fires are cheap and attach-time drift correction is exact.
 ///
 /// Locking discipline: the Term mutex is held ONLY for the compare +
 /// `Term::resize` (idempotent — alacritty no-ops on unchanged dims) and is
@@ -1834,15 +1870,49 @@ unsafe fn commit_dims(state: &mut ChildState, hwnd: HWND) {
             false
         }
     }; // Term mutex released here — before renderer / PTY / emit.
-    if !changed {
-        return;
+
+    if changed {
+        if let Some(r) = state.renderer.as_mut() {
+            r.resize_grid(cols, rows);
+        }
     }
 
-    if let Some(r) = state.renderer.as_mut() {
-        r.resize_grid(cols, rows);
-    }
+    // PTY leg — compared against `pty_acked_dims`, NEVER gated on `changed`.
+    // The old code skipped this leg whenever the grid already matched, which
+    // turned one silently-failed ConPTY resize into a permanent desync: the
+    // app inside kept its stale size (early wrapping, ghost TUI panels, dead
+    // mouse targets) and no later commit could repair it. A failure now logs
+    // and retries on the settle-timer cadence, bounded by PTY_RESIZE_RETRY_MAX.
     if let Some(pid) = state.pty_id {
-        let _ = crate::pty::resize_pty_sync(pid, cols as u16, rows as u16);
+        let want = (
+            cols.min(u16::MAX as usize) as u16,
+            rows.min(u16::MAX as usize) as u16,
+        );
+        match commit_pty_leg(
+            &mut state.pty_acked_dims,
+            &mut state.pty_resize_fail_streak,
+            want,
+            || crate::pty::resize_pty_sync(pid, want.0, want.1),
+        ) {
+            PtyLeg::Noop | PtyLeg::Acked => {}
+            PtyLeg::FailedRetry => {
+                crate::debug_log::dlog(&format!(
+                    "[native_term] resize_pty_sync FAILED pty={pid} want={}x{} streak={} — retrying in {}ms",
+                    want.0, want.1, state.pty_resize_fail_streak, RESIZE_SETTLE_MS
+                ));
+                SetTimer(hwnd, RESIZE_SETTLE_TIMER_ID, RESIZE_SETTLE_MS, None);
+            }
+            PtyLeg::FailedGiveUp => {
+                crate::debug_log::dlog(&format!(
+                    "[native_term] resize_pty_sync FAILED pty={pid} want={}x{} streak={} — retry cap hit, waiting for the next commit",
+                    want.0, want.1, state.pty_resize_fail_streak
+                ));
+            }
+        }
+    }
+
+    if !changed {
+        return;
     }
     if let (Some(app), Some(tid)) = (state.app.as_ref(), state.term_id) {
         emit_resized(
@@ -1859,6 +1929,119 @@ unsafe fn commit_dims(state: &mut ChildState, hwnd: HWND) {
         );
     }
     let _ = InvalidateRect(hwnd, None, BOOL(0));
+}
+
+/// Outcome of `commit_pty_leg` — what `commit_dims` does next.
+#[derive(Debug, PartialEq, Eq)]
+enum PtyLeg {
+    /// PTY already at the target dims — no ioctl sent.
+    Noop,
+    /// Ioctl sent and acknowledged; baseline recorded, streak reset.
+    Acked,
+    /// Ioctl failed; the caller re-arms the settle timer for a paced retry.
+    FailedRetry,
+    /// Ioctl failed and the retry budget is spent; no timer — the mismatch
+    /// stays recorded so the next commit attempts again.
+    FailedGiveUp,
+}
+
+/// The PTY leg of `commit_dims`, pure except for the injected ioctl so the
+/// desync-permanence regression stays pinned by unit tests (no HWND needed).
+/// The contract that matters: a FAILED resize leaves `acked` untouched, so a
+/// later commit at the SAME dims retries — the old grid-proxy compare no-oped
+/// there and made the failure permanent.
+fn commit_pty_leg(
+    acked: &mut Option<(u16, u16)>,
+    fail_streak: &mut u8,
+    want: (u16, u16),
+    resize: impl FnOnce() -> bool,
+) -> PtyLeg {
+    if *acked == Some(want) {
+        return PtyLeg::Noop;
+    }
+    if resize() {
+        *acked = Some(want);
+        *fail_streak = 0;
+        return PtyLeg::Acked;
+    }
+    *fail_streak = fail_streak.saturating_add(1);
+    if *fail_streak <= PTY_RESIZE_RETRY_MAX {
+        PtyLeg::FailedRetry
+    } else {
+        PtyLeg::FailedGiveUp
+    }
+}
+
+#[cfg(test)]
+mod commit_pty_leg_tests {
+    use super::*;
+
+    #[test]
+    fn matching_acked_dims_skip_the_ioctl_entirely() {
+        let mut acked = Some((170u16, 40u16));
+        let mut streak = 0u8;
+        let out = commit_pty_leg(&mut acked, &mut streak, (170, 40), || {
+            panic!("ioctl must not run when the PTY already acked these dims")
+        });
+        assert_eq!(out, PtyLeg::Noop);
+        assert_eq!(acked, Some((170, 40)));
+    }
+
+    #[test]
+    fn a_successful_resize_records_the_baseline_and_resets_the_streak() {
+        let mut acked = Some((85u16, 40u16));
+        let mut streak = 3u8;
+        let out = commit_pty_leg(&mut acked, &mut streak, (170, 40), || true);
+        assert_eq!(out, PtyLeg::Acked);
+        assert_eq!(acked, Some((170, 40)));
+        assert_eq!(streak, 0);
+    }
+
+    /// THE regression: the grid used to be the proxy for the whole chain, so
+    /// one failed ConPTY resize meant every later commit at the same dims
+    /// no-oped and the app inside stayed at the stale size forever. A failure
+    /// must leave the baseline mismatched so the next commit retries.
+    #[test]
+    fn a_failed_resize_keeps_the_mismatch_so_the_same_dims_retry_later() {
+        let mut acked = Some((85u16, 40u16));
+        let mut streak = 0u8;
+        assert_eq!(
+            commit_pty_leg(&mut acked, &mut streak, (170, 40), || false),
+            PtyLeg::FailedRetry
+        );
+        assert_eq!(acked, Some((85, 40)), "failed resize must not fake an ack");
+        assert_eq!(streak, 1);
+
+        // Same target again (a settle-timer re-fire): the ioctl RUNS again
+        // and this time its success repairs the desync.
+        assert_eq!(
+            commit_pty_leg(&mut acked, &mut streak, (170, 40), || true),
+            PtyLeg::Acked
+        );
+        assert_eq!(acked, Some((170, 40)));
+        assert_eq!(streak, 0);
+    }
+
+    #[test]
+    fn the_retry_cap_stops_the_timer_chain_but_keeps_the_mismatch() {
+        let mut acked = None;
+        let mut streak = PTY_RESIZE_RETRY_MAX;
+        let out = commit_pty_leg(&mut acked, &mut streak, (170, 40), || false);
+        assert_eq!(out, PtyLeg::FailedGiveUp);
+        assert_eq!(streak, PTY_RESIZE_RETRY_MAX + 1);
+        assert_eq!(acked, None, "give-up must still leave the retry door open");
+    }
+
+    #[test]
+    fn a_none_baseline_always_sends_the_ioctl() {
+        let mut acked = None;
+        let mut streak = 0u8;
+        assert_eq!(
+            commit_pty_leg(&mut acked, &mut streak, (85, 40), || true),
+            PtyLeg::Acked
+        );
+        assert_eq!(acked, Some((85, 40)));
+    }
 }
 
 fn logical_rect_to_physical(rect: Rect, dpr: f32) -> (i32, i32, i32, i32) {
