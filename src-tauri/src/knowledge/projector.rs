@@ -69,7 +69,8 @@ pub const CORE_DOCS: &[(&str, &str, &str, &str)] = &[
         "State",
         "# State\n\n\
          <!-- Read first by every new session. Replace each section's content \
-         entirely on every update; never append below old state. -->\n\n\
+         entirely on every update; never append below old state. Leave the \
+         frontmatter above exactly as it is. -->\n\n\
          ## Current work\n\n\
          Replace with what is being worked on right now, and where it stands.\n\n\
          ## Next\n\n\

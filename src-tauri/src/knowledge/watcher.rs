@@ -252,8 +252,15 @@ fn import_known(
 
     // The frontmatter revision is exactly what the external editor was looking
     // at when it started typing — that is what makes this an honest three-way
-    // base rather than a guess.
-    let base = fm.and_then(|f| f.revision).unwrap_or(meta.revision);
+    // base rather than a guess. A revision AHEAD of the head cannot be that:
+    // it is a writer that numbered its own edit (an agent told to "write the
+    // file directly" typed head+1, 2026-09-08). Base it on the head so it
+    // lands as the next revision — as a "stale" base with no snapshot behind
+    // it, it could only ever become a conflict nobody can merge.
+    let base = fm
+        .and_then(|f| f.revision)
+        .map(|r| r.min(meta.revision))
+        .unwrap_or(meta.revision);
     let title = projector::title_from_body(body).unwrap_or_else(|| meta.title.clone());
     let tags = fm.map(|f| f.tags.clone()).unwrap_or_else(|| meta.tags.clone());
 
@@ -901,6 +908,36 @@ mod tests {
             import_path(&mut f.inner, ".system/manifest.json"),
             ImportOutcome::Skipped
         );
+    }
+
+    /// A writer that numbers its own edit — an agent told to "write the file
+    /// directly" typed head+1 (2026-09-08) — is not stale: a revision AHEAD of
+    /// the head cannot be the one it read. It commits as the next revision
+    /// instead of becoming a conflict nobody can merge (the three-way merge
+    /// needs a base snapshot, and that revision never existed).
+    #[test]
+    fn a_frontmatter_revision_ahead_of_the_head_commits_instead_of_conflicting() {
+        let mut f = fixture();
+        store::scaffold(&mut f.inner).expect("scaffold");
+        let state = f.inner.graph.by_type("state").cloned().unwrap();
+        let projected = std::fs::read_to_string(f.file("STATE.md")).unwrap();
+        let bumped = projected
+            .replace(
+                &format!("revision: {}", state.revision),
+                &format!("revision: {}", state.revision + 1),
+            )
+            .replace("## Current work", "## Current work\n\nWritten straight to disk.");
+        assert_ne!(bumped, projected);
+        std::fs::write(f.file("STATE.md"), bumped).unwrap();
+
+        let outcome = import_path(&mut f.inner, "STATE.md");
+        assert!(matches!(outcome, ImportOutcome::Committed(_)), "{outcome:?}");
+        let after = f.inner.graph.by_type("state").cloned().unwrap();
+        assert_eq!(after.revision, state.revision + 1);
+        assert!(store::list_conflicts(&mut f.inner).unwrap().is_empty());
+        assert!(store::note_content(&f.inner.conn, &after.id)
+            .unwrap()
+            .contains("Written straight to disk."));
     }
 
     #[test]

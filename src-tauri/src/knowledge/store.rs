@@ -3267,6 +3267,10 @@ mod tests {
     fn scaffold_placeholders_tell_the_writer_to_replace_them() {
         for (file, note_type, _, starter) in projector::CORE_DOCS {
             assert!(!starter.contains("Nothing recorded yet"), "{file}");
+            if *note_type == "state" {
+                // The doc agents rewrite wholesale says how to do it safely.
+                assert!(starter.contains("frontmatter"), "{file} lacks the frontmatter rule");
+            }
             if !matches!(*note_type, "project" | "state" | "architecture") {
                 continue;
             }

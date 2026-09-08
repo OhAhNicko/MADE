@@ -48,7 +48,9 @@ const SERVER_NAME: &str = "made-nexus";
 fn service_down() -> String {
     format!(
         "MADE is not running — shared knowledge is unavailable. \
-         Start MADE, or read the project's {}/ markdown directly.",
+         Start MADE, or read the project's {}/ markdown directly. If you write those files, \
+         keep the frontmatter exactly as you read it and never change `revision`; MADE \
+         assigns the next one on import.",
         identity::MEMORY_DIR
     )
 }
@@ -59,7 +61,8 @@ const INSTRUCTIONS: &str = "Shared project memory for this workspace, kept by MA
      state, architecture, decisions, learnings and open tasks. Write back what a later session \
      would need — decisions, learnings, state changes, handoffs. Updates are revisioned: pass the \
      baseRevision you read, and if the answer says the note moved on, re-read it, merge, and \
-     retry.";
+     retry. If you ever edit the memory folder's markdown directly, leave the frontmatter \
+     exactly as you found it and never change `revision`; MADE assigns the next one on import.";
 
 const URI_PREFIX: &str = "knowledge://";
 const URI_NOTES: &str = "knowledge://notes/";
@@ -1438,6 +1441,14 @@ mod tests {
         for tool in TOOLS.iter().filter(|t| !wire::is_write_method(t.method)) {
             assert_eq!(server.budget(tool.method), READ_TIMEOUT, "{}", tool.name);
         }
+    }
+
+    /// Every text that points an agent at the markdown files carries the one
+    /// rule that keeps a direct write importable: leave `revision` alone.
+    #[test]
+    fn direct_write_advice_always_carries_the_frontmatter_rule() {
+        assert!(service_down().contains("never change `revision`"), "{}", service_down());
+        assert!(INSTRUCTIONS.contains("never change `revision`"));
     }
 
     #[test]

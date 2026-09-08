@@ -42,18 +42,46 @@ const RESOLUTION_FOR: Record<Tab, KnowledgeConflictResolution> = {
   merged: "merged",
 };
 
+/**
+ * The incoming side is named by where it came from — the question a reader
+ * actually has. "Yours" was wrong for the common case (a file an agent wrote
+ * is not the user's), and "Current" read as "newest" when it was the OLDER
+ * text: on 2026-09-08 the user kept last night's version believing it was
+ * the latest. The incoming write is always the later one — it was refused
+ * because the saved version moved first.
+ */
+function incomingName(c: KnowledgeConflict): string {
+  if (c.source === "file") return "Disk version";
+  const who = actorLabel(c.yoursActor);
+  return who === "You" ? "Your version" : `${who}'s version`;
+}
+
+function keepIncomingLabel(c: KnowledgeConflict): string {
+  if (c.source === "file") return "Keep disk version";
+  const who = actorLabel(c.yoursActor);
+  return who === "You" ? "Keep your version" : `Keep ${who}'s version`;
+}
+
+const SAVED_NAME = "Saved version";
+
+function clock(ms: number): string {
+  return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
 function Segmented({
   tab,
   setTab,
   mergedReason,
+  incomingLabel,
 }: {
   tab: Tab;
   setTab: (t: Tab) => void;
   mergedReason: string | null;
+  incomingLabel: string;
 }) {
   const options: { id: Tab; label: string; blocked: string | null }[] = [
-    { id: "yours", label: "Your version", blocked: null },
-    { id: "current", label: "Current version", blocked: null },
+    { id: "yours", label: incomingLabel, blocked: null },
+    { id: "current", label: SAVED_NAME, blocked: null },
     { id: "merged", label: "Merged preview", blocked: mergedReason },
   ];
   return (
@@ -347,7 +375,8 @@ export default function KnowledgeConflictModal() {
                     backgroundColor: actorColor(current.yoursActor),
                   }}
                 />
-                Yours: {actorLabel(current.yoursActor)} · {relativeTime(current.createdAt)}
+                {incomingName(current)} · {actorLabel(current.yoursActor)} ·{" "}
+                {clock(current.createdAt)}, {relativeTime(current.createdAt)} · newer
               </span>
               <span style={{ display: "flex", alignItems: "center", gap: 5 }}>
                 <span
@@ -359,9 +388,12 @@ export default function KnowledgeConflictModal() {
                     backgroundColor: actorColor(current.currentActor),
                   }}
                 />
-                Current: {actorLabel(current.currentActor)}
+                {SAVED_NAME} · {actorLabel(current.currentActor)} · older
               </span>
-              <span>Nothing is deleted — the version you do not keep stays in history.</span>
+              <span>
+                Nothing is deleted: the saved version stays in history, and the version you do
+                not keep is retained in the conflict record.
+              </span>
             </div>
           )}
         </div>
@@ -399,7 +431,12 @@ export default function KnowledgeConflictModal() {
 
           <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column" }}>
             <div style={{ padding: "10px 18px 8px", flexShrink: 0 }}>
-              <Segmented tab={tab} setTab={setTab} mergedReason={mergedReason} />
+              <Segmented
+                tab={tab}
+                setTab={setTab}
+                mergedReason={mergedReason}
+                incomingLabel={current ? incomingName(current) : "Incoming version"}
+              />
             </div>
             {stale && (
               <div
@@ -457,13 +494,13 @@ export default function KnowledgeConflictModal() {
           <ActionButton label="Close" onClick={closeModal} blocked={null} busy={false} />
           <div style={{ flex: 1 }} />
           <ActionButton
-            label="Keep yours"
+            label={current ? keepIncomingLabel(current) : "Keep incoming"}
             onClick={() => resolve("yours")}
             blocked={detail ? null : "Conflict not loaded"}
             busy={busy}
           />
           <ActionButton
-            label="Keep current"
+            label="Keep saved version"
             onClick={() => resolve("current")}
             blocked={detail ? null : "Conflict not loaded"}
             busy={busy}
