@@ -16,17 +16,28 @@
 # Groups below were GUESSED from file paths. Rewrite the subjects to say what
 # the work actually did — they become the release changelog verbatim.
 
-feat(knowledge): NexusMind's seven core docs now tell an agent HOW to write, not just what belongs where — one terse writing rule per doc, section skeletons whose placeholders say "replace me", DECISIONS/LEARNINGS headers showing the exact entry shape the tools write, and TASKS.md shipping its managed block from day one so a task typed by hand is no longer ignored until the first tool-created task brought the block in
-  src-tauri/src/knowledge/projector.rs
-
-fix(native_term): a native pane's PTY resize is now compared against the size the PTY actually acknowledged instead of the alacritty grid, so one silently failed ConPTY resize no longer leaves the app inside at a stale size forever — early wrapping, ghost TUI panels, dead mouse targets — failures retry on the settle-timer cadence with a 40-try cap, and the mismatch stays recorded so the next real commit tries again
-  src-tauri/src/native_term/window/win32.rs
-
-feat(knowledge): tasks gain optimistic concurrency — every task carries a revision, knowledge_update_task requires the baseRevision the agent read and refuses a stale one with the current task instead of overwriting someone else's change, a checkbox ticked in TASKS.md counts as a write too, and a task conflict is described as a task rather than a note; the store side of scaffold v2 (handoff rule kept above the newest entry, plus its tests) rides along
-  src-tauri/src/knowledge/schema.rs
-  src-tauri/src/knowledge/model.rs
-  src-tauri/src/knowledge/store.rs
-  src-tauri/src/knowledge/ipc.rs
-  src-tauri/src/knowledge/commands.rs
+fix(knowledge): a memory file whose frontmatter revision is AHEAD of the head no longer becomes a conflict nobody can merge — the importer bases it on the head and commits it as the next revision (an agent told to "write the file directly" had typed head+1 and produced two unmergeable conflicts), every text that points an agent at the files now says to leave the frontmatter alone, and the conflict dialog names its sides by origin and time ("Disk version · 10:22 · newer" vs "Saved version") instead of "Yours" and "Current"
   src-tauri/src/knowledge/watcher.rs
+  src-tauri/src/knowledge/projector.rs
+  src-tauri/src/knowledge/store.rs
   src-tauri/src/bin/made-knowledge-mcp/server.rs
+  src/components/knowledge/KnowledgeConflictModal.tsx
+
+feat(knowledge): the approval card names its project and sits on the pane that asked — one card per request, anchored to the asking terminal's surface with the project as the headline and a rail in the project's colour, falling back to the pane area and naming the tab when that pane is off screen — and answering one request now releases every other parked write the verdict covers, so two writes from one agent no longer raise two identical prompts; the denial text tells the agent to retry with the same baseRevision instead of writing files by hand
+  src/components/knowledge/KnowledgeApprovalHost.tsx
+  src/lib/useOverlayToast.ts
+  src/overlay/OverlayRoot.tsx
+  src/components/TerminalPaneXterm.tsx
+  src-tauri/src/knowledge/ipc.rs
+
+feat(knowledge): agents are now told to use NexusMind by the repo itself — Initialize offers to append a marked NexusMind section to CLAUDE.md, AGENTS.md or GEMINI.md (existing files, or CLAUDE.md alone when none exist) saying when to record what and with which tool, the New Workspace dialog carries the same as a checkbox, Settings > NexusMind gains an "Add" row for projects that already exist, and a "New projects start trusted" setting skips the write prompts for projects you initialize
+  src-tauri/src/knowledge/commands.rs
+  src-tauri/src/lib.rs
+  src/lib/knowledge/api.ts
+  src/lib/knowledge/agent-instructions.ts
+  src/store/knowledgeSlice.ts
+  src/store/index.ts
+  src/store/knowledgeStore.ts
+  src/components/knowledge/KnowledgeSidebar.tsx
+  src/components/TemplatePicker.tsx
+  src/components/SettingsPane.tsx
