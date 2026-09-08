@@ -1,43 +1,12 @@
-# Commit groups for the next release. Read by scripts/release.sh.
-#
-# FORMAT
-#   A line with NO leading whitespace is a commit subject.
-#   Lines indented by 2+ spaces are paths belonging to the subject above them.
-#   Blank lines and # comments are ignored.
-#
-# RULES
-#   - Replace every <describe>. The release REFUSES to run while one remains.
-#   - A path may appear in only one group (first wins).
-#   - Dirty paths you leave out are fine: they land in a final sweep commit.
-#   - Paths that are missing, clean, or gitignored are skipped silently, so a
-#     slightly stale manifest still works.
-#   - Order here is the order the commits are made in.
-#
-# Groups below were GUESSED from file paths. Rewrite the subjects to say what
-# the work actually did — they become the release changelog verbatim.
+# Commit groups for the Codex native scrolling fix.
+# Read by scripts/release.sh; subjects become the release notes.
 
-fix(knowledge): a memory file whose frontmatter revision is AHEAD of the head no longer becomes a conflict nobody can merge — the importer bases it on the head and commits it as the next revision (an agent told to "write the file directly" had typed head+1 and produced two unmergeable conflicts), every text that points an agent at the files now says to leave the frontmatter alone, and the conflict dialog names its sides by origin and time ("Disk version · 10:22 · newer" vs "Saved version") instead of "Yours" and "Current"
-  src-tauri/src/knowledge/watcher.rs
-  src-tauri/src/knowledge/projector.rs
-  src-tauri/src/knowledge/store.rs
-  src-tauri/src/bin/made-knowledge-mcp/server.rs
-  src/components/knowledge/KnowledgeConflictModal.tsx
+fix(terminal): prevent native panes getting stuck during Codex redraws by preserving queued output and flushing interrupted synchronized updates
+  src-tauri/src/pty.rs
+  src-tauri/src/native_term/pty_route.rs
+  src-tauri/src/native_term/parser_bridge.rs
+  MEMORY.md
 
-feat(knowledge): the approval card names its project and sits on the pane that asked — one card per request, anchored to the asking terminal's surface with the project as the headline and a rail in the project's colour, falling back to the pane area and naming the tab when that pane is off screen — and answering one request now releases every other parked write the verdict covers, so two writes from one agent no longer raise two identical prompts; the denial text tells the agent to retry with the same baseRevision instead of writing files by hand
-  src/components/knowledge/KnowledgeApprovalHost.tsx
-  src/lib/useOverlayToast.ts
-  src/overlay/OverlayRoot.tsx
-  src/components/TerminalPaneXterm.tsx
-  src-tauri/src/knowledge/ipc.rs
-
-feat(knowledge): agents are now told to use NexusMind by the repo itself — Initialize offers to append a marked NexusMind section to CLAUDE.md, AGENTS.md or GEMINI.md (existing files, or CLAUDE.md alone when none exist) saying when to record what and with which tool, the New Workspace dialog carries the same as a checkbox, Settings > NexusMind gains an "Add" row for projects that already exist, and a "New projects start trusted" setting skips the write prompts for projects you initialize
-  src-tauri/src/knowledge/commands.rs
-  src-tauri/src/lib.rs
-  src/lib/knowledge/api.ts
-  src/lib/knowledge/agent-instructions.ts
-  src/store/knowledgeSlice.ts
-  src/store/index.ts
-  src/store/knowledgeStore.ts
-  src/components/knowledge/KnowledgeSidebar.tsx
-  src/components/TemplatePicker.tsx
-  src/components/SettingsPane.tsx
+chore(release): prepare v0.3.6 metadata
+  package-lock.json
+  scripts/release-groups.txt
