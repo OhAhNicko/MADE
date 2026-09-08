@@ -477,6 +477,35 @@ export function appendGitignore(projectPath: string): Promise<void> {
   return write<void>("knowledge_append_gitignore", { projectPath });
 }
 
+/** One of CLAUDE.md / AGENTS.md / GEMINI.md, as the service sees it. */
+export interface AgentInstructionsFile {
+  name: string;
+  exists: boolean;
+  /** The MADE-marked NexusMind section is in the file. */
+  present: boolean;
+}
+
+export interface AgentInstructionsWrite {
+  name: string;
+  added: boolean;
+  alreadyPresent: boolean;
+}
+
+export function agentInstructionsStatus(projectPath: string): Promise<AgentInstructionsFile[]> {
+  return invoke<AgentInstructionsFile[]>("knowledge_agent_instructions_status", { projectPath });
+}
+
+/** Append-if-absent: the NexusMind section goes into exactly the files named. */
+export function appendAgentInstructions(
+  projectPath: string,
+  files: string[],
+): Promise<AgentInstructionsWrite[]> {
+  return write<AgentInstructionsWrite[]>("knowledge_append_agent_instructions", {
+    projectPath,
+    files,
+  });
+}
+
 /**
  * Declare a MADE-authored write before it lands on disk.
  *

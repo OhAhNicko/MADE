@@ -100,6 +100,9 @@ import { VOICE_ENABLED } from "../lib/voice/feature-flag";
 import { useKnowledgeStore } from "../store/knowledgeStore";
 import { canonicalProjectKey, MEMORY_DIR_NAME } from "../lib/knowledge/keys";
 import { usableKnowledgePath } from "../lib/knowledge/remote-mirror";
+import * as knowledgeApi from "../lib/knowledge/api";
+import type { AgentInstructionsFile } from "../lib/knowledge/api";
+import { addAgentInstructions, agentInstructionsSummary } from "../lib/knowledge/agent-instructions";
 import KnowledgeMcpRow from "./knowledge/KnowledgeMcpRow";
 import {
   KNOWLEDGE_CLIS,
@@ -2165,6 +2168,8 @@ function NexusMindSection() {
   const setAutoAttach = useAppStore((s) => s.setKnowledgeAutoAttach);
   const notifEnabled = useAppStore((s) => s.knowledgeNotifEnabled);
   const setNotifEnabled = useAppStore((s) => s.setKnowledgeNotifEnabled);
+  const newProjectsTrusted = useAppStore((s) => s.knowledgeNewProjectsTrusted);
+  const setNewProjectsTrusted = useAppStore((s) => s.setKnowledgeNewProjectsTrusted);
 
   // The LOCAL path this section acts on. An SSH tab resolves to its local twin
   // when the folder has been linked, and to "" when it has not — the rows then
@@ -2200,6 +2205,36 @@ function NexusMindSection() {
 
   const status = project?.status;
   const ready = status === "ready" || status === "readonly";
+
+  // Which of CLAUDE.md / AGENTS.md / GEMINI.md carry MADE's NexusMind section.
+  // Re-read on project change and after "Add"; null while unknown.
+  const [instructions, setInstructions] = useState<AgentInstructionsFile[] | null>(null);
+  const [instructionsBusy, setInstructionsBusy] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    setInstructions(null);
+    if (!projectPath || !ready) return;
+    void knowledgeApi
+      .agentInstructionsStatus(projectPath)
+      .then((r) => {
+        if (!cancelled) setInstructions(r);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [projectPath, ready]);
+  const instructionsPresent = !!instructions?.some((f) => f.present);
+  const addInstructions = () => {
+    if (!projectPath || instructionsBusy || instructionsPresent) return;
+    setError(null);
+    setInstructionsBusy(true);
+    void addAgentInstructions(projectPath)
+      .then(() => knowledgeApi.agentInstructionsStatus(projectPath))
+      .then(setInstructions)
+      .catch((e) => setError(String(e)))
+      .finally(() => setInstructionsBusy(false));
+  };
   const policyReason =
     activeServerId && !projectPath
       ? "This project's folder is not linked to one on this machine — open the Knowledge sidebar to link it"
@@ -2219,6 +2254,10 @@ function NexusMindSection() {
     >
       <SettingsRow label="Attach knowledge on project open">
         <ToggleSwitch checked={autoAttach} onChange={setAutoAttach} />
+      </SettingsRow>
+
+      <SettingsRow label="New projects start trusted" description="No write prompts for projects you initialize.">
+        <ToggleSwitch checked={newProjectsTrusted} onChange={setNewProjectsTrusted} />
       </SettingsRow>
 
       <SettingsRow
@@ -2332,6 +2371,38 @@ function NexusMindSection() {
             {busy ? <LoadingDots>Initializing</LoadingDots> : "Initialize…"}
           </button>
         )}
+      </SettingsRow>
+
+      <SettingsRow
+        label="Agent instructions in repo"
+        description={
+          !ready ? undefined : instructions ? agentInstructionsSummary(instructions) : undefined
+        }
+      >
+        <button
+          onClick={addInstructions}
+          aria-disabled={!ready || instructionsPresent || instructionsBusy}
+          data-tooltip={
+            !ready
+              ? policyReason ?? "Initialize knowledge for this project first"
+              : instructionsPresent
+                ? "Already in the repo"
+                : "Adds a NexusMind section to CLAUDE.md, AGENTS.md or GEMINI.md"
+          }
+          style={{
+            padding: "5px 12px",
+            fontSize: "calc(var(--ezy-font-scale, 1) * 12px)",
+            fontFamily: "var(--ezy-font-ui)",
+            color: "var(--ezy-text-secondary)",
+            backgroundColor: "transparent",
+            border: "1px solid var(--ezy-border)",
+            borderRadius: "calc(var(--ezy-radius-scale, 1) * 5px)",
+            cursor: !ready || instructionsPresent || instructionsBusy ? "default" : "pointer",
+            opacity: !ready || instructionsPresent || instructionsBusy ? 0.6 : 1,
+          }}
+        >
+          {instructionsBusy ? <LoadingDots>Adding</LoadingDots> : instructionsPresent ? "Added" : "Add"}
+        </button>
       </SettingsRow>
 
       <SettingsRow label="Knowledge update notifications">

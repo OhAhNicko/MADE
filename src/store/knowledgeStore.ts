@@ -301,6 +301,12 @@ export const useKnowledgeStore = create<KnowledgeStoreState>((set, get) => {
       const result = await api.openProject(projectPath, true);
       applyStatus(key, result);
       if (!result.ok) return false;
+      // Settings → NexusMind → "New projects start trusted": applied HERE so
+      // every init path (sidebar, New Workspace dialog, Settings) gets it.
+      // Best effort — a project that stays on `ask` still works, it just asks.
+      if (useAppStore.getState().knowledgeNewProjectsTrusted) {
+        await api.setPolicy(projectPath, "trusted").catch(() => {});
+      }
       await refresh(projectPath);
       return true;
     },

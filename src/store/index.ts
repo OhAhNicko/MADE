@@ -266,6 +266,7 @@ export const useAppStore = create<AppStore>()(
         // policy live in the knowledge service, never here.
         knowledgeAutoAttach: state.knowledgeAutoAttach,
         knowledgeNotifEnabled: state.knowledgeNotifEnabled,
+        knowledgeNewProjectsTrusted: state.knowledgeNewProjectsTrusted,
         knowledgeInitDismissed: state.knowledgeInitDismissed,
       }),
       merge: (persisted, current) => {

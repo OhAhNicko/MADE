@@ -8,6 +8,7 @@ import {
   type ProjectKnowledge,
 } from "../../store/knowledgeStore";
 import * as api from "../../lib/knowledge/api";
+import { addAgentInstructions } from "../../lib/knowledge/agent-instructions";
 import { canonicalProjectKey, MEMORY_DIR_NAME } from "../../lib/knowledge/keys";
 import { resolveMirror, revalidateMirrorOnce } from "../../lib/knowledge/remote-mirror";
 import { CORE_NOTE_TYPES, knowledgeRefFor } from "../../lib/knowledge/types";
@@ -499,6 +500,29 @@ export default function KnowledgeSidebar({ tabDir, serverId, isJiraProject, onOp
     if (choice === "ignore") {
       await api.appendGitignore(rootDir).catch(() => {});
       invalidate(rootDir);
+    }
+    // Agents write memory only when the repo tells them to (2026-09-08: an
+    // agent moved the repo, changed the setup, and recorded none of it —
+    // nothing in CLAUDE.md said when to). Same shape as the .gitignore offer:
+    // a real choice, append-if-absent, never a surprise file.
+    const tell = await chooseOption({
+      title: "Tell your agents to use it?",
+      detail: "MADE appends a NexusMind section to the repo's agent instruction files.",
+      choices: [
+        {
+          id: "add",
+          label: "Add it to CLAUDE.md, AGENTS.md, GEMINI.md",
+          detail: "Existing files get the section; CLAUDE.md is created if none exist.",
+        },
+        {
+          id: "skip",
+          label: "Not now",
+          detail: "Available later in Settings > NexusMind.",
+        },
+      ],
+    });
+    if (tell === "add") {
+      await addAgentInstructions(rootDir).catch(() => {});
     }
   }, [initialize, rootDir, key, invalidate]);
 

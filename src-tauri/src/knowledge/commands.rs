@@ -1085,6 +1085,142 @@ pub async fn knowledge_append_gitignore(project_path: String) -> Result<Gitignor
     })
 }
 
+// ---------------------------------------------------------------------------
+// Agent instructions in the repo
+// ---------------------------------------------------------------------------
+
+/// The files the three CLIs read for standing instructions. Nothing else is
+/// ever written to.
+pub const AGENT_INSTRUCTION_FILES: &[&str] = &["CLAUDE.md", "AGENTS.md", "GEMINI.md"];
+pub const AGENT_INSTRUCTIONS_BEGIN: &str = "<!-- made:nexusmind:begin -->";
+pub const AGENT_INSTRUCTIONS_END: &str = "<!-- made:nexusmind:end -->";
+
+/// The section MADE appends to a repo's agent instruction files.
+///
+/// Why it exists (2026-09-08): an agent moved the repo, changed the setup,
+/// and recorded none of it in NexusMind — the only nudge it ever saw was the
+/// MCP server's one-line instruction, which agents treat as optional. A
+/// CLAUDE.md / AGENTS.md / GEMINI.md section is what they actually follow.
+/// It says WHEN to write and WHICH tool, and carries the one rule that keeps
+/// a direct file write importable.
+pub fn agent_instructions_block() -> String {
+    let dir = projector::MEMORY_DIR;
+    let server = super::mcp_config::SERVER_NAME;
+    format!(
+        "{AGENT_INSTRUCTIONS_BEGIN}\n\
+         ## NexusMind — shared project memory\n\
+         \n\
+         MADE keeps this project's shared agent memory in `{dir}/` and serves it to every CLI \
+         through the `{server}` MCP server. Use the tools; do not guess what the project is.\n\
+         \n\
+         - Session start: `knowledge_get_context` before asking the user to re-explain anything.\n\
+         - Record as you go, not at the end:\n\
+         \x20 - a decision, or an alternative you rejected: `knowledge_add_decision`\n\
+         \x20 - something that cost time (a gotcha, a fix): `knowledge_add_learning`\n\
+         \x20 - the repo moved, a path, port, env or setup fact changed: `knowledge_update_note` \
+         on PROJECT.md or ARCHITECTURE.md (`knowledge_get_context` gives the id and revision)\n\
+         \x20 - what you are working on changed: `knowledge_update_state`\n\
+         \x20 - work to do: `knowledge_create_task` / `knowledge_update_task`\n\
+         - Before you stop: `knowledge_update_state`, and `knowledge_create_handoff` when another \
+         session picks the work up.\n\
+         - Writes are revisioned: pass the `baseRevision` you read; on a conflict, re-read, merge, retry.\n\
+         - If MADE is not running and you write the files directly: keep the frontmatter exactly as \
+         read and never change `revision`.\n\
+         {AGENT_INSTRUCTIONS_END}\n"
+    )
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentInstructionsFile {
+    pub name: String,
+    pub exists: bool,
+    /// The marked section is in the file.
+    pub present: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentInstructionsWrite {
+    pub name: String,
+    pub added: bool,
+    pub already_present: bool,
+}
+
+/// Which instruction files exist and which already carry the section.
+#[tauri::command]
+pub async fn knowledge_agent_instructions_status(
+    project_path: String,
+) -> Result<Vec<AgentInstructionsFile>, String> {
+    if super::is_remote_path(&project_path) {
+        return Err("remote projects are not supported".into());
+    }
+    let root = std::path::Path::new(&project_path);
+    Ok(AGENT_INSTRUCTION_FILES
+        .iter()
+        .map(|name| {
+            let text = std::fs::read_to_string(root.join(name)).ok();
+            AgentInstructionsFile {
+                name: (*name).to_string(),
+                exists: text.is_some(),
+                present: text.is_some_and(|t| t.contains(AGENT_INSTRUCTIONS_BEGIN)),
+            }
+        })
+        .collect())
+}
+
+/// Append the section to exactly the files named — append-if-absent, the
+/// file's own text untouched, created when missing. Like `.gitignore`, these
+/// are the user's files: one marked block, never a rewrite.
+#[tauri::command]
+pub async fn knowledge_append_agent_instructions(
+    project_path: String,
+    files: Vec<String>,
+) -> Result<Vec<AgentInstructionsWrite>, String> {
+    if super::is_remote_path(&project_path) {
+        return Err("remote projects are not supported".into());
+    }
+    if let Some(bad) = files
+        .iter()
+        .find(|f| !AGENT_INSTRUCTION_FILES.contains(&f.as_str()))
+    {
+        return Err(format!(
+            "'{bad}' is not an agent instruction file (one of {})",
+            AGENT_INSTRUCTION_FILES.join(", ")
+        ));
+    }
+    let root = std::path::Path::new(&project_path);
+    let block = agent_instructions_block();
+    let mut out = Vec::with_capacity(files.len());
+    for name in files {
+        let path = root.join(&name);
+        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        if existing.contains(AGENT_INSTRUCTIONS_BEGIN) {
+            out.push(AgentInstructionsWrite {
+                name,
+                added: false,
+                already_present: true,
+            });
+            continue;
+        }
+        let mut next = existing;
+        if !next.is_empty() {
+            if !next.ends_with('\n') {
+                next.push('\n');
+            }
+            next.push('\n');
+        }
+        next.push_str(&block);
+        std::fs::write(&path, next).map_err(|e| format!("write {name}: {e}"))?;
+        out.push(AgentInstructionsWrite {
+            name,
+            added: true,
+            already_present: false,
+        });
+    }
+    Ok(out)
+}
+
 /// MADE's own editor calls this immediately before saving a `.project-memory`
 /// file, so the import it triggers is attributed to the user.
 ///
@@ -1136,7 +1272,7 @@ pub async fn knowledge_mcp_connections() -> Result<Vec<McpConnectionInfo>, Strin
 pub async fn knowledge_respond_approval(
     request_id: String,
     verdict: String,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     if !matches!(verdict.as_str(), "approve" | "always" | "deny") {
         return Err(format!("unknown verdict '{verdict}'"));
     }
@@ -1221,6 +1357,71 @@ mod tests {
         )
         .unwrap();
         assert!(knowledge_append_gitignore(path).await.unwrap().already_present);
+    }
+
+    /// The NexusMind section MADE appends to a repo's agent instruction files
+    /// (2026-09-08: agents never wrote memory on their own because nothing in
+    /// the repo told them when to). Append-if-absent like the .gitignore line,
+    /// marked so a second call is a no-op, only the files asked for, and only
+    /// the three files the CLIs actually read.
+    #[tokio::test]
+    async fn agent_instructions_append_is_idempotent_and_creates_only_requested_files() {
+        let dir = crate::knowledge::testutil::TestDir::new();
+        let path = dir.path().to_string_lossy().to_string();
+        std::fs::write(dir.path().join("CLAUDE.md"), "# My project\n\nHouse rules.\n").unwrap();
+
+        let first = knowledge_append_agent_instructions(
+            path.clone(),
+            vec!["CLAUDE.md".into(), "AGENTS.md".into()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.len(), 2);
+        assert!(first.iter().all(|f| f.added && !f.already_present));
+        let claude = std::fs::read_to_string(dir.path().join("CLAUDE.md")).unwrap();
+        assert!(
+            claude.starts_with("# My project\n\nHouse rules.\n"),
+            "the user's file was disturbed"
+        );
+        assert!(claude.contains(AGENT_INSTRUCTIONS_BEGIN) && claude.contains(AGENT_INSTRUCTIONS_END));
+        for needle in [
+            "knowledge_get_context",
+            "knowledge_add_decision",
+            "knowledge_update_state",
+            "knowledge_create_handoff",
+            "never change `revision`",
+            projector::MEMORY_DIR,
+            crate::knowledge::mcp_config::SERVER_NAME,
+        ] {
+            assert!(claude.contains(needle), "block lacks {needle}");
+        }
+        // Not asked for: not created. Asked for and missing: created with the block.
+        assert!(!dir.path().join("GEMINI.md").exists());
+        let agents = std::fs::read_to_string(dir.path().join("AGENTS.md")).unwrap();
+        assert!(agents.trim_start().starts_with(AGENT_INSTRUCTIONS_BEGIN));
+
+        let second = knowledge_append_agent_instructions(path.clone(), vec!["CLAUDE.md".into()])
+            .await
+            .unwrap();
+        assert!(second[0].already_present && !second[0].added);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("CLAUDE.md")).unwrap(),
+            claude,
+            "a second call must not append again"
+        );
+
+        let status = knowledge_agent_instructions_status(path.clone()).await.unwrap();
+        let by_name = |n: &str| status.iter().find(|f| f.name == n).expect(n);
+        assert!(by_name("CLAUDE.md").exists && by_name("CLAUDE.md").present);
+        assert!(by_name("AGENTS.md").present);
+        assert!(!by_name("GEMINI.md").exists && !by_name("GEMINI.md").present);
+
+        assert!(
+            knowledge_append_agent_instructions(path, vec!["README.md".into()])
+                .await
+                .is_err(),
+            "only the three instruction files are ever touched"
+        );
     }
 
     #[tokio::test]

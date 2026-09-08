@@ -6,6 +6,7 @@ import { useModal } from "../store/modalCoordinationSlice";
 import { getServerCommandSuggestions, BUILTIN_SERVER_COMMANDS } from "../lib/server-commands";
 import { isWindows } from "../lib/platform";
 import * as knowledgeApi from "../lib/knowledge/api";
+import { addAgentInstructions } from "../lib/knowledge/agent-instructions";
 import { MEMORY_DIR_NAME } from "../lib/knowledge/keys";
 import { usableKnowledgePath } from "../lib/knowledge/remote-mirror";
 import type { TerminalType } from "../types";
@@ -276,6 +277,8 @@ export default function TemplatePicker({
   );
   const [nexusEnabled, setNexusEnabled] = useState(false);
   const [keepOutOfGit, setKeepOutOfGit] = useState(true);
+  // Default ON: memory nobody is told to write stays empty (2026-09-08).
+  const [tellAgents, setTellAgents] = useState(true);
   const [nexusAlreadyOn, setNexusAlreadyOn] = useState(false);
 
   // A pure stat that attaches nothing (`knowledge_status` on an unattached
@@ -377,13 +380,14 @@ export default function TemplatePicker({
         void (async () => {
           const ok = await useKnowledgeStore.getState().initialize(knowledgePath);
           if (ok && keepOutOfGit) await knowledgeApi.appendGitignore(knowledgePath).catch(() => {});
+          if (ok && tellAgents) await addAgentInstructions(knowledgePath).catch(() => {});
         })();
       }
       const slots = expandFleetToSlots(fleetCounts);
       const extras = extraPanes.size > 0 ? Array.from(extraPanes) : undefined;
       onSelect(selectedTemplate, slots, cmd, extras, noDevServer || undefined);
     }
-  }, [selectedTemplate, fleetCounts, extraPanes, onSelect, serverCommand, noDevServer, addCustomServerCommand, knowledgePath, nexusEnabled, nexusAlreadyOn, keepOutOfGit]);
+  }, [selectedTemplate, fleetCounts, extraPanes, onSelect, serverCommand, noDevServer, addCustomServerCommand, knowledgePath, nexusEnabled, nexusAlreadyOn, keepOutOfGit, tellAgents]);
 
   const canLaunch = selectedTemplate && totalAssigned === slotCount;
 
@@ -669,6 +673,34 @@ export default function TemplatePicker({
                       </div>
                       <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "var(--ezy-text-muted)", marginTop: 1, lineHeight: 1.3 }}>
                         Adds {MEMORY_DIR_NAME}/ to .gitignore.
+                      </div>
+                    </div>
+                  </label>
+
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "flex-start",
+                      gap: 8,
+                      marginTop: 8,
+                      marginLeft: 22,
+                      cursor: "pointer",
+                      userSelect: "none",
+                      opacity: nexusEnabled ? 1 : 0.35,
+                      pointerEvents: nexusEnabled ? "auto" : "none",
+                      transition: "opacity 150ms ease",
+                    }}
+                    onClick={() => setTellAgents((v) => !v)}
+                  >
+                    <div style={{ marginTop: 1 }}>
+                      <CheckSquare on={tellAgents} size={12} />
+                    </div>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "var(--ezy-text)" }}>
+                        Tell your agents to use it
+                      </div>
+                      <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "var(--ezy-text-muted)", marginTop: 1, lineHeight: 1.3 }}>
+                        Adds a NexusMind section to CLAUDE.md, AGENTS.md or GEMINI.md.
                       </div>
                     </div>
                   </label>
