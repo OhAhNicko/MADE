@@ -60,6 +60,9 @@ const APPROVAL_TIMEOUT_SECS: u64 = 90;
 const ENDPOINT_MAX_AGE_SECS: u64 = 7 * 24 * 3600;
 
 pub const APPROVAL_EVENT: &str = "made:knowledge-approval";
+/// `{ requestIds: [...] }` — prompts that no longer need an answer because one
+/// verdict covered them (see `respond_approval`). The UI drops their cards.
+pub const APPROVAL_RESOLVED_EVENT: &str = "made:knowledge-approval-resolved";
 
 pub struct IpcInfo {
     pub port: u16,
@@ -96,6 +99,9 @@ fn connections() -> &'static Mutex<HashMap<u64, ConnInfo>> {
 struct PendingApproval {
     tx: oneshot::Sender<String>,
     project_key: String,
+    /// The connection that raised it — what an "approve" verdict grants, so a
+    /// sweep can release the connection's other parked writes.
+    conn_id: u64,
 }
 
 fn approvals() -> &'static Mutex<HashMap<String, PendingApproval>> {
@@ -266,17 +272,55 @@ pub fn pending_approval_count(project_key: &str) -> i64 {
         .unwrap_or(0)
 }
 
-/// Resolve a pending approval. Called by `knowledge_respond_approval`.
-pub fn respond_approval(request_id: &str, verdict: &str) -> Result<(), String> {
-    let pending = approvals()
-        .lock()
-        .map_err(|_| "approvals poisoned".to_string())?
-        .remove(request_id)
-        .ok_or("that approval is no longer waiting")?;
-    pending
+/// Resolve a pending approval, and every other parked write the verdict
+/// already covers. Called by `knowledge_respond_approval`.
+///
+/// "approve" grants the CONNECTION and "always" trusts the PROJECT, so any
+/// other prompt from that connection (or that project) is answered the same
+/// way in the same breath. Before this (2026-09-08) two writes arriving
+/// together raised two identical prompts; the user answered the first, and
+/// the second stayed on screen asking again for what was already granted. A
+/// denial stays one prompt wide — the other prompts still deserve their own
+/// answer.
+///
+/// Returns every request id resolved, the answered one first, and emits them
+/// as `APPROVAL_RESOLVED_EVENT` so the UI drops the covered cards.
+pub fn respond_approval(request_id: &str, verdict: &str) -> Result<Vec<String>, String> {
+    let (pending, covered) = {
+        let mut map = approvals()
+            .lock()
+            .map_err(|_| "approvals poisoned".to_string())?;
+        let pending = map
+            .remove(request_id)
+            .ok_or("that approval is no longer waiting")?;
+        let covers = |p: &PendingApproval| match verdict {
+            "approve" => p.conn_id == pending.conn_id,
+            "always" => p.project_key == pending.project_key,
+            _ => false,
+        };
+        let ids: Vec<String> = map
+            .iter()
+            .filter(|(_, p)| covers(p))
+            .map(|(k, _)| k.clone())
+            .collect();
+        let covered: Vec<(String, PendingApproval)> = ids
+            .into_iter()
+            .filter_map(|id| map.remove(&id).map(|p| (id, p)))
+            .collect();
+        (pending, covered)
+    };
+    let mut resolved = vec![request_id.to_string()];
+    for (id, p) in covered {
+        // A covered writer that already gave up is not an error for this one.
+        let _ = p.tx.send(verdict.to_string());
+        resolved.push(id);
+    }
+    let sent = pending
         .tx
         .send(verdict.to_string())
-        .map_err(|_| "the agent stopped waiting".to_string())
+        .map_err(|_| "the agent stopped waiting".to_string());
+    emit_approvals_resolved(&resolved);
+    sent.map(|_| resolved)
 }
 
 // ---------------------------------------------------------------------------
@@ -750,6 +794,7 @@ async fn authorize_write(
             PendingApproval {
                 tx,
                 project_key: project.key.clone(),
+                conn_id,
             },
         );
     }
@@ -800,8 +845,10 @@ async fn authorize_write(
         _ => Err(WireErr::new(
             "denied",
             &format!(
-                "the user did not approve this write. Ask them to allow it in MADE, \
-                 or write to {}/ directly and it will be imported.",
+                "the user did not approve this write. Ask them to allow it in MADE — the \
+                 prompt is on their pane — then call again with the same baseRevision. If \
+                 you must write {}/ files directly instead, keep the frontmatter exactly as \
+                 you read it and never change `revision`; MADE assigns the next one on import.",
                 projector::MEMORY_DIR
             ),
         )),
@@ -820,6 +867,13 @@ fn emit_approval(request: &ApprovalRequest) {
         &["approval"],
         0,
     );
+}
+
+fn emit_approvals_resolved(request_ids: &[String]) {
+    let Some(app) = super::app_handle() else {
+        return;
+    };
+    let _ = app.emit(APPROVAL_RESOLVED_EVENT, json!({ "requestIds": request_ids }));
 }
 
 /// Methods map one-to-one onto the same synchronous service functions the Tauri
@@ -1498,11 +1552,11 @@ mod tests {
         // fixed amount and hoping.
         let mut request_id = None;
         for _ in 0..200 {
-            if let Some(id) = approvals()
-                .lock()
-                .ok()
-                .and_then(|m| m.keys().next().cloned())
-            {
+            if let Some(id) = approvals().lock().ok().and_then(|m| {
+                m.iter()
+                    .find(|(_, p)| p.project_key == project.key)
+                    .map(|(k, _)| k.clone())
+            }) {
                 request_id = Some(id);
                 break;
             }
@@ -1547,11 +1601,11 @@ mod tests {
         };
         let mut second = None;
         for _ in 0..200 {
-            if let Some(id) = approvals()
-                .lock()
-                .ok()
-                .and_then(|m| m.keys().next().cloned())
-            {
+            if let Some(id) = approvals().lock().ok().and_then(|m| {
+                m.iter()
+                    .find(|(_, p)| p.project_key == project.key)
+                    .map(|(k, _)| k.clone())
+            }) {
                 second = Some(id);
                 break;
             }
@@ -1559,10 +1613,13 @@ mod tests {
         }
         respond_approval(&second.expect("second approval"), "deny").expect("respond");
         let outcome = denied.await.expect("join");
-        assert!(
-            outcome.is_err_and(|e| e.code == "denied"),
-            "an ungranted connection must still be refused"
-        );
+        let err = outcome.expect_err("an ungranted connection must still be refused");
+        assert_eq!(err.code, "denied");
+        // The way out must be the tool again, and if the file is written
+        // instead, the frontmatter rule — a guessed `revision` made an
+        // unmergeable conflict on 2026-09-08.
+        assert!(err.message.contains("same baseRevision"), "{}", err.message);
+        assert!(err.message.contains("never change `revision`"), "{}", err.message);
     }
 
     /// An unauthenticated peer gets a small buffer, and the socket table is
@@ -1691,5 +1748,158 @@ mod tests {
         assert_eq!(f.inner.graph.note(&note.id).unwrap().revision, 1);
         let content = store::note_content(&f.inner.conn, &note.id).expect("content");
         assert!(content.contains("real content"));
+    }
+
+    // -----------------------------------------------------------------------
+    // One answer covers what it grants (2026-09-08). The user saw two identical
+    // prompts and answered both blind: answering the first granted the session,
+    // but the second stayed parked and on screen. A verdict now releases every
+    // other parked write it already covers.
+    // -----------------------------------------------------------------------
+
+    fn parked_project() -> (
+        Arc<super::super::ProjectKnowledge>,
+        crate::knowledge::testutil::TestDir,
+    ) {
+        let crate::knowledge::testutil::Fixture { inner, dir } = fixture();
+        let db_path = dir.path().join("k.db");
+        let project = Arc::new(super::super::ProjectKnowledge {
+            key: inner.project_key.clone(),
+            root: dir.path().to_path_buf(),
+            memory_dir: inner.memory_dir.clone(),
+            db_path,
+            mode: super::super::Mode::ReadWrite,
+            inner: Mutex::new(inner),
+            watcher: Mutex::new(None),
+        });
+        (project, dir)
+    }
+
+    fn conn_info(project_key: &str, agent: &str) -> ConnInfo {
+        ConnInfo {
+            agent_kind: agent.into(),
+            project_key: project_key.into(),
+            pane_id: None,
+            session_id: None,
+            mode: "rw".into(),
+            connected_at: now_ms(),
+            last_seen_at: now_ms(),
+            call_count: 0,
+            pid: 0,
+            client_name: None,
+            client_version: None,
+        }
+    }
+
+    /// A write that parks on approval. The `closed` sender lives inside the
+    /// task: dropping it would read as "the caller hung up" and deny.
+    fn park_write(
+        project: &Arc<super::super::ProjectKnowledge>,
+        conn_id: u64,
+        agent: &str,
+    ) -> tokio::task::JoinHandle<Result<(), WireErr>> {
+        let (closed_tx, closed_rx) = watch::channel(false);
+        let project = project.clone();
+        let info = conn_info(&project.key, agent);
+        tokio::spawn(async move {
+            let _keep = closed_tx;
+            authorize_write(&project, conn_id, &info, "create_note", closed_rx).await
+        })
+    }
+
+    /// `(request_id, conn_id)` parked for THIS project. The map is
+    /// process-global and other tests park requests of their own in parallel.
+    fn parked_now(project_key: &str) -> Vec<(String, u64)> {
+        approvals()
+            .lock()
+            .ok()
+            .map(|m| {
+                m.iter()
+                    .filter(|(_, p)| p.project_key == project_key)
+                    .map(|(k, p)| (k.clone(), p.conn_id))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    async fn parked(project_key: &str, want: usize) -> Vec<(String, u64)> {
+        for _ in 0..400 {
+            let now = parked_now(project_key);
+            if now.len() >= want {
+                return now;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("expected {want} parked approvals for {project_key}");
+    }
+
+    async fn released_ok(task: tokio::task::JoinHandle<Result<(), WireErr>>) {
+        let outcome = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("released promptly, not after the 90s window")
+            .expect("join");
+        assert!(outcome.is_ok(), "{:?}", outcome.err());
+    }
+
+    /// "Allow session" grants the CONNECTION, so the connection's other parked
+    /// writes are released with the same verdict right away — not left on
+    /// screen to be answered a second time.
+    #[tokio::test]
+    async fn allowing_one_request_releases_the_connections_other_parked_writes() {
+        let (project, _dir) = parked_project();
+        let first = park_write(&project, 5100, "claude");
+        let second = park_write(&project, 5100, "claude");
+        let ids = parked(&project.key, 2).await;
+
+        let resolved = respond_approval(&ids[0].0, "approve").expect("respond");
+        assert_eq!(resolved.len(), 2, "both requests are answered by one verdict");
+
+        released_ok(first).await;
+        released_ok(second).await;
+        assert!(parked_now(&project.key).is_empty());
+    }
+
+    /// "Trust project" is project-wide: every parked write on the project is
+    /// released, whichever connection raised it.
+    #[tokio::test]
+    async fn trusting_the_project_releases_every_parked_write_on_it() {
+        let (project, _dir) = parked_project();
+        let a = park_write(&project, 5200, "claude");
+        let b = park_write(&project, 5201, "codex");
+        let ids = parked(&project.key, 2).await;
+
+        let resolved = respond_approval(&ids[0].0, "always").expect("respond");
+        assert_eq!(resolved.len(), 2);
+
+        released_ok(a).await;
+        released_ok(b).await;
+        assert_eq!(
+            project.with_inner(|inner| store::write_policy(&inner.conn)),
+            store::POLICY_TRUSTED
+        );
+    }
+
+    /// Nothing leaks across connections without trusting the project: an
+    /// "Allow session" on one connection leaves another connection's prompt
+    /// waiting for its own answer, and a denial is one prompt wide.
+    #[tokio::test]
+    async fn a_session_verdict_never_reaches_another_connection() {
+        let (project, _dir) = parked_project();
+        let a = park_write(&project, 5300, "claude");
+        let b = park_write(&project, 5301, "codex");
+        let ids = parked(&project.key, 2).await;
+        let id_a = ids.iter().find(|(_, c)| *c == 5300).unwrap().0.clone();
+        let id_b = ids.iter().find(|(_, c)| *c == 5301).unwrap().0.clone();
+
+        assert_eq!(respond_approval(&id_a, "approve").expect("respond"), vec![id_a.clone()]);
+        released_ok(a).await;
+        assert_eq!(parked_now(&project.key), vec![(id_b.clone(), 5301)], "b still waits");
+
+        assert_eq!(respond_approval(&id_b, "deny").expect("respond"), vec![id_b]);
+        let outcome = tokio::time::timeout(Duration::from_secs(2), b)
+            .await
+            .expect("answered")
+            .expect("join");
+        assert!(outcome.is_err_and(|e| e.code == "denied"));
     }
 }

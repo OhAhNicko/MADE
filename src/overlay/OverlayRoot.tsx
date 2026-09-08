@@ -639,6 +639,74 @@ function ExitBanner({
  * itself from `payload.placement`, ignores the msg rect. Button/dismiss round-
  * trip to the main webview via overlay:action; keyboard shortcuts stay there.
  */
+/** The 12px X every toast variant shares. */
+function DismissX({ onClick, color }: { onClick: () => void; color?: string }) {
+  return (
+    <svg
+      onClick={onClick}
+      role="button"
+      aria-label="Dismiss"
+      width="12"
+      height="12"
+      viewBox="0 0 16 16"
+      fill="currentColor"
+      style={{ cursor: "pointer", opacity: 0.8, flexShrink: 0, color, marginTop: color ? 2 : 0 }}
+    >
+      <path d="M3.72 3.72a.75.75 0 011.06 0L8 6.94l3.22-3.22a.75.75 0 111.06 1.06L9.06 8l3.22 3.22a.75.75 0 11-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 01-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 010-1.06z" />
+    </svg>
+  );
+}
+
+/** The multi-choice row (Allow session / Trust project / Deny). */
+function ToastButtons({
+  buttons,
+  act,
+}: {
+  buttons: NonNullable<OverlayToastPayload["buttons"]>;
+  act: (action: string) => void;
+}) {
+  return (
+    <>
+      {buttons.map((b) => {
+        const variant = b.variant ?? "quiet";
+        return (
+          <button
+            key={b.action}
+            onClick={(e) => {
+              e.stopPropagation();
+              act(b.action);
+            }}
+            style={{
+              fontSize: "calc(var(--ezy-font-scale, 1) * 12px)",
+              fontWeight: 500,
+              padding: "4px 10px",
+              borderRadius: "calc(var(--ezy-radius-scale, 1) * 4px)",
+              background:
+                variant === "primary"
+                  ? "var(--ezy-accent, #10a37f)"
+                  : variant === "danger"
+                    ? "var(--ezy-red, #e5484d)"
+                    : "var(--ezy-surface, rgba(255,255,255,0.06))",
+              color:
+                variant === "quiet" ? "var(--ezy-text-secondary, rgba(230,237,243,0.8))" : "#fff",
+              border:
+                variant === "quiet"
+                  ? "1px solid var(--ezy-border, rgba(255,255,255,0.12))"
+                  : "none",
+              cursor: "pointer",
+              flexShrink: 0,
+              whiteSpace: "nowrap",
+              fontFamily: "inherit",
+            }}
+          >
+            {b.label}
+          </button>
+        );
+      })}
+    </>
+  );
+}
+
 function Toast({
   msg,
   registerEl,
@@ -653,8 +721,18 @@ function Toast({
   );
   const act = (action: string) => emitOverlayAction({ id: msg.id, action });
 
-  const placement: CSSProperties =
-    p.placement === "bottom-right"
+  // "anchored" sits in the top-right corner INSIDE the anchor rect, 12px in,
+  // so the card reads as part of the pane it is about. Without a usable rect
+  // it degrades to the bottom-right corner rather than vanishing.
+  const anchor = msg.rect;
+  const anchored = p.placement === "anchored" && !!anchor && anchor.width > 0 && anchor.height > 0;
+  const placement: CSSProperties = anchored
+    ? {
+        position: "fixed",
+        top: Math.max(8, Math.round(anchor.y) + 12),
+        right: Math.max(8, Math.round(window.innerWidth - (anchor.x + anchor.width)) + 12),
+      }
+    : p.placement === "bottom-right" || p.placement === "anchored"
       ? { position: "fixed", bottom: 16, right: 16 }
       : {
           position: "fixed",
@@ -662,6 +740,73 @@ function Toast({
           left: "50%",
           transform: "translateX(-50%)",
         };
+
+  if (p.layout === "card") {
+    // Two lines and a button row. The headline is WHAT the card is about
+    // (for an approval: the project), the detail is who asks for what. A
+    // left rail in the project's own color ties it to the tab bar's rail.
+    const ring = "inset 0 0 0 1px var(--ezy-border, rgba(255,255,255,0.12))";
+    return (
+      <div
+        ref={ref}
+        style={{
+          ...placement,
+          display: "flex",
+          flexDirection: "column",
+          gap: 10,
+          // Never wider than the pane it sits on; a narrow split keeps the
+          // card inside its own pane instead of over the neighbour.
+          width: anchored ? Math.min(320, Math.max(220, anchor.width - 24)) : 320,
+          maxWidth: "calc(100vw - 32px)",
+          padding: p.railColor ? "10px 12px 10px 15px" : "10px 12px",
+          borderRadius: "calc(var(--ezy-radius-scale, 1) * 8px)",
+          background: "var(--ezy-surface-raised, #1c2128)",
+          boxShadow: p.railColor ? `${ring}, inset 3px 0 0 0 ${p.railColor}` : ring,
+          fontFamily: "var(--ezy-font-ui, Inter, system-ui, sans-serif)",
+          pointerEvents: "auto",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12 }}>
+          <div style={{ minWidth: 0 }}>
+            <div
+              title={p.detailTooltip ?? undefined}
+              style={{
+                fontSize: "calc(var(--ezy-font-scale, 1) * 13px)",
+                fontWeight: 600,
+                letterSpacing: "-0.01em",
+                color: "var(--ezy-text, #e6edf3)",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {p.title}
+            </div>
+            {p.detail && (
+              <div
+                style={{
+                  fontSize: "calc(var(--ezy-font-scale, 1) * 11.5px)",
+                  marginTop: 3,
+                  lineHeight: 1.4,
+                  color: "var(--ezy-text-secondary, rgba(230,237,243,0.8))",
+                }}
+              >
+                {p.detail}
+              </div>
+            )}
+          </div>
+          {p.dismissable && (
+            <DismissX onClick={() => act("dismiss")} color="var(--ezy-text-muted, rgba(230,237,243,0.5))" />
+          )}
+        </div>
+        {p.buttons && p.buttons.length > 0 && (
+          <div style={{ display: "flex", gap: 6 }}>
+            <ToastButtons buttons={p.buttons} act={act} />
+          </div>
+        )}
+      </div>
+    );
+  }
 
   if (p.variant === "solid") {
     return (
@@ -692,20 +837,7 @@ function Toast({
           <span style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 12px)", fontWeight: 600, letterSpacing: "-0.01em" }}>
             {p.title}
           </span>
-          {p.dismissable && (
-            <svg
-              onClick={() => act("dismiss")}
-              role="button"
-              aria-label="Dismiss"
-              width="12"
-              height="12"
-              viewBox="0 0 16 16"
-              fill="currentColor"
-              style={{ cursor: "pointer", opacity: 0.8, flexShrink: 0 }}
-            >
-              <path d="M3.72 3.72a.75.75 0 011.06 0L8 6.94l3.22-3.22a.75.75 0 111.06 1.06L9.06 8l3.22 3.22a.75.75 0 11-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 01-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 010-1.06z" />
-            </svg>
-          )}
+          {p.dismissable && <DismissX onClick={() => act("dismiss")} />}
         </div>
         {p.detail && (
           <span
@@ -805,42 +937,7 @@ function Toast({
         </span>
       )}
       {p.buttons && p.buttons.length > 0 ? (
-        p.buttons.map((b) => {
-          const variant = b.variant ?? "quiet";
-          return (
-            <button
-              key={b.action}
-              onClick={(e) => {
-                e.stopPropagation();
-                act(b.action);
-              }}
-              style={{
-                fontSize: "calc(var(--ezy-font-scale, 1) * 12px)",
-                fontWeight: 500,
-                padding: "4px 10px",
-                borderRadius: "calc(var(--ezy-radius-scale, 1) * 4px)",
-                background:
-                  variant === "primary"
-                    ? "var(--ezy-accent, #10a37f)"
-                    : variant === "danger"
-                      ? "var(--ezy-red, #e5484d)"
-                      : "var(--ezy-surface, rgba(255,255,255,0.06))",
-                color:
-                  variant === "quiet" ? "var(--ezy-text-secondary, rgba(230,237,243,0.8))" : "#fff",
-                border:
-                  variant === "quiet"
-                    ? "1px solid var(--ezy-border, rgba(255,255,255,0.12))"
-                    : "none",
-                cursor: "pointer",
-                flexShrink: 0,
-                whiteSpace: "nowrap",
-                fontFamily: "inherit",
-              }}
-            >
-              {b.label}
-            </button>
-          );
-        })
+        <ToastButtons buttons={p.buttons} act={act} />
       ) : p.button ? (
         <button
           onClick={(e) => {

@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import type { UnlistenFn } from "@tauri-apps/api/event";
-import { emitOverlayPopup, listenOverlayAction } from "./overlay-bridge";
+import { emitOverlayPopup, listenOverlayAction, type OverlayRect } from "./overlay-bridge";
 import { useDismissOnOutsidePointer } from "./overlay-dismiss";
 
 /**
@@ -10,7 +10,15 @@ import { useDismissOnOutsidePointer } from "./overlay-dismiss";
  * (solid status cards). Must stay JSON-safe — it crosses the event bus.
  */
 export type OverlayToastPayload = {
-  placement: "bottom-center" | "bottom-right";
+  /** anchored = top-right INSIDE the popup's rect (the hook's `rect`), for a
+   *  card that belongs to one pane; falls back to bottom-right without one. */
+  placement: "bottom-center" | "bottom-right" | "anchored";
+  /** card = two lines (title as headline, detail under it) with the buttons on
+   *  their own row — the approval prompt. Default is the single-line row. */
+  layout?: "row" | "card";
+  /** Card layout only: a 3px rail down the left edge in this color — the
+   *  project's own color, the same cue the vertical tab bar uses. */
+  railColor?: string;
   /** surface = themed card (--ezy-surface-raised); solid = colored status bg. */
   variant: "surface" | "solid";
   /** Background for the solid variant (e.g. "#dc2626"). */
@@ -48,11 +56,18 @@ export function useOverlayViewportPopup(opts: {
   kind: string;
   open: boolean;
   payload: unknown;
+  /** Anchor rect for placements that use one (`anchored`); zero otherwise. */
+  rect?: OverlayRect | null;
+  /** Default true. A prompt that must be ANSWERED (approval) passes false: a
+   *  click elsewhere is the user going on with their work, not a verdict. */
+  dismissOnOutsidePointer?: boolean;
   onAction?: (action: string) => void;
 }): void {
   const { id, kind, open } = opts;
   // Serialize so a new inline payload object each render doesn't re-emit.
   const payloadJson = JSON.stringify(opts.payload ?? null);
+  const rectJson = JSON.stringify(opts.rect ?? null);
+  const dismissOnOutside = opts.dismissOnOutsidePointer !== false;
   // Keep the latest handler without resubscribing the action listener.
   const onActionRef = useRef(opts.onAction);
   onActionRef.current = opts.onAction;
@@ -60,7 +75,9 @@ export function useOverlayViewportPopup(opts: {
   // Outside-click dismissal (see overlay-dismiss.ts): report it as the same
   // "__dismiss__" action the overlay used to bounce back from its backdrop, so
   // owners need no new branch.
-  useDismissOnOutsidePointer(open, () => onActionRef.current?.("__dismiss__"));
+  useDismissOnOutsidePointer(open && dismissOnOutside, () =>
+    onActionRef.current?.("__dismiss__"),
+  );
 
   // Close only on open→false / unmount (payloadJson deliberately excluded —
   // payload updates must overwrite the popup in place, not close/reopen it).
@@ -81,14 +98,14 @@ export function useOverlayViewportPopup(opts: {
         id,
         kind,
         open: true,
-        rect: { x: 0, y: 0, width: 0, height: 0 },
+        rect: (JSON.parse(rectJson) as OverlayRect | null) ?? { x: 0, y: 0, width: 0, height: 0 },
         payload: JSON.parse(payloadJson),
       });
     send();
     // Keepalive for the overlay's ghost-sweep (the bus is fire-and-forget).
     const iv = setInterval(send, 750);
     return () => clearInterval(iv);
-  }, [id, kind, open, payloadJson]);
+  }, [id, kind, open, payloadJson, rectJson]);
 
   useEffect(() => {
     if (!open) return;
@@ -113,6 +130,8 @@ export function useOverlayToast(opts: {
   id: string;
   open: boolean;
   payload: OverlayToastPayload | null;
+  rect?: OverlayRect | null;
+  dismissOnOutsidePointer?: boolean;
   onAction?: (action: string) => void;
 }): void {
   useOverlayViewportPopup({
@@ -120,6 +139,8 @@ export function useOverlayToast(opts: {
     kind: "toast",
     open: opts.open,
     payload: opts.payload,
+    rect: opts.rect,
+    dismissOnOutsidePointer: opts.dismissOnOutsidePointer,
     onAction: opts.onAction,
   });
 }

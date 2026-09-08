@@ -2481,7 +2481,13 @@ export default function TerminalPane({
           onToggleCollapse={onToggleCollapse}
         />
       )}
-      <div className="flex-1 min-h-0 relative" style={{ backgroundColor: containerBg }}>
+      {/* data-terminal-surface: the part of the pane below the header — what an
+          approval card anchors to, the same rect a native pane's anchor div is. */}
+      <div
+        className="flex-1 min-h-0 relative"
+        data-terminal-surface
+        style={{ backgroundColor: containerBg }}
+      >
         <div
           ref={containerRef}
           className="h-full w-full"
