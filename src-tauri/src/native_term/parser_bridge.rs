@@ -305,13 +305,6 @@ fn worker_loop(
     // Notification / progress OSCs (9, 99, 777). Same pre-scan rationale as
     // Osc133Scanner: alacritty_terminal does not surface these to its listener.
     let mut notify_scanner = OscNotifyScanner::new();
-    // Synchronized output (DECSET 2026). While a program holds an update open
-    // we withhold the render wake so a frame split across PTY reads is never
-    // presented half-drawn.
-    let mut sync_scanner = SyncOutputScanner::new();
-    let mut in_sync = false;
-    let mut sync_since = std::time::Instant::now();
-
     // R3 scroll-coalescer. We cache the last emitted display_offset and rate-
     // limit emissions to ~50ms so smooth wheel scrolling doesn't flood the bus.
     let mut last_emitted_offset: Option<usize> = None;
@@ -327,28 +320,15 @@ fn worker_loop(
     let mut last_alt_screen: Option<(bool, bool)> = None;
 
     loop {
-        // While a synchronized update is open we must be able to time out even
-        // if the program sends NOTHING further: the wake is withheld during
-        // sync, so the win32 watchdog (which compares batch counts) sees no
-        // change either and cannot rescue a pane stuck mid-update. Waiting with
-        // a deadline is what makes the DEC-mandated escape hatch actually fire.
-        let bytes = if in_sync {
-            match rx.recv_timeout(std::time::Duration::from_millis(SYNC_TIMEOUT_MS as u64)) {
-                Ok(b) => b,
-                Err(RecvTimeoutError::Timeout) => {
-                    // Update never closed — release the frame we withheld.
-                    in_sync = false;
-                    wake.notify();
-                    continue;
-                }
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-        } else {
-            match rx.recv() {
-                Ok(b) => b,
-                Err(_) => break,
-            }
-        };
+        // VTE buffers synchronized output itself. Its deadline is authoritative:
+        // a timeout must FLUSH that buffer, not just wake a renderer with an old grid.
+        let received = receive_batch(&rx, &processor);
+        let disconnected = matches!(received, Err(RecvTimeoutError::Disconnected));
+        let flush_sync = received.is_err();
+        if disconnected && processor.sync_timeout().sync_timeout().is_none() {
+            break;
+        }
+        let bytes = received.unwrap_or_default();
 
         batches += 1;
         total_bytes += bytes.len() as u64;
@@ -360,13 +340,6 @@ fn worker_loop(
         //    to block the parse on a Tauri broadcast.
         let osc_hits: Vec<(char, Option<i32>)> = osc_scanner.feed(&bytes);
         let notify_hits = notify_scanner.feed(&bytes);
-        if let Some(begin) = sync_scanner.feed(&bytes) {
-            if begin && !in_sync {
-                sync_since = std::time::Instant::now();
-            }
-            in_sync = begin;
-        }
-
         // 2) Lock the Term across the whole batch — single contiguous parse,
         //    no .await inside. Other readers (get_buffer_lines etc.) wait
         //    briefly. Keep this window TIGHT: no Tauri emits while held.
@@ -374,8 +347,15 @@ fn worker_loop(
         for byte in &bytes {
             processor.advance(&mut *t, *byte);
         }
+        // Check after every read too: continuous output must not postpone the
+        // deadline indefinitely. EOF also publishes any final buffered frame.
+        if flush_sync
+            || processor.sync_timeout().sync_timeout()
+                .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            processor.stop_sync(&mut *t);
+        }
         let pt = t.grid().cursor.point;
-        let snippet = capture_last_line(&t);
         // Snapshot what the post-parse OSC 133 events should reference.
         // `absLine` is the absolute grid line (relative to scrollback origin):
         // base_y = -history_size(); abs_line = base_y + cursor.line + history.
@@ -391,28 +371,11 @@ fn worker_loop(
             || t.mode().contains(TermMode::MOUSE_MOTION);
         drop(t); // release before any eprintln / app.emit
 
-        // P3b: wake the render thread for this batch — AFTER the Term lock
-        // drop (the paint path re-locks the Term in sync_from_term) and
-        // BEFORE the slow eprintln/emit tail so the repaint isn't delayed
-        // behind console IO.
-        //
-        // Synchronized output: while a program holds an update open (DECSET
-        // 2026) the wake is WITHHELD, so a repaint arriving across several PTY
-        // reads is presented once, whole, rather than half-drawn. The timeout
-        // is the spec's required escape hatch — a program that dies between
-        // BSU and ESU must not freeze the pane.
-        let sync_expired = sync_since.elapsed().as_millis() >= SYNC_TIMEOUT_MS;
-        if in_sync && sync_expired {
-            in_sync = false;
-        }
-        if !in_sync {
+        // The parser commits a complete frame while holding the Term lock,
+        // so wheel/paint readers cannot observe half of a synchronized redraw.
+        if processor.sync_timeout().sync_timeout().is_none() {
             wake.notify();
         }
-
-        eprintln!(
-            "[native_term] term {} batch={} bytes={} total={} cursor=(line={}, col={}) last_line=\"{}\"",
-            term_id, batches, bytes.len(), total_bytes, pt.line.0, pt.column.0, snippet
-        );
 
         // Emit `cursor` if the rounded logical-px position has moved. We use
         // the viewport-relative cursor line — alacritty's Line is signed and
@@ -514,6 +477,9 @@ fn worker_loop(
                     );
                 }
             }
+        }
+        if disconnected {
+            break;
         }
     }
     eprintln!("[native_term] term {} worker exited after {} batches / {} bytes", term_id, batches, total_bytes);
@@ -642,65 +608,18 @@ impl Osc133Scanner {
     }
 }
 
-/// Synchronized-output scanner (DECSET 2026, "BSU/ESU").
-///
-/// A program wraps a whole repaint in `CSI ? 2026 h` … `CSI ? 2026 l` to say
-/// "do not paint until I am done" — without it a frame split across PTY reads
-/// can be presented half-updated (tearing).
-///
-/// MADE must implement this itself: alacritty_terminal 0.24.2 explicitly
-/// IGNORES the mode (`NamedPrivateMode::SyncUpdate => ()` in both its set and
-/// unset handlers, and it reports the mode as Reset). Upstream alacritty does
-/// the buffering in its event loop, which MADE does not use — it drives the
-/// Term directly. So the Term carries no flag to read and the gate lives here.
-///
-/// This must land BEFORE MADE advertises a TERM_PROGRAM: Claude gates
-/// `syncOutput` on recognising the terminal, so claiming an identity without
-/// this would switch on exactly the tearing it prevents.
-pub(crate) struct SyncOutputScanner {
-    /// Bytes of `\x1b[?2026` matched so far.
-    matched: usize,
-}
-
-/// The literal prefix shared by BSU and ESU; the next byte is 'h' or 'l'.
-const SYNC_PREFIX: &[u8] = b"\x1b[?2026";
-
-/// Longest a synchronized update may hold the screen. The DEC spec makes this
-/// a required escape hatch: a program that crashes between BSU and ESU must not
-/// freeze the pane forever.
-pub(crate) const SYNC_TIMEOUT_MS: u128 = 150;
-
-impl SyncOutputScanner {
-    pub(crate) fn new() -> Self {
-        Self { matched: 0 }
-    }
-
-    /// Returns the LAST begin/end transition seen in this batch, if any.
-    /// `Some(true)` = ended inside a synchronized update, `Some(false)` = the
-    /// update closed. Only the final transition matters: the caller's question
-    /// is simply "may I paint now".
-    pub(crate) fn feed(&mut self, bytes: &[u8]) -> Option<bool> {
-        let mut last: Option<bool> = None;
-        for &b in bytes {
-            if self.matched == SYNC_PREFIX.len() {
-                // Prefix complete — this byte selects begin vs end.
-                match b {
-                    b'h' => last = Some(true),
-                    b'l' => last = Some(false),
-                    _ => {}
-                }
-                self.matched = 0;
-                continue;
-            }
-            if b == SYNC_PREFIX[self.matched] {
-                self.matched += 1;
-            } else {
-                // Restart, but allow this byte to begin a fresh match so
-                // "\x1b\x1b[?2026h" is not missed.
-                self.matched = usize::from(b == SYNC_PREFIX[0]);
-            }
+/// Wait only until VTE's current synchronized-update deadline. VTE extends
+/// it on a new BSU; using a second scanner would disagree on split/combined
+/// controls, buffer-limit flushes, and timeouts.
+fn receive_batch(
+    rx: &Receiver<Vec<u8>>,
+    processor: &Processor,
+) -> Result<Vec<u8>, RecvTimeoutError> {
+    match processor.sync_timeout().sync_timeout() {
+        Some(deadline) => {
+            rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
         }
-        last
+        None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
     }
 }
 
@@ -897,10 +816,8 @@ fn parse_d_exit(kind: char, payload: &[u8]) -> Option<i32> {
 
 #[cfg(test)]
 mod tests {
-    //! R1.a evidence test. Run with:
+    //! Parser and redraw regression tests. Run with:
     //!   `cargo test --manifest-path src-tauri/Cargo.toml native_term::parser_bridge -- --nocapture`
-    //! Demonstrates a synthetic PTY-byte stream driving the parser end-to-end,
-    //! producing the per-batch eprintln evidence team-lead asked for.
 
     use super::*;
     use crate::native_term::pty_route;
@@ -961,32 +878,125 @@ mod tests {
             pt.line.0
         );
     }
-}
-
-/// Pull the line containing the cursor, trimmed of trailing whitespace, max
-/// 80 visible chars. R1.a-only diagnostic — R1.b will read the full grid.
-fn capture_last_line(term: &Term<TermListener>) -> String {
-    use alacritty_terminal::index::{Column, Line};
-    let grid = term.grid();
-    let line = grid.cursor.point.line;
-    let cols = grid.columns();
-    let mut s = String::with_capacity(80);
-    for c in 0..cols {
-        let cell = &grid[Line(line.0)][Column(c)];
-        let ch = cell.c;
-        if ch == '\u{0}' {
-            break;
-        }
-        s.push(ch);
-        if s.chars().count() >= 80 {
-            s.push('…');
-            break;
-        }
+    fn bridge_for_test() -> (crossbeam_channel::Sender<Vec<u8>>, ParserBridge) {
+        let (tx, rx) = crossbeam_channel::bounded(64);
+        let bridge = ParserBridge::spawn(
+            9010,
+            80,
+            24,
+            10_000,
+            rx,
+            Arc::new(Mutex::new((9.0, 17.0))),
+            Arc::new(RenderWake::new(0)),
+            None,
+        );
+        (tx, bridge)
     }
-    let trimmed = s.trim_end().to_string();
-    // escape for eprintln safety — replace control chars with their hex form
-    trimmed
-        .chars()
-        .map(|c| if (c as u32) < 0x20 { format!("\\x{:02x}", c as u32) } else { c.to_string() })
-        .collect()
+
+    fn first_line(term: &Term<TermListener>) -> String {
+        use alacritty_terminal::index::{Column, Line};
+        (0..term.columns())
+            .map(|c| term.grid()[Line(0)][Column(c)].c)
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    }
+
+    #[test]
+    fn synchronized_redraw_flushes_when_writer_goes_quiet() {
+        let (tx, bridge) = bridge_for_test();
+        // Deliberately omit ESU. Keep the sender connected: EOF cannot rescue us.
+        tx.send(b"\x1b[?2026hnew frame".to_vec()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if first_line(&bridge.term.lock().unwrap()) == "new frame" {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sync timeout never flushed VTE"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        tx.send(b" continues".to_vec()).unwrap();
+        drop(tx);
+        bridge._worker.join().unwrap();
+        assert_eq!(
+            first_line(&bridge.term.lock().unwrap()),
+            "new frame continues"
+        );
+    }
+
+    #[test]
+    fn synchronized_redraw_flushes_on_disconnect() {
+        let (tx, bridge) = bridge_for_test();
+        tx.send(b"\x1b[?2026hfinal frame".to_vec()).unwrap();
+        drop(tx);
+        bridge._worker.join().unwrap();
+        assert_eq!(first_line(&bridge.term.lock().unwrap()), "final frame");
+    }
+
+    #[test]
+    fn split_redraw_is_atomic_and_keeps_bottom_scrollable() {
+        use alacritty_terminal::grid::Scroll;
+        let mut term = Term::new(
+            Config::default(),
+            &TermDims {
+                columns: 80,
+                screen_lines: 24,
+            },
+            TermListener {
+                term_id: 9011,
+                app: None,
+            },
+        );
+        let mut processor: Processor = Processor::new();
+        for _ in 0..100 {
+            for b in b"history\r\n" {
+                processor.advance(&mut term, *b);
+            }
+        }
+        term.scroll_display(Scroll::Delta(20));
+        let old_offset = term.grid().display_offset();
+        // Codex-style history insertion above a fixed composer, with every
+        // control split across reads. No intermediate grid is published.
+        for b in b"\x1b[?2026h\x1b[1;20r\x1b[20;1H\r\nnew history\x1b[r" {
+            processor.advance(&mut term, *b);
+        }
+        assert_eq!(term.grid().display_offset(), old_offset);
+        // A user can reach bottom even while the redraw is buffered.
+        term.scroll_display(Scroll::Bottom);
+        for b in b"\x1b[?2026l" {
+            processor.advance(&mut term, *b);
+        }
+        assert_eq!(term.grid().display_offset(), 0);
+        assert!(processor.sync_timeout().sync_timeout().is_none());
+    }
+
+    #[test]
+    fn combined_sync_mode_uses_parser_deadline() {
+        let mut term = Term::new(
+            Config::default(),
+            &TermDims {
+                columns: 80,
+                screen_lines: 24,
+            },
+            TermListener {
+                term_id: 9012,
+                app: None,
+            },
+        );
+        let mut processor: Processor = Processor::new();
+        for b in b"\x1b[?25;2026hbuffered" {
+            processor.advance(&mut term, *b);
+        }
+        assert!(processor.sync_timeout().sync_timeout().is_some());
+        let (_tx, rx) = crossbeam_channel::bounded(1);
+        assert!(matches!(
+            receive_batch(&rx, &processor),
+            Err(RecvTimeoutError::Timeout)
+        ));
+        processor.stop_sync(&mut term);
+        assert_eq!(first_line(&term), "buffered");
+    }
 }

@@ -113,14 +113,9 @@ fn start_reader_thread(
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    // Native-terminal side-channel: when a native_term is
-                    // attached to this pty_id, mirror the byte slice into the
-                    // parser bridge's crossbeam channel. Bounded(64) + try_send
-                    // means a stalled consumer is dropped, not back-pressured.
-                    // The JS branch below stays authoritative during rollout.
-                    if let Some(tx) = crate::native_term::pty_route::sender_for(id) {
-                        let _ = tx.try_send(buf[..n].to_vec());
-                    }
+                    // Preserve the native parser's byte stream under redraw
+                    // bursts. Backpressure is confined to this PTY's reader.
+                    crate::native_term::pty_route::send_output(id, &buf[..n]);
                     // Raw body: delivered to JS as an ArrayBuffer. The default
                     // Serialize path turned each chunk into a JSON array of
                     // numbers (~4x the bytes) that the main webview then had to

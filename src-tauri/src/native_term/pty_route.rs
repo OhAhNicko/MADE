@@ -1,15 +1,14 @@
 // PTY-to-native-terminal byte routing.
 //
-// `pty.rs::start_reader_thread` reads bytes from the PTY master and currently
-// forwards them to JS via the existing Tauri Channel. In R1 we add a *side*
-// channel: when a native-term-id is attached to a pty-id (via the public
-// `link` function), pty.rs side-emits the byte slice into a bounded crossbeam
-// channel. The native-term's parser_bridge worker thread drains it.
+// `pty.rs::start_reader_thread` reads bytes from the PTY master. When a native
+// term is attached (via `link`), it delivers the bytes to that term's parser
+// bridge through a bounded crossbeam channel, then forwards them to JS for
+// activity/session detection through the Tauri Channel.
 //
-// **Bounded(64)** per migration plan risk #3 — we use `try_send` so a stalled
-// consumer is dropped on the floor rather than back-pressuring the PTY reader.
-// R1 keeps the JS branch authoritative; native route is observe-only. R1.c
-// flips the source of truth once the production command surface lands.
+// The native renderer is authoritative. Its bounded queue applies backpressure
+// to this PTY's reader when full: dropping even one block can lose an ANSI
+// control, corrupt scrollback, or strand VTE inside a synchronized redraw.
+// Registry locks are released before waiting; other panes remain independent.
 
 use crossbeam_channel::{bounded, Receiver, Sender};
 use std::collections::HashMap;
@@ -77,7 +76,7 @@ pub fn close_channel(term_id: u32) {
 /// Sender corresponding to the term_id linked to `pty_id`, if any.
 ///
 /// Cloning the Sender is cheap (Arc internally). We clone-and-return rather
-/// than holding the mutex across the try_send so PTY reads don't serialize.
+/// than holding the mutex across a blocking send so PTY reads don't serialize.
 pub fn sender_for(pty_id: u32) -> Option<Sender<Vec<u8>>> {
     let term_id = pty_to_term()
         .lock()
@@ -112,4 +111,59 @@ pub fn sender_for_term(term_id: u32) -> Option<Sender<Vec<u8>>> {
         .expect("pty_route senders poisoned")
         .get(&term_id)
         .cloned()
+}
+
+/// Deliver every byte in order. Waiting is safe on the dedicated PTY reader,
+/// with neither the route registry nor the Term locked. A disconnected parser
+/// is a normal teardown; continue delivering output to JS in that case.
+pub fn send_output(pty_id: u32, bytes: &[u8]) {
+    if let Some(tx) = sender_for(pty_id) {
+        let _ = tx.send(bytes.to_vec());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn full_native_queue_preserves_every_block_in_order() {
+        let id = 9020;
+        let rx = create_channel(id);
+        link(id, id);
+        for n in 0..CHANNEL_CAPACITY {
+            send_output(id, &[n as u8]);
+        }
+        let (done_tx, done_rx) = bounded(1);
+        let worker = std::thread::spawn(move || {
+            send_output(id, b"\x1b[?2026l");
+            done_tx.send(()).unwrap();
+        });
+        // The old try_send silently discarded this terminator on a full queue.
+        let blocked = done_rx.recv_timeout(Duration::from_millis(30)).is_err();
+        for n in 0..CHANNEL_CAPACITY {
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                vec![n as u8]
+            );
+        }
+        let terminator = rx.recv_timeout(Duration::from_secs(2));
+        worker.join().unwrap();
+        unlink(id);
+        close_channel(id);
+        assert!(blocked, "full queue must backpressure its producer");
+        assert_eq!(terminator.unwrap(), b"\x1b[?2026l");
+    }
+
+    #[test]
+    fn disconnected_native_queue_does_not_block_pty_reader() {
+        let id = 9021;
+        let rx = create_channel(id);
+        link(id, id);
+        drop(rx);
+        send_output(id, b"tail");
+        unlink(id);
+        close_channel(id);
+    }
 }
