@@ -31,7 +31,7 @@
 
 set -euo pipefail
 
-REPO_SLUG="OhAhNicko/SleekCode"
+REPO_SLUG="OhAhNicko/MADE"
 MANIFEST_REL="scripts/release-groups.txt"
 PLACEHOLDER="<describe>"
 

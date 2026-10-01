@@ -1,12 +1,13 @@
-# Commit groups for the Codex native scrolling fix.
+# Commit groups for the GitHub repository rename to MADE.
 # Read by scripts/release.sh; subjects become the release notes.
 
-fix(terminal): prevent native panes getting stuck during Codex redraws by preserving queued output and flushing interrupted synchronized updates
-  src-tauri/src/pty.rs
-  src-tauri/src/native_term/pty_route.rs
-  src-tauri/src/native_term/parser_bridge.rs
-  MEMORY.md
+fix(updater): use the renamed MADE repository for updates, version installs and release notes
+  src-tauri/tauri.conf.json
+  src-tauri/src/lib.rs
+  src/lib/release-notes.ts
 
-chore(release): prepare v0.3.6 metadata
-  package-lock.json
+chore(release): migrate release tooling and instructions to the MADE repository
+  scripts/release.sh
   scripts/release-groups.txt
+  .claude/skills/release/SKILL.md
+  package-lock.json
