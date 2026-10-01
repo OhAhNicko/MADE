@@ -14,7 +14,7 @@
 
 // Repo hosting the GitHub releases the updater pulls from (mirrors the
 // updater endpoint in tauri.conf.json).
-export const RELEASES_REPO = "OhAhNicko/SleekCode";
+export const RELEASES_REPO = "OhAhNicko/MADE";
 
 // The ChangelogModal renders notes as pre-wrap PLAIN TEXT, so strip the
 // markdown the GitHub release body is written in (headings, emphasis, code,

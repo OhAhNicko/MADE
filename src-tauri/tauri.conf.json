@@ -55,7 +55,7 @@
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDM5MEVENzdCNkJDNkMwMTIKUldRU3dNWnJlOWNPT1Zvak5mM1VoR0w3WDhOOU55WVpaeW9VcjdIbXlMcDRFL01OdmVaYzA0dzUK",
       "endpoints": [
-        "https://github.com/OhAhNicko/SleekCode/releases/latest/download/latest.json"
+        "https://github.com/OhAhNicko/MADE/releases/latest/download/latest.json"
       ],
       "windows": {
         "installMode": "passive"

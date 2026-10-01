@@ -4369,7 +4369,7 @@ async fn updater_install_version(
     }
 
     let url = format!(
-        "https://github.com/OhAhNicko/SleekCode/releases/download/v{version}/latest.json"
+        "https://github.com/OhAhNicko/MADE/releases/download/v{version}/latest.json"
     );
 
     let updater = app
