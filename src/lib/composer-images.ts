@@ -1,0 +1,115 @@
+import type { ChatImage, ChatMessage } from "./composer-turns";
+import type { TerminalBackend } from "../types";
+
+// Only the application's capture filenames are inferred from plain text.
+// Other paths must come from an attachment we sent or a structured CLI event.
+const capturePath = /(?:^|\s)((?:[A-Za-z]:[\\/]|\/)(?:[^\s\\"<>/]+[\\/])*(?:Users[\\/][^\\/\r\n]+[\\/]AppData[\\/]Local[\\/]Temp[\\/])?made(?:-dev)?[\\/]clipboard-\d{10,16}\.png)(?=$|\s)/gi;
+const captureFile = /(?:^|[\\/])made(?:-dev)?[\\/]clipboard-\d+(?:-[^\\/]*)?\.png$/i;
+
+// A CLI can echo a manually attached file as plain text with spaces. Remember
+// only the mappings MADE actually sent, scoped to this window and session.
+const sentBySession = new Map<string, ChatImage[]>();
+
+export function recalledImages(session: string | undefined) {
+  return (session && sentBySession.get(session)) || [];
+}
+
+export function rememberImages(session: string | undefined, images: readonly ChatImage[]) {
+  if (!session || !images.length) return;
+  sentBySession.delete(session);
+  if (sentBySession.size >= 64) sentBySession.delete(sentBySession.keys().next().value!);
+  sentBySession.set(session, images.map(({ path, localPath, capture }) => ({ path, localPath, capture })));
+}
+
+export function localImagePath(raw: string, backend: TerminalBackend, cwd: string, distro?: string | null) {
+  let path = raw;
+  if (/^file:\/\/\//i.test(path)) {
+    try { path = decodeURIComponent(new URL(path).pathname).replace(/^\/([A-Za-z]:\/)/, "$1"); }
+    catch { return; }
+  }
+  path = path.replace(/\\/g, "/");
+  if (backend === "ssh" || !path || path.startsWith("//") || /[\u0000-\u001f]/.test(path) ||
+      /(^|\/)\.\.(\/|$)/.test(path) || /:(?!\/)/.test(path) || /^[a-z]{2,}:/i.test(path) ||
+      !/\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(path)) return;
+  if (!/^(?:\/|[a-z]:\/)/i.test(path)) path = cwd.replace(/[\\/]+$/, "") + "/" + path;
+  if (backend === "wsl" && path.startsWith("/")) {
+    if (/^\/mnt\/[a-z]\//i.test(path)) path = path[5].toUpperCase() + ":" + path.slice(6);
+    else if (distro && /^[\w.-]+$/.test(distro)) path = "//wsl.localhost/" + distro + path;
+    else return;
+  }
+  return backend === "native" ? path : path.replace(/\//g, "\\");
+}
+
+// The same capture can be echoed by the CLI under its WSL or Windows path.
+export function pathKey(raw: string) {
+  let path = raw.replace(/\\/g, "/");
+  if (path.startsWith("file:///")) {
+    try { path = decodeURIComponent(new URL(path).pathname).replace(/^\/([A-Za-z]:\/)/, "$1"); }
+    catch { return path; }
+  }
+  path = path.replace(/^\/mnt\/([a-z])\//i, "$1:/");
+  return /^[a-z]:\//i.test(path) ? path.toLowerCase() : path;
+}
+
+export function imageKey(image: ChatImage) {
+  return image.path ? pathKey(image.path) : image.localPath || image.source?.join(":") || "";
+}
+
+export function isCapture(image: ChatImage, captures: ReadonlySet<string>) {
+  return image.capture || [image.path, image.localPath].some(p => !!p && (captureFile.test(p) || captures.has(pathKey(p))));
+}
+
+/** A tool call, result and completed event can arrive in separate polls.
+ * Keep the original position, real path and available inline fallback. */
+export function mergeMessages(previous: ChatMessage[], incoming: ChatMessage[]) {
+  const rows = [...previous];
+  const byId = new Map(rows.map((row, i) => [row.id, i]));
+  for (const row of incoming) {
+    const index = row.id ? byId.get(row.id) : undefined;
+    if (row.id && !row.text && !row.images?.length) {
+      if (index != null) rows[index] = { ...rows[index], output: row.output };
+    } else if (index != null && row.role === "image") {
+      const earlier = rows[index];
+      const images = row.images?.map((img, i) => ({ ...earlier.images?.[i], ...img }));
+      rows[index] = { ...row, images, text: earlier.text === "Generated image" ? earlier.text : row.text };
+    } else {
+      if (row.id) byId.set(row.id, rows.length);
+      rows.push(row);
+    }
+  }
+  return rows;
+}
+
+/** Keep the prompt passed to the CLI intact. Strip only known, successfully
+ * attached paths from its presentation, including image-only messages. */
+export function displayMessage(row: ChatMessage, known: readonly ChatImage[]): ChatMessage {
+  if (row.role !== "user") return row;
+  let text = row.text;
+  const images = new Map<string, ChatImage>();
+  for (const img of row.images ?? []) images.set(imageKey(img), img);
+  for (const img of known) {
+    if (img.path && text.includes(img.path)) {
+      const key = imageKey(img);
+      images.set(key, { ...images.get(key), ...img });
+    }
+  }
+  for (const img of images.values()) {
+    if (img.path) text = text.split(img.path).join("");
+  }
+  text = text.replace(capturePath, (_, path) => {
+    images.set(pathKey(path), { path, capture: true });
+    return "";
+  });
+  return images.size ? { ...row, text: text.trim(), images: Array.from(images.values()) } : row;
+}
+
+export function sessionImages(rows: readonly ChatMessage[], captures: ReadonlySet<string>) {
+  const found = new Map<string, ChatImage>();
+  for (const row of rows) {
+    for (const image of row.images ?? []) {
+      const key = imageKey(image);
+      if (key && !isCapture(image, captures)) found.set(key, { ...found.get(key), ...image });
+    }
+  }
+  return Array.from(found.values());
+}

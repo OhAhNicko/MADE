@@ -2,7 +2,8 @@ import { useEffect, useRef, useCallback } from "react";
 import { invoke, Channel } from "@tauri-apps/api/core";
 import type { TerminalType } from "../types";
 import { sessionStillExists } from "../lib/session-exists";
-import { claudeSessionIdArgs, firstPromptArgs, getTerminalConfig, getPooledInitCommand, isWslTerminal, toWslPath, getSshCommand, getYoloFlag, safePaneId } from "../lib/terminal-config";
+import { claudeSessionIdArgs, firstPromptArgs, getTerminalConfig, getPooledInitCommand, isWslTerminal, toWslPath, getSshCommand, safePaneId } from "../lib/terminal-config";
+import { launchPermission, permissionArgs, type PermissionMode } from "../lib/composer-permissions";
 import { shellPsModeFor } from "../lib/shell-mode";
 import { notePtyChunk } from "../lib/pty-flood-stats";
 import { wslReady } from "../lib/wsl-cache";
@@ -37,7 +38,7 @@ interface UsePtyOptions {
    *  auto-start) MUST key on this, not on React mount: on cold boot the spawn
    *  awaits WSL/CLI caches for seconds, so anything mount-timed writes into
    *  the void. */
-  onSpawned?: () => void;
+  onSpawned?: (permission?: PermissionMode) => void;
   injectShellIntegration?: boolean;
   /** When false, PTY spawn is deferred until the terminal has measured
    *  its real dimensions via fitAddon.fit(). This prevents spawning at
@@ -46,8 +47,7 @@ interface UsePtyOptions {
   /** Bump to trigger PTY kill + re-spawn (restart). */
   restartKey?: number;
   composerArgs?: string[];
-  /** When true, YOLO flag is always applied regardless of current global setting. */
-  forceYolo?: boolean;
+  composerPermission?: PermissionMode;
   /** Per-tab backend override (wsl/windows). Falls back to global setting if omitted. */
   backend?: TerminalBackend;
   /** When set, signals usePty that the resulting PTY will be routed through
@@ -72,7 +72,7 @@ export function usePty({
   ready = true,
   restartKey = 0,
   composerArgs = [],
-  forceYolo = false,
+  composerPermission,
   backend: backendProp,
 }: UsePtyOptions) {
   const ptyIdRef = useRef<number | null>(null);
@@ -105,9 +105,6 @@ export function usePty({
   injectShellIntegrationRef.current = injectShellIntegration;
   // Per-tab backend takes priority; fall back to global setting
   const backendRef = useRef<TerminalBackend>(backendProp ?? useAppStore.getState().terminalBackend ?? "wsl");
-  // Force YOLO on restart — preserves launch-time YOLO state regardless of global toggle
-  const forceYoloRef = useRef(forceYolo);
-  forceYoloRef.current = forceYolo;
 
   const onDataRef = useRef(onData);
   onDataRef.current = onData;
@@ -168,16 +165,22 @@ export function usePty({
       // SUPPORT-24920 instead of the investigation prompt. Peek, not take —
       // nameTicketSession still consumes the entry at session-id mint time.
       //
-      // Codex and Gemini ticket panes park too, but claim far less of this:
+      // Codex and Antigravity ticket panes park too, but claim far less of this:
       // `--name`, `--session-id`, `--permission-mode` and `--fork-session` are
-      // Claude flags with no equivalent, so they take only `-m` plus their
-      // first prompt (see firstPromptArgs — Gemini needs `-i` there, not a
+      // Claude flags with no equivalent, so they take only a model override plus their
+      // first prompt (see firstPromptArgs — Antigravity needs `-i` there, not a
       // positional), and their rail row is named once the pane detects its
       // session id (see Workspace's onSessionResumeId).
       const parkedTicket =
-        terminalType === "claude" || terminalType === "codex" || terminalType === "gemini"
+        terminalType === "claude" || terminalType === "codex" || terminalType === "agy"
           ? peekTicketForTerminal(termId)
           : undefined;
+      const permission = launchPermission(terminalType, {
+        override: composerPermission,
+        globalYolo: !!useAppStore.getState().cliYolo[terminalType],
+        remote: !!currentServerId,
+        ticket: !!parkedTicket,
+      });
 
       if (currentServerId) {
         const server = useAppStore.getState().servers.find((s) => s.id === currentServerId);
@@ -215,15 +218,12 @@ export function usePty({
         // lets the pane claim its session without mtime guessing), and the
         // parked first prompt as the positional LAST argument. Without these
         // a remote ticket pane spawned silently promptless and railless.
-        const remoteClaudeArgs: string[] = [];
+        const remoteClaudeArgs = permissionArgs(terminalType, permission);
         if (parkedTicket && terminalType !== "claude") {
-          // Codex/Gemini: `-m <slug>` is the only launch flag they share here.
-          if (parkedTicket.model) remoteClaudeArgs.push("-m", parkedTicket.model);
+          // Ticket model overrides use the CLI’s own model flag.
+          if (parkedTicket.model) remoteClaudeArgs.push(terminalType === "agy" ? "--model" : "-m", parkedTicket.model);
         } else if (parkedTicket) {
           remoteClaudeArgs.push("--name", parkedTicketName(parkedTicket));
-          // Jira ticket panes start in auto permission mode — the whole point
-          // of a ticket pane is unattended investigation.
-          remoteClaudeArgs.push("--permission-mode", "auto");
           if (parkedTicket.model) remoteClaudeArgs.push("--model", parkedTicket.model);
           if (parkedTicket.fork) {
             // Duplicate-as-fork: resume the SOURCE conversation into a NEW
@@ -299,18 +299,12 @@ export function usePty({
             backend: backendRef.current,
           });
         }
-        const yoloFlag = getYoloFlag(terminalType);
-        if (yoloFlag && (forceYoloRef.current || useAppStore.getState().cliYolo[terminalType])) {
-          extraArgs.push(yoloFlag);
-        }
+        extraArgs.push(...permissionArgs(terminalType, permission));
         if (parkedTicket && terminalType !== "claude") {
-          // Codex/Gemini — see the twin in the SSH branch above.
-          if (parkedTicket.model) extraArgs.push("-m", parkedTicket.model);
+          // Codex/Antigravity — see the twin in the SSH branch above.
+          if (parkedTicket.model) extraArgs.push(terminalType === "agy" ? "--model" : "-m", parkedTicket.model);
         } else if (parkedTicket) {
           extraArgs.push("--name", parkedTicketName(parkedTicket));
-          // Jira ticket panes start in auto permission mode — the whole point
-          // of a ticket pane is unattended investigation.
-          extraArgs.push("--permission-mode", "auto");
           if (parkedTicket.model) extraArgs.push("--model", parkedTicket.model);
           if (parkedTicket.fork) {
             // Duplicate-as-fork — see the twin in the SSH branch above.
@@ -323,7 +317,7 @@ export function usePty({
             nameTicketSession(termId, parkedTicket.fork.newSessionId, currentWorkingDir || "");
           }
         }
-        console.log(`[PTY] spawn ${terminalType}`, extraArgs.length ? `extraArgs: ${extraArgs.join(" ")}` : "(no extra args)", `forceYolo=${forceYoloRef.current}`);
+        console.log(`[PTY] spawn ${terminalType}`, extraArgs.length ? `extraArgs: ${extraArgs.join(" ")}` : "(no extra args)");
         // Terminal identity advertised to the CLI (TERM_PROGRAM). Read at
         // spawn so a settings change applies to the next pane without a
         // restart.
@@ -508,7 +502,7 @@ export function usePty({
             env: {
               TERM: "xterm-256color",
               COLORTERM: "truecolor",
-              ...(terminalType === "claude" || terminalType === "codex" || terminalType === "gemini"
+              ...(terminalType === "claude" || terminalType === "codex" || terminalType === "agy"
                 ? { MADE_PANE_ID: safePaneId(termId) }
                 : {}),
             },
@@ -532,7 +526,7 @@ export function usePty({
           invoke("pty_resize", { ptyId: id, cols: pc, rows: pr });
         }
 
-        onSpawnedRef.current?.();
+        onSpawnedRef.current?.(permission);
 
         if (currentInjectShellIntegration) {
           setTimeout(() => {

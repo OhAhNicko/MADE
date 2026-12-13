@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useAppStore } from "../store";
 import type { TerminalType } from "../types";
+import type { PermissionMode } from "../lib/composer-permissions";
 import { inspectDialog } from "../lib/composer-dialog";
 import type { Screen } from "./useComposerScreen";
 import { nativeTermSetComposerEnabled, type NativeTermId } from "../lib/native-term-bridge";
@@ -17,7 +18,13 @@ export function useMadeComposer(type: TerminalType, available: boolean, nativeId
   // card replies and delayed Enter as soon as the pane changes process.
   const current = useRef<symbol | null>(null);
   const [pty, setPty] = useState<symbol | null>(null);
-  const setReady = useCallback((ready: boolean) => {
+  const [launchedPermission, setLaunchedPermission] = useState<PermissionMode>();
+  const [selection, setSelection] = useState<{ type: TerminalType; mode: PermissionMode }>();
+  const setPermission = useCallback((mode?: PermissionMode) => {
+    setSelection(mode ? { type, mode } : undefined);
+  }, [type]);
+  const setReady = useCallback((ready: boolean, mode?: PermissionMode) => {
+    if (ready) setLaunchedPermission(mode);
     current.current = ready ? Symbol() : null;
     setPty(current.current);
   }, []);
@@ -27,6 +34,8 @@ export function useMadeComposer(type: TerminalType, available: boolean, nativeId
   useEffect(() => {
     setReady(false);
     setModel(undefined);
+    setSelection(undefined);
+    setLaunchedPermission(undefined);
     return () => { current.current = null; };
   }, [type, setReady]);
   const [override, setOverride] = useState<boolean>();
@@ -54,7 +63,7 @@ export function useMadeComposer(type: TerminalType, available: boolean, nativeId
   function paste(text: string, write: (keys: string) => void, read: () => Promise<Screen>) {
     if (!isCurrent() || pasting.current === pty) return false;
     pasting.current = pty;
-    const content = text + (type === "gemini" ? " " : "");
+    const content = text;
     const delay = type === "claude" ? 150 + Math.min(Math.max(0, content.length - 200), 1850) : 80;
     write("\x1b[200~" + content + "\x1b[201~");
     window.setTimeout(async () => {
@@ -72,7 +81,8 @@ export function useMadeComposer(type: TerminalType, available: boolean, nativeId
     }, delay);
     return true;
   }
-  return { ready: pty !== null, setReady, isCurrent, paste, setModel, args: model?.type === type ? model.args : undefined,
+  return { launchedPermission, setPermission, permissionOverride: selection?.type === type ? selection.mode : undefined,
+    ready: pty !== null, setReady, isCurrent, paste, setModel, args: model?.type === type ? model.args : undefined,
     open, docked, chat: docked && !showTerminal, alwaysVisible: automatic,
     toggleRef, setTerminal, close: useCallback(() => setOverride(false), []) };
 }

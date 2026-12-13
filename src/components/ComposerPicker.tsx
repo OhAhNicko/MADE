@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { LuCheck, LuChevronDown, LuSearch, LuZap } from "react-icons/lu";
-import { SiClaude, SiGooglegemini, SiOpenai } from "react-icons/si";
+import { SiClaude, SiOpenai } from "react-icons/si";
+import { AntigravityIcon } from "./AntigravityIcon";
 import { getCachedDistro } from "../lib/wsl-cache";
 import { confirmAction } from "../lib/prompt-modal";
 import { getTerminalActions } from "../lib/terminal-actions";
@@ -31,10 +32,11 @@ export default function ComposerPicker({ terminalId, terminalType: cli, backend,
   const [effort, setEffort] = useState("");
   const [fast, setFast] = useState(false);
   const [highlight, setHighlight] = useState(0);
-  const Logo = cli === "codex" ? SiOpenai : cli === "claude" ? SiClaude : SiGooglegemini;
+  const Logo = cli === "codex" ? SiOpenai : cli === "claude" ? SiClaude : AntigravityIcon;
   const active = context?.model || state.args?.[1] || "";
   const current = models.find(m => m.id === active || m.name === active) ??
     models.find(m => cli !== "codex" && active.toLowerCase().includes(m.id));
+  const modelName = current?.name || active.replace(/^gpt-/, "GPT-").replace(/-[a-z]/g, s => s.toUpperCase()) || (cli === "codex" ? "Codex" : cli === "claude" ? "Claude" : "Antigravity CLI");
   const model = draft ?? current ?? models[0];
   const options = model?.efforts ?? [];
   const activeEffort = context?.effort ?? state.args?.find(a => a.startsWith("model_reasoning_effort="))?.split("=")[1] ??
@@ -89,18 +91,20 @@ export default function ComposerPicker({ terminalId, terminalType: cli, backend,
   }
 
   return <div ref={box} className="mc-picker">
-    <button className="mc-model" aria-label="Choose model" aria-expanded={open} onClick={() => {
+    <button className="mc-model" aria-label="Choose model" aria-expanded={open}
+      data-tooltip={[modelName, effortName(activeEffort || "")].filter(Boolean).join(" · ")}
+      onClick={() => {
       setOpen(!open); setFilter(""); setDraft(undefined); setHighlight(0); setEffort("");
       setFast(!!state.args?.includes("service_tier=fast"));
     }}>
-      <Logo size={12}/><strong>{current?.name || active.replace(/^gpt-/, "GPT-").replace(/-[a-z]/g, s => s.toUpperCase()) || (cli === "codex" ? "Codex" : cli === "claude" ? "Claude" : "Gemini")}</strong>
+      <Logo size={12}/><strong>{modelName}</strong>
       {activeEffort && <span>{effortName(activeEffort)}</span>}<LuChevronDown size={12}/>
     </button>
     {open && <div role="dialog" aria-label="Model and effort" data-mc-popup className="mc-model-dialog"
       onKeyDown={e => {
         if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setOpen(false); }
       }}>
-      <label><LuSearch size={14}/><input autoFocus value={filter} placeholder="Search all models and agents..."
+      <label><LuSearch size={14}/><input autoFocus value={filter} placeholder={cli === "agy" ? "Enter a model ID" : "Search all models and agents..."}
         onChange={e => { setFilter(e.target.value); setHighlight(0); }}
         onKeyDown={e => {
           if (e.key === "Enter") {
@@ -121,6 +125,7 @@ export default function ComposerPicker({ terminalId, terminalType: cli, backend,
             {m.name}{(draft ?? current)?.id === m.id && <LuCheck size={14}/>}
           </button>)}
           {!shown.length && (custom ? <button onClick={() => select({ id: filter, name: filter, efforts: [] })}>Use {filter}</button>
+            : cli === "agy" ? <p>Run agy models for available IDs or use /model in the terminal.</p>
             : <p>{loading ? "Reading CLI models…" : "Enter an exact model ID to use it."}</p>)}
         </div>
       </div>

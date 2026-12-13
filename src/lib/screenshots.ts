@@ -163,7 +163,9 @@ export function measureDataUri(dataUri: string): Promise<{ width: number; height
  * there is nothing to bake, the original is returned untouched and no file is
  * written.
  */
-export async function materializeMarkup(img: ClipboardImage): Promise<ClipboardImage> {
+export async function materializeMarkup(
+  img: ClipboardImage, saveToSession?: (image: ClipboardImage) => void,
+): Promise<ClipboardImage> {
   const ann = useAnnotationStore.getState();
   const shapes = ann.shapes[img.id] ?? [];
   const rawCrop = ann.crop[img.id] ?? null;
@@ -184,6 +186,16 @@ export async function materializeMarkup(img: ClipboardImage): Promise<ClipboardI
   try {
     const base64 = await flattenToPng(img.dataUri, shapes, crop, natural);
     const saved = await saveAnnotated(base64);
+    if (saveToSession) {
+      const copy: ClipboardImage = {
+        id: crypto.randomUUID(), timestamp: Date.now(), winPath: saved.path,
+        dataUri: saved.data_uri, bytes: dataUriBytes(saved.data_uri), source: "external",
+        width: Math.round(crop?.w ?? natural.w), height: Math.round(crop?.h ?? natural.h),
+      };
+      saveToSession(copy);
+      ann.clear(img.id);
+      return copy;
+    }
     const id = useClipboardImageStore.getState().addDerivedImage({
       winPath: saved.path,
       // tempPath too — it is what `filesFor` hands the delete guard, so

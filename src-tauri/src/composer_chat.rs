@@ -3,13 +3,14 @@
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-const TAIL: u64 = 4 * 1024 * 1024;
-const GEMINI_LIMIT: u64 = 32 * 1024 * 1024;
+// Image-bearing JSONL records can exceed the old 4 MiB transcript tail.
+const TAIL: u64 = 24 * 1024 * 1024;
+const RECORD_LIMIT: u64 = 32 * 1024 * 1024;
 const KEEP: usize = 400;
 
 fn valid_id(id: &str) -> bool {
@@ -47,7 +48,13 @@ fn rollout(root: &Path, id: &str) -> Option<PathBuf> {
     files.into_iter().map(|(p, _)| p).find(|p| matches(p))
 }
 
-fn locate(cli: &str, backend: &str, project: &str, id: &str, distro: Option<&str>) -> Option<PathBuf> {
+fn locate(
+    cli: &str,
+    backend: &str,
+    project: &str,
+    id: &str,
+    distro: Option<&str>,
+) -> Option<PathBuf> {
     // Metadata-only cache. A newly minted id may not have a file yet.
     type Cache = HashMap<String, (Instant, Option<PathBuf>)>;
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
@@ -68,7 +75,7 @@ fn locate(cli: &str, backend: &str, project: &str, id: &str, distro: Option<&str
                 if cli == "codex" {
                     super::JiraCli::Codex
                 } else {
-                    super::JiraCli::Gemini
+                    super::JiraCli::Agy
                 },
                 distro,
             )?,
@@ -84,7 +91,17 @@ fn locate(cli: &str, backend: &str, project: &str, id: &str, distro: Option<&str
                     .unwrap_or_else(|| home.join(".codex"));
                 rollout(&root, id)
             }
-            "gemini" => super::find_gemini_chat_by_id(home.to_str()?, id),
+            "agy" => {
+                let logs = home
+                    .join(".gemini/antigravity-cli/brain")
+                    .join(id)
+                    .join(".system_generated/logs");
+                // The smaller log can truncate long requests and replies.
+                ["transcript_full.jsonl", "transcript.jsonl"]
+                    .into_iter()
+                    .map(|name| logs.join(name))
+                    .find(|path| path.is_file())
+            }
             "claude" => {
                 let name = format!("{id}.jsonl");
                 let normalized = project.replace('\\', "/");
@@ -93,8 +110,11 @@ fn locate(cli: &str, backend: &str, project: &str, id: &str, distro: Option<&str
                 if exact.is_file() {
                     return Some(exact);
                 }
-                let folder =
-                    super::find_claude_project_dir(home.to_str()?, &normalized.replace('/', "\\"), ':')?;
+                let folder = super::find_claude_project_dir(
+                    home.to_str()?,
+                    &normalized.replace('/', "\\"),
+                    ':',
+                )?;
                 Some(folder.join(name)).filter(|p| p.is_file())
             }
             _ => None,
@@ -122,17 +142,25 @@ fn limited(s: &str, max: usize) -> String {
 }
 
 // Whitelist text parts. In particular do not serialize unknown blocks,
-// images, tool arguments, or Gemini thought summaries as message text.
+// images, tool arguments, or thought summaries as message text.
 fn content(value: &Value) -> String {
     if let Some(s) = value.as_str() {
         return limited(s, 65536);
     }
     let Some(parts) = value.as_array() else {
-        return String::new();
+        return if value["thought"] == true {
+            String::new()
+        } else {
+            limited(value["text"].as_str().unwrap_or(""), 65536)
+        };
     };
     let mut text = String::new();
     for p in parts {
-        if matches!(p["type"].as_str(), Some("text" | "output_text") | None) && p["thought"] != true {
+        if matches!(
+            p["type"].as_str(),
+            Some("text" | "input_text" | "output_text") | None
+        ) && p["thought"] != true
+        {
             if let Some(t) = p["text"].as_str() {
                 if !text.is_empty() {
                     text.push('\n');
@@ -163,11 +191,19 @@ fn message(out: &mut Vec<Value>, role: &str, body: &Value) {
 
 fn call(out: &mut Vec<Value>, id: &Value, name: &Value, args: &Value) {
     let Some(name) = name.as_str() else { return };
+    // A view call can be the only image record when a CLI omits binary
+    // output. A later structured result supersedes this path by call id.
+    if matches!(name, "view_image" | "Read" | "read_file") {
+        if let Some(path) = local_image(&args["path"]).or_else(|| local_image(&args["file_path"])) {
+            image_activity(out, id, false, vec![path]);
+            return;
+        }
+    }
     let mut label = limited(name, 100);
     let agent = matches!(name, "spawn_agent" | "Task" | "Agent");
     if matches!(
         name,
-        "exec_command" | "shell_command" | "shell" | "Bash" | "run_shell_command"
+        "exec_command" | "shell_command" | "shell" | "Bash" | "run_shell_command" | "run_command"
     ) {
         if let Some(cmd) = args["cmd"].as_str().or_else(|| args["command"].as_str()) {
             label = limited(cmd, 4096);
@@ -186,6 +222,11 @@ fn call(out: &mut Vec<Value>, id: &Value, name: &Value, args: &Value) {
 
 fn result(out: &mut Vec<Value>, id: &Value, body: &Value) {
     let Some(id) = id.as_str() else { return };
+    let images = part_images(body);
+    if !images.is_empty() {
+        image_activity(out, &Value::String(id.to_owned()), false, images);
+        return;
+    }
     let raw = content(body);
     let output = limited(&raw, 8192);
     if let Some(row) = out.iter_mut().rev().find(|row| row["id"] == id) {
@@ -196,14 +237,188 @@ fn result(out: &mut Vec<Value>, id: &Value, body: &Value) {
     }
 }
 
+// Only accept structured image fields from public transcript events. In
+// particular never fetch URLs from responses, Markdown or ordinary chat text.
+fn local_image(value: &Value) -> Option<Value> {
+    let path = value.as_str()?;
+    if path.len() > 4096 || path.contains(['\0', '\n', '\r']) || path.starts_with("data:") {
+        return None;
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("://") && !lower.starts_with("file:///") {
+        return None;
+    }
+    let ext = lower.rsplit_once('.')?.1;
+    matches!(
+        ext,
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "avif"
+    )
+    .then(|| json!({"path":path}))
+}
+
+fn embedded(data: &str, media: Option<&str>) -> Option<Value> {
+    let (mime, payload) = if let Some(uri) = data.strip_prefix("data:") {
+        uri.split_once(";base64,")?
+    } else {
+        let mime = media.unwrap_or_else(|| {
+            if data.starts_with("/9j/") {
+                "image/jpeg"
+            } else if data.starts_with("UklGR") {
+                "image/webp"
+            } else if data.starts_with("R0lGOD") {
+                "image/gif"
+            } else {
+                "image/png"
+            }
+        });
+        (mime, data)
+    };
+    if !matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" | "image/avif"
+    ) || payload.is_empty()
+        || payload.len() > 22 * 1024 * 1024
+        || !payload
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        return None;
+    }
+    Some(json!({"dataUri":format!("data:{mime};base64,{payload}")}))
+}
+
+fn part_image(part: &Value) -> Option<Value> {
+    if part["thought"] == true {
+        return None;
+    }
+    if let Some(inline) = part.get("inlineData") {
+        return embedded(inline["data"].as_str()?, Some(inline["mimeType"].as_str()?));
+    }
+    match part["type"].as_str()? {
+        "local_image" => local_image(&part["path"]),
+        "image" if part["source"]["type"] == "base64" => {
+            let src = &part["source"];
+            embedded(src["data"].as_str()?, Some(src["media_type"].as_str()?))
+        }
+        "image" | "input_image" | "output_image" => {
+            let uri = part["image_url"].as_str()?;
+            if uri.starts_with("data:") {
+                embedded(uri, None)
+            } else {
+                local_image(&part["image_url"])
+            }
+        }
+        _ => None,
+    }
+}
+
+fn part_images(body: &Value) -> Vec<Value> {
+    match body.as_array() {
+        Some(parts) => parts.iter().filter_map(part_image).collect(),
+        None => part_image(body).into_iter().collect(),
+    }
+}
+
+fn image_activity(out: &mut Vec<Value>, id: &Value, generated: bool, images: Vec<Value>) {
+    if images.is_empty() {
+        return;
+    }
+    let label = if generated {
+        "Generated image"
+    } else {
+        "Viewed image"
+    };
+    out.push(json!({"role":"image", "id":id.as_str(), "text":label, "images":images}));
+}
+
+fn generation(out: &mut Vec<Value>, p: &Value) {
+    if matches!(
+        p["status"].as_str(),
+        Some("failed" | "cancelled" | "canceled" | "in_progress")
+    ) {
+        return;
+    }
+    let id = p.get("call_id").unwrap_or(&p["id"]);
+    let path = p
+        .get("saved_path")
+        .or_else(|| p.get("savedPath"))
+        .and_then(local_image);
+    let inline = p["result"].as_str().and_then(|s| embedded(s, None));
+    if let Some(mut image) = inline.or_else(|| path.clone()) {
+        if let Some(p) = path {
+            image["path"] = p["path"].clone();
+        }
+        image_activity(out, id, true, vec![image]);
+    }
+}
+
+fn user_message(out: &mut Vec<Value>, body: &Value, images: Vec<Value>) {
+    let before = out.len();
+    message(out, "user", body);
+    if images.is_empty() {
+        return;
+    }
+    if out.len() == before {
+        if !content(body).trim().is_empty() {
+            return;
+        }
+        out.push(json!({"role":"user","text":""}));
+    }
+    out[before]["images"] = Value::Array(images);
+}
+
 fn codex(out: &mut Vec<Value>, row: &Value) {
     let p = &row["payload"];
     match (row["type"].as_str(), p["type"].as_str()) {
-        (Some("event_msg"), Some("user_message")) => message(out, "user", &p["message"]),
+        (Some("event_msg"), Some("user_message")) => {
+            let mut images: Vec<Value> = p["images"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().filter(|s| s.starts_with("data:")))
+                .filter_map(|s| embedded(s, None))
+                .collect();
+            images.extend(
+                p["local_images"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(local_image),
+            );
+            user_message(out, &p["message"], images);
+        }
+        (Some("event_msg"), Some("item_completed")) => {
+            let item = &p["item"];
+            match item["type"].as_str() {
+                Some("UserMessage") => {
+                    user_message(out, &item["content"], part_images(&item["content"]))
+                }
+                Some("ImageView") => image_activity(
+                    out,
+                    &item["id"],
+                    false,
+                    local_image(&item["path"]).into_iter().collect(),
+                ),
+                Some("ImageGeneration") => generation(out, item),
+                Some("Extension") if item["kind"] == "image_gen.generation" => {
+                    generation(out, item)
+                }
+                _ => {}
+            }
+        }
+        (Some("event_msg"), Some("view_image_tool_call")) => image_activity(
+            out,
+            &p["call_id"],
+            false,
+            local_image(&p["path"]).into_iter().collect(),
+        ),
+        (Some("event_msg"), Some("image_generation_end"))
+        | (Some("response_item"), Some("image_generation_call")) => generation(out, p),
         (Some("response_item"), Some("message"))
             if p["role"] == "assistant" && p["phase"] != "analysis" =>
         {
-            message(out, "assistant", &p["content"])
+            message(out, "assistant", &p["content"]);
+            image_activity(out, &p["id"], true, part_images(&p["content"]));
         }
         (Some("response_item"), Some("function_call" | "custom_tool_call")) => {
             let args = p["arguments"]
@@ -213,7 +428,7 @@ fn codex(out: &mut Vec<Value>, row: &Value) {
                 out,
                 &p["call_id"],
                 &p["name"],
-                args.as_ref().unwrap_or(&Value::Null),
+                args.as_ref().unwrap_or(&p["arguments"]),
             );
         }
         (Some("response_item"), Some("function_call_output" | "custom_tool_call_output")) => {
@@ -231,61 +446,188 @@ fn claude(out: &mut Vec<Value>, row: &Value) {
         return;
     };
     let body = &row["message"]["content"];
+    if role == "user" {
+        user_message(out, body, part_images(body));
+    }
     if let Some(parts) = body.as_array() {
         for p in parts {
             match p["type"].as_str() {
-                Some("text") => message(out, role, &p["text"]),
+                Some("text") if role == "assistant" => message(out, role, &p["text"]),
+                Some("image") if role == "assistant" => {
+                    image_activity(out, &Value::Null, true, part_images(p))
+                }
                 Some("tool_use") => call(out, &p["id"], &p["name"], &p["input"]),
                 Some("tool_result") => result(out, &p["tool_use_id"], &p["content"]),
                 _ => {}
             }
         }
-    } else {
+    } else if role == "assistant" {
         message(out, role, body);
     }
 }
 
-fn gemini(out: &mut Vec<Value>, doc: &Value) {
-    let Some(rows) = doc["messages"].as_array() else {
+// Antigravity's transcript is a step log. Only explicit user requests,
+// public planner replies and approved tool fields belong in the composer.
+fn agy(out: &mut Vec<Value>, row: &Value) {
+    if row["status"] != "DONE" {
+        return;
+    }
+    match (row["type"].as_str(), row["source"].as_str()) {
+        (Some("USER_INPUT"), Some("USER_EXPLICIT")) => {
+            let Some(raw) = row["content"].as_str() else {
+                return;
+            };
+            // The request may be followed by private workspace metadata.
+            let text = if let Some((_, rest)) = raw.split_once("<USER_REQUEST>") {
+                let Some((prompt, _)) = rest.split_once("</USER_REQUEST>") else {
+                    return;
+                };
+                prompt.trim_matches(['\r', '\n'])
+            } else {
+                raw
+            };
+            message(out, "user", &json!(text));
+        }
+        (Some("PLANNER_RESPONSE"), Some("MODEL")) => {
+            if row["content"].is_string() {
+                message(out, "assistant", &row["content"]);
+            }
+            for tool in row["tool_calls"].as_array().into_iter().flatten() {
+                // Short transcripts JSON-encode each argument separately.
+                let arg = |key: &str| {
+                    let raw = tool["args"][key].as_str()?;
+                    Some(serde_json::from_str::<String>(raw).unwrap_or_else(|_| raw.to_owned()))
+                };
+                let args = match tool["name"].as_str() {
+                    Some("read_file") => json!({"path":arg("Path")}),
+                    Some("run_command") => json!({"command":arg("CommandLine")}),
+                    _ => Value::Null,
+                };
+                call(out, &tool["id"], &tool["name"], &args);
+            }
+        }
+        _ => {}
+    }
+}
+
+// The polling response carries tiny references into a validated transcript,
+// never the multi-megabyte data URIs themselves. The thumbnail reader repeats
+// the same public-record parser for one bounded record on demand.
+fn image_slots(rows: &mut [Value]) -> impl Iterator<Item = &mut Value> {
+    rows.iter_mut()
+        .filter_map(|row| row.get_mut("images")?.as_array_mut())
+        .flatten()
+        .filter(|im| im.get("dataUri").is_some())
+}
+
+fn mark_images(rows: &mut [Value], offset: u64, size: usize) {
+    for (index, image) in image_slots(rows).enumerate() {
+        image.as_object_mut().unwrap().remove("dataUri");
+        image["source"] = json!([offset, size, index]);
+    }
+}
+
+fn parse_record(cli: &str, bytes: &[u8], out: &mut Vec<Value>) {
+    let Ok(row) = serde_json::from_slice::<Value>(bytes) else {
         return;
     };
-    for row in rows.iter().skip(rows.len().saturating_sub(KEEP)) {
-        match row["type"].as_str() {
-            Some("user") => message(out, "user", &row["content"]),
-            Some("gemini") => {
-                message(out, "assistant", &row["content"]);
-                if let Some(tools) = row["toolCalls"].as_array() {
-                    for tool in tools {
-                        call(out, &tool["id"], &tool["name"], &tool["args"]);
-                        let output = &tool["result"][0]["functionResponse"]["response"]["output"];
-                        if !output.is_null() {
-                            result(out, &tool["id"], output);
-                        }
-                    }
-                }
-            }
-            _ => {}
+    match cli {
+        "codex" => codex(out, &row),
+        "claude" => claude(out, &row),
+        "agy" => agy(out, &row),
+        _ => {}
+    }
+}
+
+fn read_image(cli: &str, path: &Path, [offset, len, index]: [u64; 3]) -> Result<Value, String> {
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    if len == 0
+        || len > RECORD_LIMIT
+        || offset.saturating_add(len) > file.metadata().map_err(|e| e.to_string())?.len()
+    {
+        return Err("Invalid chat image reference".into());
+    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| e.to_string())?;
+    let mut bytes = vec![0; len as usize];
+    file.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+    // An on-demand read must begin at a record boundary, never at an
+    // arbitrary object nested in an instruction or hidden reasoning block.
+    if bytes.last() != Some(&b'\n') {
+        return Err("Partial chat record".into());
+    }
+    if offset > 0 {
+        let mut boundary = [0];
+        file.seek(SeekFrom::Start(offset - 1))
+            .map_err(|e| e.to_string())?;
+        file.read_exact(&mut boundary).map_err(|e| e.to_string())?;
+        if boundary[0] != b'\n' {
+            return Err("Invalid chat image reference".into());
         }
     }
+    let mut rows = vec![];
+    parse_record(cli, &bytes, &mut rows);
+    let data = image_slots(&mut rows)
+        .nth(index as usize)
+        .map(|im| im["dataUri"].take())
+        .ok_or("Chat image unavailable")?;
+    Ok(data)
 }
 
 // Commit through the last newline only. A JSONL writer can flush midway
 // through a record (including midway through a UTF-8 code point).
-fn lines(cli: &str, bytes: &[u8], skip_first: bool, out: &mut Vec<Value>) -> u64 {
-    let Some(last) = bytes.iter().rposition(|b| *b == b'\n') else {
-        return 0;
-    };
-    for line in bytes[..last].split(|b| *b == b'\n').skip(usize::from(skip_first)) {
-        let Ok(row) = serde_json::from_slice::<Value>(line) else {
+fn lines(cli: &str, bytes: &[u8], start: u64, skip_first: bool, out: &mut Vec<Value>) -> u64 {
+    let mut consumed = 0;
+    for (i, line) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
+        if line.last() != Some(&b'\n') {
+            break;
+        }
+        if i != 0 || !skip_first {
+            let at = out.len();
+            parse_record(cli, line, out);
+            mark_images(&mut out[at..], start + consumed, line.len());
+        }
+        consumed += line.len() as u64;
+    }
+    consumed
+}
+
+// When history is truncated, include images older than the rolling chat window.
+// Keep only media rows and read one record at a time.
+fn gallery(cli: &str, path: &Path) -> Result<Value, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let mut rows = vec![];
+    let mut reader = std::io::BufReader::new(file);
+    let mut offset = 0;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = reader
+            .by_ref()
+            .take(RECORD_LIMIT)
+            .read_until(b'\n', &mut line)
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        if line.last() != Some(&b'\n') {
+            offset += n as u64 + reader.skip_until(b'\n').map_err(|e| e.to_string())? as u64;
             continue;
-        };
-        if cli == "codex" {
-            codex(out, &row);
-        } else {
-            claude(out, &row);
+        }
+        let mut chunk = vec![];
+        lines(cli, &line, offset, false, &mut chunk);
+        rows.extend(chunk.into_iter().filter(|row| row["images"].is_array()));
+        offset += n as u64;
+    }
+    // Older image metadata is for the filmstrip alone. Never ship
+    // old prompts or tool outputs as part of the gallery index.
+    for row in &mut rows {
+        row["text"] = Value::String(String::new());
+        if let Some(fields) = row.as_object_mut() {
+            fields.remove("output");
         }
     }
-    (last + 1) as u64
+    Ok(Value::Array(rows))
 }
 
 fn read_chat(cli: &str, path: &Path, previous: &str) -> Result<Value, String> {
@@ -303,33 +645,37 @@ fn read_chat(cli: &str, path: &Path, previous: &str) -> Result<Value, String> {
     }
     let mut rows = Vec::new();
     let mut reset = true;
-    let committed = if cli == "gemini" {
-        if size > GEMINI_LIMIT {
-            return Err("Chat transcript too large. Open Terminal.".into());
-        }
-        let doc =
-            serde_json::from_reader(std::io::BufReader::new(file.take(size))).map_err(|e| e.to_string())?;
-        gemini(&mut rows, &doc);
-        size
+    let mut parts = previous.split(':');
+    let offset = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let old_size = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    if offset <= old_size && old_size > 0 && size > old_size && size - offset <= TAIL {
+        reset = false;
+    }
+    let start = if reset {
+        size.saturating_sub(TAIL)
     } else {
-        let mut parts = previous.split(':');
-        let offset = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        let old_size = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        if offset <= old_size && old_size > 0 && size > old_size && size - offset <= TAIL {
-            reset = false;
-        }
-        let start = if reset { size.saturating_sub(TAIL) } else { offset };
-        file.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
-        let mut bytes = Vec::new();
-        file.take(size - start)
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
-        start + lines(cli, &bytes, reset && start > 0, &mut rows)
+        offset
     };
+    file.seek(SeekFrom::Start(start))
+        .map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(size - start)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    let committed = start + lines(cli, &bytes, start, reset && start > 0, &mut rows);
+    let truncated = rows.len() > KEEP || (reset && size > TAIL);
     if rows.len() > KEEP {
         rows.drain(..rows.len() - KEEP);
     }
-    Ok(json!({"cursor":format!("{committed}{suffix}"),"reset":reset,"messages":rows}))
+    Ok(
+        json!({"cursor":format!("{committed}{suffix}"),"reset":reset,"truncated":truncated,"messages":rows}),
+    )
 }
 
 #[tauri::command]
@@ -340,9 +686,11 @@ pub async fn composer_chat_read(
     session_id: String,
     distro: Option<String>,
     cursor: Option<String>,
+    image: Option<[u64; 3]>,
+    all_images: Option<bool>,
 ) -> Result<Value, String> {
     if !valid_id(&session_id)
-        || !matches!(cli.as_str(), "claude" | "codex" | "gemini")
+        || !matches!(cli.as_str(), "claude" | "codex" | "agy")
         || !matches!(backend.as_str(), "wsl" | "windows" | "native")
         || distro
             .as_deref()
@@ -354,9 +702,21 @@ pub async fn composer_chat_read(
         return Err("Invalid chat session".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let Some(path) = locate(&cli, &backend, &project_path, &session_id, distro.as_deref()) else {
+        let Some(path) = locate(
+            &cli,
+            &backend,
+            &project_path,
+            &session_id,
+            distro.as_deref(),
+        ) else {
             return Ok(json!({"cursor":cursor,"reset":false,"messages":[]}));
         };
+        if let Some(reference) = image {
+            return read_image(&cli, &path, reference);
+        }
+        if all_images == Some(true) {
+            return gallery(&cli, &path);
+        }
         read_chat(&cli, &path, cursor.as_deref().unwrap_or(""))
     })
     .await
@@ -365,7 +725,10 @@ pub async fn composer_chat_read(
 
 // Read the backend's own Codex catalog. Only picker metadata crosses IPC.
 #[tauri::command]
-pub async fn composer_codex_models(backend: String, distro: Option<String>) -> Result<Vec<Value>, String> {
+pub async fn composer_codex_models(
+    backend: String,
+    distro: Option<String>,
+) -> Result<Vec<Value>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let home = match backend.as_str() {
             "wsl" if !distro.as_deref().is_some_and(|d| d.contains(['/', '\\', ':']) || d == "..") =>
@@ -407,7 +770,7 @@ mod tests {
             "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"half"
         );
         let mut out = vec![];
-        let next = lines("codex", data.as_bytes(), false, &mut out);
+        let next = lines("codex", data.as_bytes(), 0, false, &mut out);
         assert_eq!(
             out,
             vec![
@@ -422,7 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_tools_and_gemini_thoughts_remain_separate_from_text() {
+    fn claude_tools_and_thoughts_remain_separate_from_text() {
         let mut out = vec![];
         claude(
             &mut out,
@@ -435,10 +798,9 @@ mod tests {
             &json!({"type":"user","message":{"content":[
             {"type":"tool_result","tool_use_id":"c","content":"ok"}]}}),
         );
-        gemini(
+        claude(
             &mut out,
-            &json!({"messages":[{"type":"gemini","thoughts":["hidden"],"content":[
-            {"text":"hidden","thought":true},{"text":"shown"}]}]}),
+            &json!({"type":"assistant","message":{"content":"shown"}}),
         );
         assert_eq!(
             out,
@@ -457,6 +819,92 @@ mod tests {
         message(&mut rows, "assistant", &json!(prompt));
         assert_eq!(rows[0]["text"], "Read @STATE");
         assert_eq!(rows[1]["text"], prompt);
+    }
+
+    #[test]
+    fn image_history_points_at_the_right_record_and_ignores_hidden_data() {
+        let path = std::env::temp_dir().join(format!("made-test-{}.jsonl", uuid::Uuid::new_v4()));
+        let records = [
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"","images":["data:image/png;base64,QUJD","https://example.invalid/a.png"]}}),
+            json!({"type":"response_item","payload":{"type":"reasoning","result":"SElEREVO"}}),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"view_image","arguments":"{\"path\":\"/tmp/a.png\"}","call_id":"call"}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"call","output":[{"type":"input_image","image_url":"data:image/jpeg;base64,REVG"}]}}),
+            json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"Extension","kind":"image_gen.generation","id":"img","result":"R0hJ","savedPath":"/tmp/g.png"}}}),
+        ];
+        let bytes = records.iter().map(|r| format!("{r}\n")).collect::<String>();
+        std::fs::write(&path, bytes).unwrap();
+        let data = read_chat("codex", &path, "").unwrap();
+        assert!(!data.to_string().contains("base64"));
+        assert!(!data.to_string().contains("example.invalid"));
+        let rows = data["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["role"], "user");
+        assert_eq!(rows[1]["images"][0]["path"], "/tmp/a.png");
+        assert_eq!(rows[2]["text"], "Viewed image");
+        assert_eq!(rows[3]["text"], "Generated image");
+        assert_eq!(rows[3]["images"][0]["path"], "/tmp/g.png");
+        for (i, encoded) in [(0, "QUJD"), (2, "REVG"), (3, "R0hJ")] {
+            let reference = serde_json::from_value(rows[i]["images"][0]["source"].clone()).unwrap();
+            let uri = read_image("codex", &path, reference).unwrap();
+            assert!(uri.as_str().unwrap().ends_with(encoded));
+        }
+        assert!(read_image("codex", &path, [10, 0, 0]).is_err());
+        assert_eq!(
+            gallery("codex", &path).unwrap().as_array().unwrap().len(),
+            4
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn claude_keeps_images_with_their_own_turns() {
+        let mut out = vec![];
+        let image = json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"QUJD"}});
+        claude(
+            &mut out,
+            &json!({"type":"user","message":{"content":[image,{"type":"text","text":"Describe this"}]}}),
+        );
+        claude(
+            &mut out,
+            &json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"r","content":[image]}]}}),
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0]["text"], "Describe this");
+        assert_eq!(out[0]["images"][0]["dataUri"], "data:image/png;base64,QUJD");
+        assert_eq!(out[1]["text"], "Viewed image");
+    }
+
+    #[test]
+    fn agy_reads_only_the_public_turn_and_ignores_metadata_and_partial_records() {
+        let records = [
+            json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE",
+                "content":"<USER_REQUEST>\nCheck the build\n</USER_REQUEST>\n<ADDITIONAL_METADATA>hidden</ADDITIONAL_METADATA>"}),
+            json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","content":"hidden"}),
+            json!({"type":"USER_INPUT","source":"SYSTEM","status":"DONE","content":"hidden"}),
+            json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>hidden"}),
+            json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"CLEARED","content":"hidden"}),
+            json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","thinking":"hidden","tool_calls":[
+                {"name":"run_command","args":{"CommandLine":"\"npm run build\"","toolSummary":"hidden"}},
+                {"name":"read_file","args":{"Path":"/tmp/shot.png"}}
+            ]}),
+            json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Passed","thinking":"hidden"}),
+        ];
+        let bytes = records.iter().map(|r| format!("{r}\n")).collect::<String>();
+        let mut out = vec![];
+        let partial = format!("{bytes}{{\"source\":\"MODEL\"");
+        assert_eq!(
+            lines("agy", partial.as_bytes(), 0, false, &mut out),
+            bytes.len() as u64
+        );
+        assert_eq!(
+            out,
+            vec![
+                json!({"role":"user","text":"Check the build"}),
+                json!({"role":"command","id":null,"text":"npm run build"}),
+                json!({"role":"image","id":null,"text":"Viewed image","images":[{"path":"/tmp/shot.png"}]}),
+                json!({"role":"assistant","text":"Passed"}),
+            ]
+        );
     }
 
     #[test]

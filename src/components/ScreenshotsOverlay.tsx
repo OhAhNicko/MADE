@@ -30,6 +30,15 @@ import ScreenshotAnnotationLayer from "./ScreenshotAnnotationLayer";
 import ScreenshotAnnotationToolbar from "./ScreenshotAnnotationToolbar";
 
 interface ScreenshotsOverlayProps {
+  /** A conversation owns its own filmstrip. Its project files and transcript
+   * images never participate in global screenshot capture or deletion. */
+  session?: {
+    terminalId: string;
+    images: ClipboardImage[];
+    save: (image: ClipboardImage) => void;
+    load: (image: ClipboardImage) => Promise<ClipboardImage | null>;
+    thumbnail: (image: ClipboardImage) => React.ReactNode;
+  };
   open: boolean;
   /** Screenshot to select when it opens. Falls back to the newest. */
   initialImageId?: string | null;
@@ -114,12 +123,14 @@ const WIN_HANDLES: ReadonlyArray<{ anchor: WinAnchor; style: React.CSSProperties
 ];
 
 export default function ScreenshotsOverlay({
+  session,
   open,
   initialImageId,
   overlayKey,
   onClose,
 }: ScreenshotsOverlayProps) {
-  const images = useClipboardImageStore((s) => s.images);
+  const captures = useClipboardImageStore((s) => session ? null : s.images);
+  const images = session?.images ?? captures ?? [];
   const updateImageMeta = useClipboardImageStore((s) => s.updateImageMeta);
   // Only drives button labels — the actual composer-vs-PTY routing decision
   // lives in attachImage, resolved against the caret pane at attach time.
@@ -129,7 +140,7 @@ export default function ScreenshotsOverlay({
   // the terminal paints straight over the overlay.
   useModalWhen(overlayKey, open);
 
-  const [activeId, setActiveId] = useState<string | null>(null);
+  const [activeId, setActiveId] = useState<string | null>(initialImageId ?? null);
   const [zoomMode, setZoomMode] = useState<"fit" | "manual">("fit");
   const [manualZoom, setManualZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -340,11 +351,22 @@ export default function ScreenshotsOverlay({
   const awaitingCaptureRef = useRef(false);
   const prevCountRef = useRef(images.length);
 
-  const active = useMemo(
+  const selected = useMemo(
     () => images.find((im) => im.id === activeId) ?? images[0] ?? null,
     [images, activeId],
   );
-  const activeIndex = active ? images.findIndex((im) => im.id === active.id) : -1;
+  const activeIndex = selected ? images.findIndex((im) => im.id === selected.id) : -1;
+  // Session rows are just metadata. Only hydrate the selected full-size image.
+  const [loaded, setLoaded] = useState<ClipboardImage | null>();
+  const load = session?.load;
+  useEffect(() => {
+    if (!load || !selected || selected.dataUri) return;
+    let cancelled = false;
+    setLoaded(undefined);
+    void load(selected).then(img => { if (!cancelled) setLoaded(img); });
+    return () => { cancelled = true; };
+  }, [selected, load]);
+  const active = !session || selected?.dataUri ? selected : loaded?.id === selected?.id ? loaded ?? null : null;
 
   const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
 
@@ -536,7 +558,7 @@ export default function ScreenshotsOverlay({
       if (!img) return null;
       setSaving(true);
       try {
-        const target = await materializeMarkup(img);
+        const target = await materializeMarkup(img, session?.save);
         if (target.id !== img.id) {
           setSelectedShapeId(null);
           setActiveId(target.id);
@@ -546,7 +568,7 @@ export default function ScreenshotsOverlay({
         setSaving(false);
       }
     },
-    [],
+    [session?.save],
   );
 
   const attach = useCallback(
@@ -556,10 +578,10 @@ export default function ScreenshotsOverlay({
       // would be the worst possible outcome, so flatten first.
       void flushMarkup(img).then((target) => {
         if (!target) return;
-        void attachImage(target);
+        void attachImage(target, session?.terminalId);
       });
     },
-    [flushMarkup],
+    [flushMarkup, session?.terminalId],
   );
 
   const copyImage = useCallback(
@@ -652,13 +674,13 @@ export default function ScreenshotsOverlay({
 
   const doDelete = useCallback(
     (img: ClipboardImage | null) => {
-      if (!img) return;
+      if (!img || session) return;
       const idx = images.findIndex((im) => im.id === img.id);
       void deleteScreenshot(img);
       selectNeighbour(idx);
       setArmDelete(false);
     },
-    [images, selectNeighbour],
+    [images, selectNeighbour, session],
   );
 
   const newScreenshot = useCallback(() => {
@@ -797,7 +819,7 @@ export default function ScreenshotsOverlay({
           }
           return;
         case "Enter":
-          if (target?.closest("button")) return; // let the focused button act
+          if (!active || target?.closest("button")) return; // let the focused button act
           e.preventDefault();
           attach(active);
           onClose();
@@ -816,6 +838,7 @@ export default function ScreenshotsOverlay({
             setSelectedShapeId(null);
             return;
           }
+          if (session) return;
           if (armDelete) doDelete(active);
           else setArmDelete(true);
           return;
@@ -859,6 +882,7 @@ export default function ScreenshotsOverlay({
     active,
     armDelete,
     armClear,
+    session,
     onClose,
     attach,
     doDelete,
@@ -1053,10 +1077,10 @@ export default function ScreenshotsOverlay({
 
   // Keep the selected thumb in view when the arrow keys walk past the edge.
   useEffect(() => {
-    if (!open || !active) return;
-    const el = stripRef.current?.querySelector<HTMLElement>(`[data-shot-id="${active.id}"]`);
+    if (!open || !selected) return;
+    const el = stripRef.current?.querySelector<HTMLElement>(`[data-shot-id="${CSS.escape(selected.id)}"]`);
     el?.scrollIntoView({ block: "nearest", inline: "center", behavior: "smooth" });
-  }, [open, active?.id]);
+  }, [open, selected?.id]);
 
   // Decided at menu-build time — the menu must never change after it opens.
   const ctxIsExternal =
@@ -1079,20 +1103,19 @@ export default function ScreenshotsOverlay({
                 { actionId: "copy", label: "Copy image" },
                 { actionId: "copy-path", label: "Copy filepath" },
                 { actionId: "reveal", label: "Show in folder" },
-                // Project images are viewed, not owned — removing the row
-                // never touches the file, and the label must say so.
-                {
+                ...(session ? [] : [{
                   actionId: "delete",
                   label: ctxIsExternal ? "Remove from list" : "Delete",
                   danger: !ctxIsExternal,
-                },
+                }]),
               ],
             },
           ],
         }
       : null,
-    onAction: (actionId) => {
-      const img = ctxMenu ? images.find((im) => im.id === ctxMenu.imgId) : null;
+    onAction: async (actionId) => {
+      const row = ctxMenu ? images.find((im) => im.id === ctxMenu.imgId) : null;
+      const img = row && session ? await session.load(row) : row;
       if (!img) return;
       switch (actionId) {
         case "attach":
@@ -1215,7 +1238,7 @@ export default function ScreenshotsOverlay({
         >
           <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
             <span style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 13px)", fontWeight: 600, color: "var(--ezy-text)" }}>
-              Screenshots
+              {session ? "Session images" : "Screenshots"}
             </span>
             {images.length > 0 && (
               <span
@@ -1237,7 +1260,7 @@ export default function ScreenshotsOverlay({
           </div>
 
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-            <GhostButton onClick={newScreenshot} tooltip="Opens the snipping tool">
+            {!session && <GhostButton onClick={newScreenshot} tooltip="Opens the snipping tool">
               <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
                 <path
                   d="M2 4.5 H10 V10 H2 Z M4.2 4.5 L5 2.5 H7 L7.8 4.5"
@@ -1249,9 +1272,9 @@ export default function ScreenshotsOverlay({
                 <circle cx="6" cy="7.2" r="1.6" stroke="currentColor" strokeWidth="1.2" fill="none" />
               </svg>
               New screenshot
-            </GhostButton>
+            </GhostButton>}
 
-            {images.length > 0 &&
+            {!session && images.length > 0 &&
               (armClear ? (
                 <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                   <button
@@ -1368,7 +1391,7 @@ export default function ScreenshotsOverlay({
                 }}
               >
                 {images.map((img, i) => {
-                  const isActive = img.id === active?.id;
+                  const isActive = img.id === selected?.id;
                   return (
                     <div
                       key={img.id}
@@ -1380,9 +1403,8 @@ export default function ScreenshotsOverlay({
                         setActiveId(img.id);
                         setCtxMenu({ x: e.clientX, y: e.clientY, imgId: img.id });
                       }}
-                      data-tooltip={`${fileNameOf(img.originalPath ?? img.winPath)}  ·  ${new Date(
-                        img.timestamp,
-                      ).toLocaleTimeString()}`}
+                      data-tooltip={session ? fileNameOf(img.winPath) :
+                        `${fileNameOf(img.originalPath ?? img.winPath)}  ·  ${new Date(img.timestamp).toLocaleTimeString()}`}
                       style={{
                         position: "relative",
                         height: THUMB_HEIGHT,
@@ -1410,7 +1432,7 @@ export default function ScreenshotsOverlay({
                         and their shape is how you recognise them — a uniform
                         16/9 cover crop throws that away.
                       */}
-                      <img
+                      {session && !img.dataUri ? session.thumbnail(img) : <img
                         src={img.dataUri}
                         alt=""
                         loading="lazy"
@@ -1427,7 +1449,7 @@ export default function ScreenshotsOverlay({
                           objectFit: "cover",
                           display: "block",
                         }}
-                      />
+                      />}
                       {isActive && (
                         <div
                           style={{
@@ -1588,6 +1610,9 @@ export default function ScreenshotsOverlay({
                 touchAction: "none",
               }}
             >
+              {session && !active && <span role="status" style={{ color: "var(--ezy-text-secondary)" }}>
+                {loaded === null ? "Image unavailable" : "Loading image…"}
+              </span>}
               {active && (
                 <div
                   // The frame lives on this wrapper, NOT the <img>. Tailwind's
@@ -1618,7 +1643,7 @@ export default function ScreenshotsOverlay({
                     onLoad={(e) => {
                       const el = e.currentTarget;
                       setNatural({ w: el.naturalWidth, h: el.naturalHeight });
-                      if (!active.width || !active.height) {
+                      if (!session && (!active.width || !active.height)) {
                         updateImageMeta(active.id, {
                           width: el.naturalWidth,
                           height: el.naturalHeight,
@@ -1766,8 +1791,8 @@ export default function ScreenshotsOverlay({
                     // Both readings, as the legacy gallery had: the clock time
                     // is what you match against your own memory of the session,
                     // the relative one is what you skim.
-                    active ? new Date(active.timestamp).toLocaleTimeString() : null,
-                    active ? relativeTime(active.timestamp) : null,
+                    active && !session ? new Date(active.timestamp).toLocaleTimeString() : null,
+                    active && !session ? relativeTime(active.timestamp) : null,
                   ]
                     .filter(Boolean)
                     .join("  ·  ")}
@@ -1835,6 +1860,7 @@ export default function ScreenshotsOverlay({
               {/* Actions */}
               <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
                 <button
+                  disabled={!active}
                   onClick={() => {
                     attach(active);
                     onClose();
@@ -1925,7 +1951,7 @@ export default function ScreenshotsOverlay({
                   </svg>
                 </GhostButton>
 
-                {armDelete ? (
+                {!session && (armDelete ? (
                   <button
                     onClick={() => doDelete(active)}
                     style={{
@@ -1977,7 +2003,7 @@ export default function ScreenshotsOverlay({
                       />
                     </svg>
                   </GhostButton>
-                )}
+                ))}
               </div>
             </div>
           </>

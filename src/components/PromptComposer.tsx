@@ -29,14 +29,18 @@ import { BiSolidSend } from "react-icons/bi";
 import { AiFillCode } from "react-icons/ai";
 import { FaAngleRight, FaExpand, FaBug } from "react-icons/fa";
 import { open } from "@tauri-apps/plugin-dialog";
-import { LuArrowUp, LuFolder, LuGitBranch, LuMic, LuPlus, LuShieldAlert } from "react-icons/lu";
-import { getCachedBranch } from "../lib/git-branch-cache";
+import { LuImages, LuArrowUp, LuEllipsis, LuLoaderCircle, LuMic, LuPlus, LuWandSparkles } from "react-icons/lu";
+import ComposerMeter from "./ComposerMeter";
+import { contextLine, usageLines, type AccountUsage } from "../lib/composer-usage";
 import { isImagePath, readImageDataUri } from "../lib/screenshots";
 import { nativeTermFocusKeyboard } from "../lib/native-term-bridge";
 import { useComposerFocus, useComposerScreen } from "../hooks/useComposerScreen";
 import { inspectDialog } from "../lib/composer-dialog";
+import type { ChatImage } from "../lib/composer-turns";
+import { recalledImages, rememberImages } from "../lib/composer-images";
 import ComposerChat, { type Sent } from "./ComposerChat";
 import ComposerPicker, { type ComposerTarget } from "./ComposerPicker";
+import ComposerPermissions from "./ComposerPermissions";
 import "./composer.css";
 import ImagePreviewModal from "./ImagePreviewModal";
 
@@ -146,11 +150,11 @@ function renderWithArrows(text: string): React.ReactNode {
 }
 
 interface PromptComposerProps extends ComposerTarget {
+  accountUsage?: AccountUsage | null;
   nativeId?: number | null;
   nativeCellHeight?: number;
   isTabActive: boolean;
   onActivate: () => void;
-  yolo: boolean;
   serverId?: string;
   /** Update pane-local history and scroll markers after the shared paste starts. */
   onSubmit: (text: string) => void;
@@ -183,7 +187,7 @@ export default function PromptComposer({
   fontSize,
   containerRef,
   terminal: xterm,
-  state, backend, sessionId, context, nativeId, nativeCellHeight, isTabActive, onActivate, yolo, serverId,
+  state, backend, sessionId, context, accountUsage, nativeId, nativeCellHeight, isTabActive, onActivate, serverId,
   terminalId,
   terminalType,
   workingDir,
@@ -202,6 +206,22 @@ export default function PromptComposer({
   const terminal = docked ? null : xterm;
   const [tools, setTools] = useState(false);
   const [sent, setSent] = useState<Sent | null>(null);
+  const mediaKey = sessionId ? JSON.stringify([backend, serverId, terminalType, sessionId]) : undefined;
+  const [sentImages, setSentImages] = useState<ChatImage[]>(() => recalledImages(mediaKey));
+  const [imageCount, setImageCount] = useState(0);
+  const imageSession = useRef(mediaKey);
+  const [showImages, setShowImages] = useState(false);
+  useEffect(() => {
+    // The first id assignment belongs to the prompt that launched the chat.
+    // A switch away from a known id must drop its path mappings.
+    if (imageSession.current && imageSession.current !== mediaKey) {
+      setSentImages(recalledImages(mediaKey));
+      setShowImages(false);
+    } else {
+      rememberImages(mediaKey, sentImages);
+    }
+    imageSession.current = mediaKey;
+  }, [mediaKey, sentImages]);
   useEffect(() => {
     if (!sent) return;
     if (sent.sessionId && sent.sessionId !== sessionId) {
@@ -212,7 +232,11 @@ export default function PromptComposer({
     return () => clearTimeout(timer);
   }, [sessionId, sent]);
   const [attachmentError, setAttachmentError] = useState("");
-  const branch = getCachedBranch(workingDir)?.branch;
+  const contextMode = useAppStore(s => s.composerContextMode);
+  const usageMode = useAppStore(s => s.composerUsageMode);
+  // A reused pane may still carry the previous CLI's last context snapshot.
+  const tokens = terminalType === "agy" ? null : contextLine(context, contextMode);
+  const usage = usageLines(terminalType, accountUsage ?? context, usageMode);
   function showTerminal() {
     state.setTerminal(true);
     requestAnimationFrame(() => {
@@ -274,6 +298,25 @@ export default function PromptComposer({
   const [historyIdx, setHistoryIdx] = useState(-1);
   const draftRef = useRef(""); // saves in-progress text when navigating history
   const [promptifying, setPromptifying] = useState(false);
+
+  async function rewritePrompt() {
+    const draft = textareaRef.current?.value;
+    if (!draft?.trim() || promptifying) return;
+    setPromptifying(true);
+    try {
+      const rewritten = await promptify(draft.trim());
+      // Don't replace a newer draft if the user typed or sent while waiting.
+      if (textareaRef.current?.value !== draft || !rewritten.trim()) return;
+      setValue(rewritten);
+      setHistoryIdx(-1);
+      if (isActiveRef.current && !fullscreenModalOpen()) textareaRef.current.focus();
+    } catch (error) {
+      if (docked) setAttachmentError(error instanceof Error ? error.message : String(error));
+      else console.error("[Promptifier]", error);
+    } finally {
+      setPromptifying(false);
+    }
+  }
   const [placeholder, setPlaceholder] = useState(randomPlaceholder);
   const [ghostText, setGhostText] = useState("");
   const [cliSuggestion, setCliSuggestion] = useState("");
@@ -294,7 +337,7 @@ export default function PromptComposer({
   const atTokenRef = useRef<{ start: number; end: number } | null>(null); // position of current @ token in value
   /** Only the AI CLIs read a prompt; a shell pane has nothing to do with @memory. */
   const isAgentPane =
-    terminalType === "claude" || terminalType === "codex" || terminalType === "gemini";
+    terminalType === "claude" || terminalType === "codex" || terminalType === "agy";
   const knowledgeKey = canonicalProjectKey(workingDir);
   // Primitive selectors: an object selector here would re-render every composer
   // on every note-list refresh, and a derived array would never compare equal.
@@ -495,7 +538,7 @@ export default function PromptComposer({
   const interactiveHints: Record<string, string[]> = {
     claude: ["enter to select", "arrow keys", "esc to cancel", ...RESUME_PICKER_HINTS],
     codex: ["enter to select", "arrow keys", "esc to cancel"],   // TODO: verify with actual Codex interactive UI
-    gemini: ["enter to select", "arrow keys", "esc to cancel"],  // TODO: verify with actual Gemini interactive UI
+    agy: ["enter to select", "arrow keys", "esc to cancel"],
   };
 
   function isInteractiveMode(promptLineIdx: number): boolean {
@@ -542,7 +585,7 @@ export default function PromptComposer({
     // Tier 2: Beyond 4 lines to viewport bottom, require 2+ distinct hints.
     // Large dialogs (many options) push hints far from the prompt/selection
     // marker. Requiring 2+ matches avoids false positives from status bars
-    // (e.g. Gemini's bar can match a single hint like "esc to cancel").
+    // (e.g. Antigravity's bar can match a single hint like "esc to cancel").
     const matched = new Set<string>();
     for (let i = nearEnd + 1; i <= vpEnd; i++) {
       const line = buf.getLine(i);
@@ -601,7 +644,7 @@ export default function PromptComposer({
     const vpEnd = vpStart + terminal.rows - 1;
 
     // Pass 1: prompt-like characters (>, ❯, ›, »)
-    // Also matches prompts inside a box border ("│ > text │" — Claude/Codex/Gemini idle UI).
+    // Also matches prompts inside a box border ("│ > text │" — Claude/Codex/Antigravity idle UI).
     for (let i = vpEnd; i >= vpStart; i--) {
       const line = buf.getLine(i);
       if (!line) continue;
@@ -719,8 +762,6 @@ export default function PromptComposer({
     }
 
     const trimmed = suggestion.trimEnd();
-    // Gemini's internal placeholder — ignore it, we show our own placeholder suggestions
-    if (terminalType === "gemini" && trimmed.startsWith("Type your message")) return "";
     return trimmed;
   }
 
@@ -864,7 +905,7 @@ export default function PromptComposer({
           }
           notAtBottomSinceRef.current = 0;
         } else if (isAtBottom) {
-          // Terminal at bottom but promptLineIdxRef is stale (e.g. Gemini cleared
+          // Terminal at bottom but promptLineIdxRef is stale (e.g. Antigravity cleared
           // buffer on SIGWINCH). Scan for prompt at its new position.
           const check = scanPromptPosition();
           if (check) {
@@ -909,7 +950,7 @@ export default function PromptComposer({
         // Also hide on Pass 2/3 if we've previously seen a Pass 1 prompt —
         // during startup the CLI hasn't rendered its real prompt yet, so Pass 2/3
         // matches are just banner text, not interactive dialogs.
-        // Skip auto-hide during resize transitions — CLIs like Gemini clear and
+        // Skip auto-hide during resize transitions — CLIs like Antigravity clear and
         // redraw the screen on SIGWINCH, causing mid-redraw scans to find Pass 2/3.
         if (result.promptPass === 1) seenPass1Ref.current = true;
         const isResizing = Date.now() < resizingUntilRef.current;
@@ -1062,7 +1103,7 @@ export default function PromptComposer({
     let rafId1 = 0;
     let rafId2 = 0;
     const screenObserver = new ResizeObserver(() => {
-      // Suppress auto-hide during resize transitions — CLIs like Gemini
+      // Suppress auto-hide during resize transitions — CLIs like Antigravity
       // clear and redraw the screen on SIGWINCH, causing mid-redraw scans
       // to find Pass 2/3 and hide the composer permanently.
       resizingUntilRef.current = Date.now() + 500;
@@ -1164,7 +1205,7 @@ export default function PromptComposer({
   }, [pendingImage, terminalId]);
 
   // Load user-defined custom commands from ~/.<cli>/commands/ and <project>/.<cli>/commands/
-  // Runs for claude, codex, and gemini; re-runs if terminalType or workingDir changes.
+  // Runs for claude, codex, and agy; re-runs if terminalType or workingDir changes.
   useEffect(() => {
     loadUserSkills(terminalType, workingDir).then(setUserSkills).catch(() => {});
   }, [terminalType, workingDir]);
@@ -1587,8 +1628,9 @@ export default function PromptComposer({
     if (submitInFlightRef.current) return;
     submitInFlightRef.current = true;
     try {
+      let attachments: ChatImage[] = [];
       // Resolve attached images: replace [Img N] labels with actual file paths
-      // so CLIs (Claude, Codex, Gemini) can read the image files. For remote
+      // so CLIs (Claude, Codex, Antigravity) can read the image files. For remote
       // SSH terminals, resolveImagePath uploads the bytes and returns a remote
       // /tmp/made/... path; null means upload failed and the image is dropped
       // from the prompt (an error toast is shown by resolveImagePath).
@@ -1608,6 +1650,10 @@ export default function PromptComposer({
         const resolvedImages = resolvedEntries.filter(
           (e): e is { img: ClipboardImage; filePath: string } => e.filePath !== null
         );
+
+        attachments = resolvedImages.map(({ img, filePath }) => ({
+          path: filePath, localPath: img.winPath, dataUri: img.dataUri, capture: img.source !== "external",
+        }));
 
         // Replace any [Img N] labels already in text (from autocomplete) with file paths
         for (const { img, filePath } of resolvedImages) {
@@ -1689,7 +1735,15 @@ export default function PromptComposer({
         }
       }
       if (!state.paste(outgoing, write, read)) return;
-      if (docked) setSent({ text, sessionId, at: Date.now() });
+      if (docked) {
+        setSent({ text, sessionId, at: Date.now(), images: attachments });
+        if (attachments.length) {
+          // Keep the wire-to-local mapping across the first session id
+          // assignment, without retaining full-size image bytes in history.
+          const paths = attachments.map(({ path, localPath, capture }) => ({ path, localPath, capture }));
+          setSentImages(old => [...new Map([...old, ...paths].map(image => [image.path, image])).values()]);
+        }
+      }
       addPromptHistory(terminalId, text);
       onSubmit(text);
       // The prompt is out. NOW the ledger can honestly say what went with it —
@@ -1711,7 +1765,7 @@ export default function PromptComposer({
       draftRef.current = "";
       // Mark the old prompt line so the scan skips it (it'll be echoed as
       // command history). Don't reset promptLineIdxRef to -1 — that causes
-      // the composer to vanish entirely in some CLIs (e.g. Gemini).
+      // the composer to vanish entirely in some CLIs (e.g. Antigravity).
       submittedLineIdxRef.current = promptLineIdxRef.current;
       setPlaceholder(randomPlaceholder());
       if (alwaysVisible) {
@@ -2150,16 +2204,16 @@ export default function PromptComposer({
 
   const hasArrows = value.includes("->") || value.includes("<-");
 
-  const useCard = terminalType === "codex" || terminalType === "gemini";
-  const isGemini = terminalType === "gemini";
+  const useCard = terminalType === "codex" || terminalType === "agy";
+  const isAntigravity = terminalType === "agy";
   const isCodex = terminalType === "codex";
 
   void (isCodex); // used by cardLeft/cardRight/cardPadding below
-  const cardLeft = isCodex ? 7 : isGemini ? 8 : 0;
-  const cardRight = isCodex ? 11 : isGemini ? 10 : 14;
+  const cardLeft = isCodex ? 7 : isAntigravity ? 8 : 0;
+  const cardRight = isCodex ? 11 : isAntigravity ? 10 : 14;
   const cardPadding = isCodex
     ? `${Math.round((cellHeight + 12) / 2)}px 10px ${Math.round((cellHeight + 12) / 2) - 1}px`
-    : isGemini
+    : isAntigravity
       ? `${Math.round((cellHeight * 0.4 + 6) / 2) - 2}px 10px ${Math.round((cellHeight * 0.4 + 6) / 2)}px`
       : "3px 10px";
 
@@ -2179,9 +2233,10 @@ export default function PromptComposer({
   const claudeOverflow = cellHeight > 0 ? Math.max(0, claudeComposerH - cellHeight) : 0;
   const promptNudge = isCodex
     ? -(Math.round((cellHeight + 12) / 2) + 4)
-    : isGemini
+    : isAntigravity
       ? -(Math.round((cellHeight * 0.4 + 6) / 2) + 2)
       : -(Math.round(claudeOverflow) - 3);
+  const hasExtraTools = browserPreviewOpen || !!value.trim();
   const positionStyle: React.CSSProperties = {
     top: offset == null ? topOffset + promptNudge : Math.max(0, offset + promptNudge),
   };
@@ -2189,7 +2244,8 @@ export default function PromptComposer({
   return (
     <>
     {docked && <ComposerChat key={sessionId || terminalId} {...{ sessionId, backend, terminalId, terminalType, context, state, workingDir, screen, read, write, sent }}
-      visible={isTabActive && chat} openTerminal={showTerminal} setSent={setSent}/>}
+      visible={isTabActive && chat} openTerminal={showTerminal} setSent={setSent}
+      sentImages={imageSession.current && imageSession.current !== mediaKey ? [] : sentImages} onImageCount={setImageCount} showImages={showImages} setShowImages={setShowImages}/>}
     <div
       ref={composerRef}
       data-composer
@@ -2441,7 +2497,7 @@ export default function PromptComposer({
           transform: "scale(1.2)",
         }}
       />}
-      <div className={docked ? "mc-entry" : undefined} style={docked ? undefined : { flex: 1, position: "relative", minWidth: 0, top: isGemini ? 4 : isCodex ? 4 : 0 }}>
+      <div className={docked ? "mc-entry" : undefined} style={docked ? undefined : { flex: 1, position: "relative", minWidth: 0, top: isAntigravity ? 4 : isCodex ? 4 : 0 }}>
         <textarea
           aria-label="Message"
           placeholder={docked && !effectiveGhost ? "Ask anything, @ or /" : undefined}
@@ -2775,12 +2831,9 @@ export default function PromptComposer({
             </div>
           </div>
         ))}
-      {docked && <>
-        <button aria-label="Attach files" data-tooltip="Attach files" onClick={attachFiles}><LuPlus size={16}/></button>
-        <button aria-label="Permissions and prompt tools" data-tooltip="Permissions and prompt tools" aria-expanded={tools} onClick={() => setTools(!tools)}><LuShieldAlert size={14}/></button>
-      </>}
-      <div className={docked ? "mc-extra" : undefined} style={{ display: docked ? tools ? "flex" : "none" : "contents" }}>
-      {docked && <span>{yolo ? "CLI bypass enabled" : "CLI permissions"}</span>}
+      <div className={docked ? "mc-extra" : undefined}
+        style={{ display: docked ? (tools && hasExtraTools ? "flex" : "none") : "contents" }}>
+      {docked && <span>Prompt tools</span>}
       {/* Error Debug button — auto-collects error entries */}
       {browserPreviewOpen && autoDebug && consoleErrorCount > 0 && (
         <div
@@ -2910,67 +2963,37 @@ export default function PromptComposer({
           </div>
         </div>
       )}
-      {/* Promptifier button */}
-      <div
-        tabIndex={0}
-        onClick={() => {
-          const text = textareaRef.current?.value.trim();
-          if (!text || promptifying) return;
-          setPromptifying(true);
-          promptify(text)
-            .then((rewritten) => {
-              setValue(rewritten);
-              setHistoryIdx(-1);
-              setTimeout(() => textareaRef.current?.focus(), 30);
-            })
-            .catch((err) => {
-              console.error("[Promptifier]", err);
-            })
-            .finally(() => setPromptifying(false));
-        }}
-        style={{
-          flexShrink: 0,
-          marginTop: 0,
-          cursor: value.trim() && !promptifying ? "pointer" : "default",
-          opacity: promptifying ? 1 : value.trim() ? 0.6 : 0.2,
-          transition: "opacity 120ms ease",
-          position: "relative",
-          top: useCard ? 0 : -3,
-        }}
-        onMouseEnter={(e) => {
-          if (value.trim() && !promptifying) e.currentTarget.style.opacity = "1";
-        }}
-        onMouseLeave={(e) => {
-          e.currentTarget.style.opacity = promptifying ? "1" : value.trim() ? "0.6" : "0.2";
-        }}
-        data-tooltip="Promptify — rewrite as detailed prompt"
-      >
-        {promptifying ? (
-          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" style={{ animation: "spin 1s linear infinite" }}>
-            <circle cx="8" cy="8" r="6" stroke={terminalCursor} strokeWidth="1.5" strokeDasharray="28 10" strokeLinecap="round" />
-            <style>{`@keyframes spin { to { transform: rotate(360deg); } }`}</style>
-          </svg>
-        ) : (
-          <FaWandMagicSparkles size={16} color={terminalCursor} />
-        )}
       </div>
-      </div>
+      <div className={docked ? "mc-toolbar" : undefined} style={docked ? undefined : { display: "contents" }}>
+      {docked && <>
+        <button aria-label="Attach files" data-tooltip="Attach files" onClick={attachFiles}><LuPlus size={16}/></button>
+        <ComposerPermissions {...{ terminalId, terminalType, state, sessionId }}/>
+      </>}
+      <button type="button" className="mc-promptifier" aria-label="Promptifier"
+        data-tooltip="Promptify — rewrite as detailed prompt" aria-busy={promptifying}
+        disabled={!value.trim() || promptifying} onClick={rewritePrompt}
+        style={docked ? undefined : { position: "relative", top: useCard ? 0 : -3, color: terminalCursor }}>
+        {promptifying ? <LuLoaderCircle size={16} className="animate-spin"/>
+          : docked ? <LuWandSparkles size={15}/> : <FaWandMagicSparkles size={16}/>}
+      </button>
       {docked ? <>
-        <ComposerPicker key={terminalType} {...{ sessionId, backend, terminalId, terminalType, context, state }}/>
-        {context && context.window > 0 && <span className="mc-meter" data-tooltip={Math.round(context.percent) + "% context remaining"}
-          style={{ background: "conic-gradient(#888 " + (100 - context.percent) + "%, #393939 0)" }}/>}
-        <button aria-label="Voice typing" data-tooltip="Use Windows voice typing (Win+H)" onClick={() => {
-          textareaRef.current?.focus(); setAttachmentError("Press Win+H to dictate into the message field.");
-        }}><LuMic size={15}/></button>
-        <button className="mc-send" aria-label="Send" onClick={submit} disabled={!state.ready || waiting || (!value.trim() && !localImages.length)}>
-          <LuArrowUp size={17}/>
-        </button>
-        {attachmentError && <button className="mc-error" onClick={() => setAttachmentError("")}>{attachmentError}</button>}
-        <footer>
-          <button onClick={() => chat ? showTerminal() : state.setTerminal(false)} aria-label={chat ? "Switch to Terminal" : "Switch to Chat"}>{chat ? "Terminal" : "Chat"}</button>
-          <LuFolder/><span>{workingDir.split(/[\\/]/).filter(Boolean).pop()}</span>
-          {!serverId && branch && <><LuGitBranch/><span>{branch}</span></>}
-        </footer>
+        {usage.length > 0 && <ComposerMeter kind="usage" lines={usage}/>}
+        {chat && imageCount > 0 && <button className="mc-image-count" aria-label="Session images"
+          data-tooltip="Session images" onClick={() => setShowImages(true)}>
+          <LuImages size={13}/>{imageCount}
+        </button>}
+        {hasExtraTools && <button aria-label="More prompt tools" data-tooltip="More prompt tools"
+          aria-expanded={tools} onClick={() => setTools(!tools)}><LuEllipsis size={15}/></button>}
+        <div className="mc-send-tools">
+          <ComposerPicker key={terminalType} {...{ sessionId, backend, terminalId, terminalType, context, state }}/>
+          {tokens && <ComposerMeter kind="context" lines={[tokens]}/>}
+          <button className="mc-voice" aria-label="Voice typing" data-tooltip="Use Windows voice typing (Win+H)" onClick={() => {
+            textareaRef.current?.focus(); setAttachmentError("Press Win+H to dictate into the message field.");
+          }}><LuMic size={15}/></button>
+          <button className="mc-send" aria-label="Send" onClick={submit} disabled={!state.ready || waiting || (!value.trim() && !localImages.length)}>
+            <LuArrowUp size={17}/>
+          </button>
+        </div>
       </> : <div
         tabIndex={0}
         onClick={submit}
@@ -2993,6 +3016,9 @@ export default function PromptComposer({
       >
         <BiSolidSend size={16} color={terminalCursor} />
       </div>}
+      </div>
+      {docked && attachmentError &&
+        <button className="mc-error" onClick={() => setAttachmentError("")}>{attachmentError}</button>}
     </div>
     {previewImage && (
       <ImagePreviewModal

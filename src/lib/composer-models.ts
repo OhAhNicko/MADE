@@ -13,12 +13,6 @@ export const builtinModels: Partial<Record<TerminalType, ComposerModel[]>> = {
     { id: "sonnet", name: "Claude Sonnet", efforts: ["low", "medium", "high"] },
     { id: "haiku", name: "Claude Haiku", efforts: [] },
   ],
-  gemini: [
-    { id: "auto", name: "Gemini Auto", efforts: [] },
-    { id: "pro", name: "Gemini Pro", efforts: [] },
-    { id: "flash", name: "Gemini Flash", efforts: [] },
-    { id: "flash-lite", name: "Gemini Flash Lite", efforts: [] },
-  ],
 };
 
 // These values can pass through cmd.exe shims. Never hand arbitrary text
@@ -28,8 +22,8 @@ export function validSlug(s: unknown): s is string {
 }
 
 export function modelArgs(cli: TerminalType, model: ComposerModel, effort: string, fast: boolean) {
-  if (!validSlug(model.id) || !["codex", "claude", "gemini"].includes(cli)) return [];
-  const args = [cli === "claude" ? "--model" : "-m", model.id];
+  if (!validSlug(model.id) || !["codex", "claude", "agy"].includes(cli)) return [];
+  const args = [cli === "codex" ? "-m" : "--model", model.id];
   if (effort && validSlug(effort) && model.efforts.includes(effort)) {
     if (cli === "codex") args.push("-c", "model_reasoning_effort=" + effort);
     if (cli === "claude") args.push("--effort", effort);
