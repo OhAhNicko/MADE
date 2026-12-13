@@ -61,6 +61,7 @@ const CATEGORIES: Category[] = [
       "scrollbackLines",
       "cliYolo",
       "promptComposerEnabled",
+      "promptComposerV2",
       "promptComposerAlwaysVisible",
       "composerExpansion",
       "autoStartServerCommand",

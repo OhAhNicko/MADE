@@ -78,6 +78,7 @@ import CliMissingCard, { RemoteOfflineCard } from "./CliMissingCard";
 import { useCliPreflight } from "../hooks/useCliPreflight";
 import { SshSpawnFailureWatch, sshWatchLog } from "../lib/ssh-reachability";
 import { isAiCli } from "../lib/cli-availability";
+import { useMadeComposer } from "../hooks/useMadeComposer";
 import PromptComposer from "./PromptComposer";
 import { useClipboardImagePaste } from "../hooks/useClipboardImagePaste";
 import { registerPaneSearch, unregisterPaneSearch } from "../lib/pane-search-registry";
@@ -520,7 +521,6 @@ export default function TerminalPaneNative({
   });
 
   // ── Overlay state (parity with TerminalPaneXterm) ────────────────────
-  const [composerOpen, setComposerOpen] = useState(false);
   const composerDidStealRef = useRef(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchFocusBump, setSearchFocusBump] = useState(0);
@@ -685,12 +685,6 @@ export default function TerminalPaneNative({
   const scrollbackLines = useAppStore((s) => s.scrollbackLines);
   const scrollbackRef = useRef(scrollbackLines);
   useEffect(() => { scrollbackRef.current = scrollbackLines; }, [scrollbackLines]);
-  const composerAlwaysVisible = useAppStore(
-    (s) => s.promptComposerEnabled && s.promptComposerAlwaysVisible,
-  );
-  // MadeComposer is only for AI CLI terminals — not plain shell or devserver
-  const composerSupported = terminalType !== "shell" && terminalType !== "devserver";
-
   // Jump-to-bottom: tracks viewportY vs baseY from native `scroll` events.
   // viewportY is negative when scrolled up into scrollback; 3-line tolerance
   // (per repo memory feedback_viewport_at_bottom_tolerance.md) prevents
@@ -708,6 +702,8 @@ export default function TerminalPaneNative({
   // buffer to write the banner into (the way TerminalPaneXterm does at
   // ~:610), so it's a DOM overlay instead.
   const [exited, setExited] = useState(false);
+  const composer = useMadeComposer(terminalType, !hideChrome && !exited && termId != null, termId);
+  const { chat, toggleRef } = composer;
   // Did ssh die before ever connecting? Holds the ssh client's error line;
   // while set, the HWND is torn down (`paneAllowed` below) and the DOM
   // "No connection" card takes the anchor — a child window could never sit
@@ -746,7 +742,7 @@ export default function TerminalPaneNative({
   useOverlayPopupAnchor({
     id: `jump-btn-${terminalId}`,
     kind: "jump-btn",
-    open: !isAtBottom,
+    open: !chat && !isAtBottom,
     anchorRef: terminalDivRef,
     onAction: (action) => {
       if (action !== "jump" || termId == null) return;
@@ -957,9 +953,9 @@ export default function TerminalPaneNative({
           floatHost?.dataset.floatingMode ??
           floatHost?.dataset.nativeOccluder ??
           null;
-        setPaneOccluded(createdId, isOccluded(rect, hostMode));
+        setPaneOccluded(createdId, !!el.dataset.chatHidden || isOccluded(rect, hostMode));
       } else {
-        setPaneOccluded(createdId, false);
+        setPaneOccluded(createdId, !!el.dataset.chatHidden);
       }
       const dpr = window.devicePixelRatio;
       const json = JSON.stringify([rect, dpr]);
@@ -1123,6 +1119,10 @@ export default function TerminalPaneNative({
       // KeyboardEvent so the existing handler dispatches without modification.
       const u5 = await subscribeKeyDownPreview(termId, (p) => {
         if (cancelled) return;
+        if (p.ev.code === "KeyI" && p.ev.ctrl) {
+          toggleRef.current();
+          return;
+        }
         const ev = new KeyboardEvent("keydown", {
           key: p.ev.key,
           code: p.ev.code,
@@ -1369,7 +1369,7 @@ export default function TerminalPaneNative({
    * being the active one, so moving keyboard focus here is the whole point.
    */
   const claimKeyboardFocus = useCallback(() => {
-    if (termId == null) return;
+    if (termId == null || chat) return;
     const st = useAppStore.getState();
     if (st.overlayFocused) return;
     if (st.openFullscreenModals.size > 0) return;
@@ -1382,7 +1382,7 @@ export default function TerminalPaneNative({
       if (owner === null) return;
     }
     void nativeTermFocusKeyboard(termId).catch(() => {});
-  }, [termId, terminalId]);
+  }, [termId, terminalId, chat]);
 
   // ── Win32 keyboard-focus routing (P7b) ────────────────────────────────
   // Parity with the xterm pane, which calls term.focus() when it becomes
@@ -1417,7 +1417,7 @@ export default function TerminalPaneNative({
   //     The caret visibly flip-flopping between focused and unfocused was this
   //     loop, seen directly.
   useEffect(() => {
-    if (termId == null || !isActive || !isTabActive || !appWindowFocused) return;
+    if (termId == null || chat || !isActive || !isTabActive || !appWindowFocused) return;
     if (document.activeElement !== document.body) return;
     // Focus-handoff popups (overlay pane search): while the OVERLAY webview
     // legitimately holds OS focus, appWindowFocused stays true via
@@ -1436,7 +1436,7 @@ export default function TerminalPaneNative({
     // listener went silent (screenshot viewer arrow keys, 2026-08-08).
     if (useAppStore.getState().openFullscreenModals.size > 0) return;
     void nativeTermFocusKeyboard(termId).catch(() => {});
-  }, [termId, isActive, isTabActive, appWindowFocused]);
+  }, [termId, isActive, isTabActive, appWindowFocused, chat]);
 
   // ACTIVATION claim — fires whenever this pane BECOMES the one the user means
   // (isActive ∩ isTabActive going false→true), which covers three moments the
@@ -1516,7 +1516,6 @@ export default function TerminalPaneNative({
     if (connectFailure) {
       sshWatchLog(`${terminalId} verdict: offline "${connectFailure}"`);
       setSshOffline(connectFailure);
-      setComposerOpen(false);
       return;
     }
     sshWatchLog(
@@ -1780,7 +1779,8 @@ export default function TerminalPaneNative({
     serverId,
     sessionResumeId,
     onSessionIdAssigned: handleSessionIdAssigned,
-    onSpawned: () => onPtyReadyRef.current?.(),
+    composerArgs: composer.args,
+    onSpawned: () => { composer.setReady(true); onPtyReadyRef.current?.(); },
     ready: termId != null,
     restartKey,
     forceYolo: launchedWithYolo,
@@ -1817,18 +1817,17 @@ export default function TerminalPaneNative({
       // the request would move Win32 focus to the hidden pane HWND and kill
       // the viewer's keyboard.
       if (useAppStore.getState().openFullscreenModals.size > 0) return;
-      void nativeTermFocusKeyboard(id).catch(() => {});
+      if (chat) paneDivRef.current?.querySelector<HTMLTextAreaElement>("[data-composer] textarea")?.focus();
+      else void nativeTermFocusKeyboard(id).catch(() => {});
     });
     return () => unregisterTerminalFocus(terminalId);
-  }, [terminalId, termId]);
-
-  // Hole-cut driver DELETED (Phase 3) — every popup renders in the overlay
-  // webview or hides the panes; nothing cuts holes in the HWND anymore.
+  }, [terminalId, termId, chat]);
 
   // ── Focus delegation ──────────────────────────────────────────────────
   const onPaneClick = useCallback(
     (e: React.MouseEvent) => {
       if (!isActive) onFocus();
+      if (chat) return;
       // Caret parity with the xterm pane: DOM-chrome clicks (header, padding
       // strips) must hand the HWND keyboard focus even when the pane is
       // already active — clicks on the SURFACE do this via WM_LBUTTONDOWN,
@@ -1839,7 +1838,7 @@ export default function TerminalPaneNative({
       if (t?.closest('input, textarea, select, [contenteditable="true"]')) return;
       if (termId != null) void nativeTermFocusKeyboard(termId).catch(() => {});
     },
-    [isActive, onFocus, termId],
+    [isActive, onFocus, termId, chat],
   );
 
   // ── PromptComposer handlers ───────────────────────────────────────────
@@ -1852,21 +1851,12 @@ export default function TerminalPaneNative({
     },
     [ptyWrite, terminalId],
   );
-  // Legacy-pane parity (was a no-op → composer submits sent NOTHING on
-  // native panes): PromptComposer.submit() records history + calls onSubmit
-  // but never writes the prompt body itself — the parent's onSubmit is the
-  // actual PTY write. Mirror TerminalPaneXterm.handleComposerSubmit exactly,
-  // using ptyWrite. CLI TUIs (claude/codex/gemini) need bracketed paste + a
-  // length-scaled delayed Enter so the REPL ingests the whole prompt before
-  // the carriage return (otherwise long prompts land as "[Text #N]").
-  //
   // Composer-submitted prompts, keyed by absLine — lets getPromptEntries show
   // the prompt the user actually typed (and its timestamp) instead of the
   // truncated line the TUI drew. Same role as the xterm pane's ref.
   const promptTimestampsRef = useRef<{ text: string; line: number; timestamp: number }[]>([]);
   const handleComposerSubmit = useCallback(
     (text: string) => {
-      recordTerminalWrite(terminalId);
       // A submitted prompt lands a fullscreen TUI back at the bottom — tell
       // TuiScrollbar so its dead-reckoning estimate re-zeroes with the view.
       setSubmitNonce((n) => n + 1);
@@ -1893,26 +1883,13 @@ export default function TerminalPaneNative({
           })
           .catch(() => {});
       }
-
-      if (isCli) {
-        const content = text + (terminalType === "gemini" ? " " : "");
-        const baseDelay = terminalType === "claude" ? 150 : 80;
-        const extraDelay =
-          terminalType === "claude"
-            ? Math.min(Math.max(0, content.length - 200), 1850)
-            : 0;
-        const pasteDelay = baseDelay + extraDelay;
-        ptyWrite("\x1b[200~" + content + "\x1b[201~");
-        setTimeout(() => ptyWrite("\r"), pasteDelay);
-      } else {
-        ptyWrite(text + "\r");
-      }
     },
-    [ptyWrite, terminalId, terminalType, termId],
+    [terminalType, termId],
   );
   const handleComposerClose = useCallback(() => {
-    setComposerOpen(false);
-  }, []);
+    composer.close();
+    if (termId != null) void nativeTermFocusKeyboard(termId).catch(() => {});
+  }, [composer.close, termId]);
 
   // ── Native command blocks + file links ────────────────────────────────
   // restartKey doubles as the reset nonce: a restart re-attaches the PTY, and
@@ -2199,6 +2176,7 @@ export default function TerminalPaneNative({
   // in App.tsx can reach us (matches xterm pane behavior).
   useEffect(() => {
     registerPaneSearch(terminalId, () => {
+      composer.setTerminal(true);
       setSearchOpen(true);
       setSearchFocusBump((n) => n + 1);
     });
@@ -2231,6 +2209,7 @@ export default function TerminalPaneNative({
   // an explicit clear (the xterm pane needs term.clear()/reset() because its
   // buffer lives in JS). This used to just close the pane.
   const handleRestart = useCallback(() => {
+    composer.setReady(false);
     // Capture current YOLO state at restart time — updates badge + forceYolo for spawn
     setLaunchedWithYolo(!!useAppStore.getState().cliYolo[terminalType]);
     // Clearing sshOffline re-opens `paneAllowed`, so the HWND recreates and
@@ -2247,8 +2226,7 @@ export default function TerminalPaneNative({
     setPaneExited(terminalId, false);
     setContextInfo(null);
     promptTimestampsRef.current = [];
-    // Hide composer and search bar until the fresh PTY produces output again
-    setComposerOpen(false);
+    // Keep the draft across a model change.
     setSearchOpen(false);
     // A fresh buffer starts pinned at the bottom — re-zero TuiScrollbar's
     // dead-reckoning estimate so the thumb doesn't inherit the old scroll.
@@ -2279,6 +2257,8 @@ export default function TerminalPaneNative({
 
   const handleSwitchSession = useCallback(
     (sid: string | undefined) => {
+      composer.setReady(false);
+      composer.setModel(undefined);
       // Claim bookkeeping parity with TerminalPaneXterm.handleSwitchSession:
       // an explicit switch is trusted; release the old claim, then either
       // claim the new ID or re-arm auto-detection for a fresh session.
@@ -2432,10 +2412,12 @@ export default function TerminalPaneNative({
       {/* Long-operation progress (OSC 9;4), as a hairline directly above the
           terminal surface. Renders nothing unless a program is reporting. */}
       <PaneProgressBar termId={termId} />
+      <div className={composer.docked ? "mc-surface" : "flex flex-col flex-1 min-h-0 relative"}>
       {/* Terminal anchor — R's HWND positions itself over this div's bounding rect. */}
       <div
         ref={terminalDivRef}
         data-native-term-anchor
+        data-chat-hidden={chat || undefined}
         data-pane-id={terminalId}
         data-terminal-id={terminalId}
         data-terminal-renderer="native"
@@ -2539,7 +2521,7 @@ export default function TerminalPaneNative({
         serverId={serverId}
         sessionResumeId={sessionResumeId}
       />
-      <TuiScrollbar
+      {!chat && <TuiScrollbar
         termId={termId}
         terminalType={terminalType}
         sessionId={sessionResumeId}
@@ -2550,19 +2532,26 @@ export default function TerminalPaneNative({
         submitNonce={submitNonce}
         onScrollbackPrompt={handleScrollbackPrompt}
         jumpRef={tuiJumpRef}
-      />
+      />}
       {/* Pane search — overlay-rendered with FOCUS HANDOFF (the overlay
           becomes focusable while the bar hosts the input; see the
           "pane-search" kind hook above). The last hole-cut user is gone. */}
-      {/* PromptComposer — AI CLI prompt input. Internal effects guard on
-          null terminal; cursor/buffer-dependent features are inert until
-          R3 surfaces a Rust-backed terminal shim. */}
-      {composerOpen && !hideChrome && composerSupported && (
+      {composer.open && paneAllowed && (
         <PromptComposer
+          state={composer}
+          backend={preflight.backend}
+          serverId={serverId}
+          sessionId={sessionResumeId}
+          context={contextInfo}
+          onActivate={onFocus}
+          isTabActive={isTabActive}
+          nativeId={termId}
+          nativeCellHeight={cellMetrics?.h}
+          yolo={launchedWithYolo}
           onSubmit={handleComposerSubmit}
           onClose={handleComposerClose}
           write={composerWrite}
-          alwaysVisible={composerAlwaysVisible}
+          alwaysVisible={composer.alwaysVisible}
           terminalBg={theme.terminal.background ?? "#0d1117"}
           terminalFg={theme.terminal.foreground ?? "#e6edf3"}
           terminalCursor={theme.terminal.cursor ?? "#58a6ff"}
@@ -2576,9 +2565,10 @@ export default function TerminalPaneNative({
           scrollToNextPrompt={() => promptJump(-1)}
           isActive={isActive}
           didStealRef={composerDidStealRef}
-          suppressAutoFocus={false}
+          suppressAutoFocus={!isTabActive || !isActive}
         />
       )}
+      </div>
       {/* Process-exited banner, jump-to-bottom button and clipboard-image
           preview are overlay-rendered (useOverlayPopupAnchor hooks above) —
           no DOM here, no hole cut. */}

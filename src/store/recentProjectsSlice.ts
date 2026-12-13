@@ -424,6 +424,7 @@ export interface RecentProjectsSlice {
   autoInsertClipboardImage: boolean;
   cliFontSizes: CliFontSizes;
   cliYolo: Partial<Record<TerminalType, boolean>>;
+  promptComposerV2: boolean;
   promptComposerEnabled: boolean;
   promptComposerAlwaysVisible: boolean;
   composerExpansion: ComposerExpansion;
@@ -900,6 +901,7 @@ export interface RecentProjectsSlice {
   setAutoInsertClipboardImage: (value: boolean) => void;
   setCliFontSize: (type: TerminalType, size: number) => void;
   setCliYolo: (type: TerminalType, value: boolean) => void;
+  setPromptComposerV2: (value: boolean) => void;
   setPromptComposerEnabled: (value: boolean) => void;
   setPromptComposerAlwaysVisible: (value: boolean) => void;
   setComposerExpansion: (value: ComposerExpansion) => void;
@@ -964,6 +966,7 @@ export const createRecentProjectsSlice: StateCreator<
   autoInsertClipboardImage: false,
   cliFontSizes: {},
   cliYolo: {},
+  promptComposerV2: true,
   promptComposerEnabled: false,
   promptComposerAlwaysVisible: false,
   composerExpansion: "up" as ComposerExpansion,
@@ -1552,6 +1555,7 @@ export const createRecentProjectsSlice: StateCreator<
     set((s) => ({ cliYolo: { ...s.cliYolo, [type]: value } }));
   },
 
+  setPromptComposerV2: (value) => set({ promptComposerV2: value }),
   setPromptComposerEnabled: (value) => {
     set({ promptComposerEnabled: value });
   },

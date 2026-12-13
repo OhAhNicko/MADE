@@ -377,6 +377,7 @@ struct ChildState {
     /// the clipboard. Explicit copy paths (Ctrl+Shift+C via the React layer)
     /// are unaffected. Pushed from JS via `native_term_set_copy_on_select`.
     copy_on_select: bool,
+    composer_enabled: bool,
     /// Pane opts into Claude's readline key translations (Ctrl+Backspace,
     /// Ctrl+Left/Right, Ctrl+Z) and Shift+Enter-as-newline. Pushed from JS,
     /// which enables it only for Claude — its input layer carries readline
@@ -509,6 +510,7 @@ impl PlatformWindow {
                 last_scroll_emitted_offset: None,
                 last_scroll_emit: None,
                 copy_on_select: false,
+                composer_enabled: false,
                 prompt_nav: false,
                 prompt_jump: false,
                 wheel_accel: true,
@@ -1357,6 +1359,11 @@ impl NativeTermWindow for PlatformWindow {
         unsafe {
             self.state.as_mut().hover_link_active = active;
         }
+        Ok(())
+    }
+
+    fn set_composer_enabled(&mut self, enabled: bool) -> Result<(), String> {
+        unsafe { self.state.as_mut().composer_enabled = enabled; }
         Ok(())
     }
 
@@ -2948,7 +2955,7 @@ unsafe extern "system" fn wnd_proc(
             }
 
             if !state_ptr.is_null() {
-                if let Some((key, code)) = vk_to_ui_shortcut(vk, ctrl, alt, shift) {
+                if let Some((key, code)) = vk_to_ui_shortcut(vk, ctrl, alt, shift, (*state_ptr).composer_enabled) {
                     if let (Some(app), Some(tid)) =
                         ((*state_ptr).app.as_ref(), (*state_ptr).term_id)
                     {
@@ -3862,6 +3869,14 @@ const VK_CONTROL_RAW: u32 = 0x11;
 const VK_SHIFT_RAW: u32 = 0x10;
 const VK_MENU_RAW: u32 = 0x12; // Alt
 
+#[test]
+fn composer_chord_preserves_tab_and_disabled_ctrl_i() {
+    assert_eq!(vk_to_ui_shortcut(0x49, true, false, false, true), Some(("i", "KeyI")));
+    assert_eq!(vk_to_ui_shortcut(0x49, true, false, false, false), None);
+    assert_eq!(vk_to_ui_shortcut(0x09, false, false, false, true), None);
+    assert_eq!(vk_to_ui_shortcut(0x49, true, false, true, true), None);
+}
+
 /// If the keystroke matches a React-side UI shortcut, return the
 /// `(KeyboardEvent.key, KeyboardEvent.code)` pair to synthesize on the JS
 /// side. Returning `Some` causes WM_KEYDOWN to skip PTY forwarding and emit
@@ -3889,6 +3904,7 @@ fn vk_to_ui_shortcut(
     ctrl: bool,
     alt: bool,
     shift: bool,
+    composer_enabled: bool,
 ) -> Option<(&'static str, &'static str)> {
     // Ctrl+Shift combos (app chrome). Checked before plain-Ctrl so the shifted
     // variants win; none collide with a C0 control char, so forwarding is safe.
@@ -3914,6 +3930,8 @@ fn vk_to_ui_shortcut(
     // Plain Ctrl combos (no Shift, no Alt).
     if ctrl && !alt && !shift {
         match vk {
+            // Ctrl+I otherwise produces the same PTY byte as Tab.
+            0x49 if composer_enabled => return Some(("i", "KeyI")),
             0x4B => return Some(("k", "KeyK")),   // Ctrl+K → command palette
             0x42 => return Some(("b", "KeyB")),   // Ctrl+B → sidebar
             0x46 => return Some(("f", "KeyF")),   // Ctrl+F → pane search

@@ -1,0 +1,154 @@
+/* Chat and terminal share one measured grid cell. Hiding the HWND never
+   unmounts the terminal, changes its scrollback or respawns its PTY. */
+.mc-surface {
+  --mc-scale: var(--ezy-font-scale, 1);
+  --mc-ink: #e5e5e5;
+  --mc-dim: #999;
+  --mc-line: #343434;
+  --mc-canvas: #161616;
+  --mc-field: #202020;
+  container-type: size;
+  display: grid;
+  grid-template: minmax(0, 1fr) auto / minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  background: var(--mc-canvas);
+  position: relative;
+  overflow: hidden;
+}
+.mc-surface > :first-child, .mc-chat { grid-area: 1 / 1; }
+.mc-dock, .mc-chat {
+  font: calc(var(--mc-scale) * 13px)/1.6 var(--ezy-font-ui, system-ui);
+  letter-spacing: -.015em;
+  color: var(--mc-ink);
+}
+.mc-surface :is(.mc-dock, .mc-chat) button {
+  display: inline-flex; align-items: center; justify-content: center;
+  cursor: pointer; gap: 5px; background: transparent; border: 0; color: inherit;
+  font: inherit; border-radius: 7px; padding: 0;
+}
+.mc-surface :is(.mc-dock, .mc-chat) button:focus-visible { outline: 1px solid #bbb; }
+.mc-surface :is(.mc-dock, .mc-chat) button:hover:not(:disabled) { background: #303030; color: #fff; }
+.mc-surface :is(.mc-dock, .mc-chat) button:disabled { cursor: default; }
+.mc-dock {
+  grid-area: 2 / 1; position: relative; z-index: 22;
+  margin: 8px auto 28px; width: min(736px, 100% - 24px);
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px;
+  min-width: 0; min-height: min(96px, 50cqh);
+  padding: 10px 6px 6px 8px;
+  background: var(--mc-field); border: 1px solid var(--mc-line); border-radius: 15px;
+}
+.mc-entry { width: 100%; padding: 0 6px; min-height: min(42px, 12cqh); position: relative; }
+.mc-entry textarea { display: block; color: var(--mc-ink); max-height: 24cqh; }
+.mc-entry textarea::placeholder { color: #777; opacity: 1; }
+.mc-entry > div[aria-hidden] { margin-left: 6px !important; }
+.mc-surface .mc-dock > button { color: #999; height: 28px; width: 28px; }
+.mc-surface .mc-dock > .mc-send {
+  width: 32px; height: 32px; color: #171717; border-radius: 50%; background: #e5e5e5; margin-left: 4px;
+}
+.mc-surface .mc-dock > .mc-send:hover:not(:disabled) { color: #111; background: #fff; }
+.mc-surface .mc-dock > .mc-send:disabled { background: #383838; color: #aaa; }
+.mc-dock > footer {
+  position: absolute; top: calc(100% + 4px); left: 3px; right: 3px;
+  display: flex; align-items: center; color: var(--mc-dim); font-size: calc(var(--mc-scale) * 11px); gap: 6px;
+}
+.mc-dock > footer span, .mc-model strong, .mc-chat summary span {
+  overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0;
+}
+.mc-dock > footer svg, .mc-dock button svg, .mc-chat svg { flex-shrink: 0; }
+.mc-surface .mc-dock > footer button { color: #ddd; padding: 0 5px; }
+.mc-meter { width: 16px; height: 16px; border-radius: 50%; margin: 0 6px; mask: radial-gradient(transparent 47%, #000 53%); }
+.mc-extra {
+  order: -1; width: 100%; align-items: center; gap: 14px; padding: 2px 6px 6px;
+  color: #aaa; font-size: calc(var(--mc-scale) * 12px);
+}
+.mc-extra > span { margin-right: auto; }
+.mc-surface .mc-dock > .mc-error { width: 100%; height: auto; color: #ddd; }
+.mc-attachments { display: flex; width: 100%; order: -2; gap: 10px; padding: 0 6px 6px; overflow-x: auto; }
+.mc-attachments > div { position: relative; }
+.mc-attachments img { width: 52px; height: 52px; object-fit: cover; border-radius: 8px; }
+.mc-attachments span, .mc-surface .mc-attachments button:last-child {
+  position: absolute; background: #151515; color: #eee; padding: 0 4px; border-radius: 8px;
+}
+.mc-attachments span { bottom: 4px; left: 4px; font-size: calc(var(--mc-scale) * 10px); }
+.mc-surface .mc-attachments button:last-child { top: -1px; right: -3px; height: 16px; width: 16px; }
+.mc-picker { margin-left: auto; min-width: 0; max-width: calc(100% - 174px); }
+.mc-surface .mc-picker .mc-model {
+  color: #999; max-width: 100%; height: 28px; padding: 0 7px; white-space: nowrap;
+  font-size: calc(var(--mc-scale) * 12px);
+}
+.mc-model strong, .mc-effort strong { color: #ddd; font-weight: 600; }
+.mc-picker .mc-model-dialog {
+  position: absolute; right: min(12cqw, 88px); bottom: 42px; z-index: 30;
+  display: flex; flex-direction: column; width: min(416px, 100% - min(12cqw, 88px));
+  height: min(295px, 100cqh - 85px); border: 1px solid #313131; border-radius: 10px;
+  background: #0c0c0c; box-shadow: 0 15px 40px #0006; overflow: hidden;
+}
+.mc-model-dialog label, .mc-catalog, .mc-effort { display: flex; }
+.mc-model-dialog label { gap: 8px; align-items: center; padding: 0 11px; height: 36px; flex-shrink: 0; border-bottom: 1px solid #242424; color: var(--mc-dim); }
+.mc-model-dialog label input { flex: 1; min-width: 0; color: #eee; outline: none; background: transparent; }
+.mc-catalog { flex: 1; min-height: 0; }
+.mc-catalog aside { padding: 4px 6px; border-right: 1px solid #242424; }
+.mc-catalog aside svg { box-sizing: content-box; padding: 6px; background: #1c1c1c; border-radius: 8px; }
+.mc-models { flex: 1; overflow: auto; scrollbar-color: #444 transparent; scrollbar-width: thin; }
+.mc-surface .mc-models button {
+  width: 100%; justify-content: space-between; padding: 0 11px; height: 36px; border-radius: 0; font-weight: 550; text-align: left;
+}
+.mc-surface .mc-models button.highlight { background: #292929; }
+.mc-models p { color: var(--mc-dim); margin: 12px; }
+.mc-effort { border-top: 1px solid #242424; gap: 10px; height: 40px; padding: 0 10px; align-items: center; flex-shrink: 0; font-size: calc(var(--mc-scale) * 12px); }
+.mc-effort strong { min-width: 40px; }
+.mc-rail {
+  position: relative; flex: 1; max-width: 192px; height: 16px; padding: 0 9px;
+  border-radius: 99px; display: flex; justify-content: space-between; align-items: center;
+  background: linear-gradient(to right,#e5e5e5 var(--level),#383838 var(--level));
+}
+.mc-rail i { width: 4px; height: 4px; border-radius: 50%; background: #828282; }
+.mc-rail input { appearance: none; cursor: pointer; position: absolute; inset: -4px 0; width: 100%; background: transparent; margin: 0; }
+.mc-rail input::-webkit-slider-thumb { appearance: none; width: 24px; height: 24px; border-radius: 50%; background: #191919; border: 1px solid #707070; }
+.mc-surface .mc-effort button { margin-left: auto; padding: 1px 9px; color: #aaa; border: 1px solid var(--mc-line); }
+.mc-surface .mc-effort button[aria-pressed=true], .mc-surface .mc-model-dialog .mc-apply { background: #363636; color: white; }
+.mc-surface .mc-model-dialog .mc-apply { margin: 0 8px 7px; min-height: 26px; }
+.mc-chat { min-height: 0; position: relative; z-index: 12; display: flex; flex-direction: column; background: var(--mc-canvas); }
+.mc-chat[hidden] { display: none; }
+.mc-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: #444 transparent; }
+.mc-thread { max-width: 736px; margin: auto; padding: 12px 10px 2px; user-select: text; overflow-wrap: anywhere; }
+.mc-thread article { margin: 0 0 10px; }
+.mc-thread .mc-user { width: fit-content; max-width: 80%; margin: 16px 0 16px auto; padding: 12px 14px; border-radius: 14px; background: #252525; border: 1px solid #323232; white-space: pre-wrap; }
+.mc-truncated { max-height: 12.8em; overflow: hidden; }
+.mc-surface .mc-user button { display: flex; margin: 6px 0 0 auto; font-size: calc(var(--mc-scale) * 12px); font-weight: 600; }
+.mc-assistant :is(p, ul, ol, blockquote, pre, table) { margin: 8px 0; }
+.mc-assistant ul, .mc-assistant ol { padding-left: 20px; list-style: revert; }
+.mc-assistant li { margin: 2px 0; }
+.mc-assistant :is(h1,h2,h3,h4) { font-size: 1.1em; margin-top: 1em; font-weight: 650; }
+.mc-assistant a { text-decoration: underline; }
+.mc-assistant code, .mc-chat pre { background: #232323; padding: 1px 4px; border: 1px solid #343434; border-radius: 4px; }
+.mc-chat pre { padding: 9px; white-space: pre-wrap; overflow: auto; max-height: 48cqh; }
+.mc-assistant pre code { border: 0; padding: 0; }
+.mc-assistant td, .mc-assistant th { padding: 4px 8px; border: 1px solid var(--mc-line); }
+.mc-chat summary { cursor: pointer; display: flex; gap: 6px; align-items: center; color: var(--mc-dim); }
+.mc-chat details[open] > summary svg:last-child { transform: rotate(180deg); }
+.mc-commands { margin: 0 0 10px; }
+.mc-commands article { margin: 6px 0 6px 18px; }
+.mc-activity { width: min(704px, 100% - 24px); margin: 0 auto; overflow: auto; flex-shrink: 0; max-height: 28%; }
+.mc-activity[open] { display: flex; flex-direction: column-reverse; }
+.mc-activity pre { font-size: inherit; max-height: 18cqh; }
+.mc-chat .mc-running { color: #ddd; display: flex; align-items: center; gap: 8px; width: fit-content; margin: 12px auto 0; padding: 2px 12px; border-radius: 99px; border: 1px solid #303030; background: #202020; font-size: calc(var(--mc-scale) * 12px); }
+.mc-question { flex-shrink: 0; width: min(704px, 100% - 24px); margin: 0 auto; border: 1px solid #555; background: #202020; border-radius: 14px; overflow: auto; max-height: 80%; }
+.mc-question header, .mc-question footer { display: flex; align-items: center; gap: 10px; padding: 9px 14px; }
+.mc-question header { background: #303030; }
+.mc-question strong { margin-right: auto; font-weight: 600; }
+.mc-surface .mc-question > button { display: flex; gap: 10px; text-align: left; background: #292929; width: calc(100% - 28px); margin: 10px auto; padding: 10px; border-radius: 10px; }
+.mc-question > button span { align-self: flex-start; padding: 0 7px; border: 1px solid #494949; border-radius: 7px; }
+.mc-surface .mc-question > .mc-other { color: #aaa; padding: 8px 16px; gap: 14px; justify-content: flex-start; }
+.mc-question small { margin-left: 3px; background: #216548; color: white; border-radius: 8px; padding: 0 6px; }
+.mc-question footer { justify-content: flex-end; padding: 2px 14px 14px; }
+.mc-activity + .mc-question { margin-top: 8px; max-height: 62%; }
+.mc-surface .mc-question footer button { padding: 5px 16px; min-width: 92px; border: 1px solid #383838; }
+@container (max-width: 420px) {
+  .mc-picker .mc-model-dialog { right: 0; width: 100%; }
+  .mc-model span, .mc-meter { display: none; }
+  .mc-picker { max-width: calc(100% - 146px); }
+  .mc-question > button { flex-wrap: wrap; }
+}

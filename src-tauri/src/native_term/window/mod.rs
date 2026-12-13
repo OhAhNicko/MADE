@@ -257,6 +257,10 @@ pub trait NativeTermWindow: Send {
         Ok(())
     }
 
+    fn set_composer_enabled(&mut self, _enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
+
     /// N-b copy-on-select: mirror the JS `copyOnSelect` store flag. When true,
     /// a finalized text selection auto-copies to the clipboard on mouse-up
     /// (legacy default false — selection still emits, but does not copy).

@@ -1,0 +1,80 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useAppStore } from "../store";
+import type { TerminalType } from "../types";
+import { inspectDialog } from "../lib/composer-dialog";
+import type { Screen } from "./useComposerScreen";
+import { nativeTermSetComposerEnabled, type NativeTermId } from "../lib/native-term-bridge";
+
+/** Pane-local overrides last until the user changes mode or disables the feature.
+ * Keeping the dock mounted on restart preserves a draft during a model change. */
+export function useMadeComposer(type: TerminalType, available: boolean, nativeId?: NativeTermId | null) {
+  const enabled = useAppStore(s => s.promptComposerEnabled);
+  const v2 = useAppStore(s => s.promptComposerV2);
+  const always = useAppStore(s => s.promptComposerAlwaysVisible);
+  const supported = enabled && type !== "shell" && type !== "devserver";
+  const automatic = v2 || always;
+  // The write callbacks use a mutable PTY id. Invalidate in-flight uploads,
+  // card replies and delayed Enter as soon as the pane changes process.
+  const current = useRef<symbol | null>(null);
+  const [pty, setPty] = useState<symbol | null>(null);
+  const setReady = useCallback((ready: boolean) => {
+    current.current = ready ? Symbol() : null;
+    setPty(current.current);
+  }, []);
+  const isCurrent = useCallback(() => pty !== null && current.current === pty, [pty]);
+  const pasting = useRef<symbol | null>(null);
+  const [model, setModel] = useState<{ type: TerminalType; args: string[] }>();
+  useEffect(() => {
+    setReady(false);
+    setModel(undefined);
+    return () => { current.current = null; };
+  }, [type, setReady]);
+  const [override, setOverride] = useState<boolean>();
+  const [showTerminal, setTerminal] = useState(false);
+  useEffect(() => {
+    setOverride(undefined);
+    setTerminal(false);
+  }, [supported, type, v2, always]);
+  const open = supported && available && (override ?? automatic);
+  const docked = open && v2;
+  const toggle = useCallback(() => {
+    if (!supported || !available) return false;
+    setOverride(old => !(old ?? automatic));
+    return true;
+  }, [supported, available, automatic]);
+  // xterm and the HWND subscribe once, independently of settings changes.
+  const toggleRef = useRef(toggle);
+  toggleRef.current = toggle;
+  useEffect(() => {
+    if (nativeId == null) return;
+    void nativeTermSetComposerEnabled(nativeId, supported && available).catch(() => {});
+  }, [nativeId, supported, available]);
+  // Bracketed paste keeps multiline prompts atomic. Claude ingests long
+  // pastes asynchronously and needs up to two seconds before Enter.
+  function paste(text: string, write: (keys: string) => void, read: () => Promise<Screen>) {
+    if (!isCurrent() || pasting.current === pty) return false;
+    pasting.current = pty;
+    const content = text + (type === "gemini" ? " " : "");
+    const delay = type === "claude" ? 150 + Math.min(Math.max(0, content.length - 200), 1850) : 80;
+    write("\x1b[200~" + content + "\x1b[201~");
+    window.setTimeout(async () => {
+      if (!isCurrent()) return;
+      const live = await read().catch(() => null);
+      if (!isCurrent()) return;
+      pasting.current = null;
+      // An approval can arrive between paste and Enter. Let the user
+      // decide what to submit in the terminal if the screen changed modes.
+      if (!live || inspectDialog(live.lines).kind !== "none") {
+        setTerminal(true);
+        return;
+      }
+      write("\r");
+    }, delay);
+    return true;
+  }
+  return { ready: pty !== null, setReady, isCurrent, paste, setModel, args: model?.type === type ? model.args : undefined,
+    open, docked, chat: docked && !showTerminal, alwaysVisible: automatic,
+    toggleRef, setTerminal, close: useCallback(() => setOverride(false), []) };
+}
+
+export type ComposerState = ReturnType<typeof useMadeComposer>;

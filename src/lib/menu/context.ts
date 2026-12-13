@@ -126,6 +126,7 @@ export type SurfaceRoleName =
   | "review-file"
   | "server"
   | "devserver"
+  | "composer-chat"
   | "editor-tab"
   | "browser"
   | "sidebar"
@@ -283,7 +284,7 @@ const resolveByCtxAttr: Resolver = (el, point) => {
       // SurfaceRoleName, HERE, and the provider switch.
       const ROLES = [
         "kanban-card", "kanban-col", "review-file", "server",
-        "devserver", "editor-tab", "browser", "sidebar", "jira-ticket",
+        "devserver", "composer-chat", "editor-tab", "browser", "sidebar", "jira-ticket",
         "jira-assigned", "jira-unassigned", "jira-rail",
         "game-sidebar", "knowledge", "knowledge-note",
       ] as const;

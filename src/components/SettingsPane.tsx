@@ -2645,6 +2645,8 @@ export default function SettingsPane() {
   const setAutoStartServerCommand = useAppStore((s) => s.setAutoStartServerCommand);
   const pullWithRebase = useAppStore((s) => s.pullWithRebase);
   const setPullWithRebase = useAppStore((s) => s.setPullWithRebase);
+  const promptComposerV2 = useAppStore((s) => s.promptComposerV2);
+  const setPromptComposerV2 = useAppStore((s) => s.setPromptComposerV2);
   const promptComposerEnabled = useAppStore((s) => s.promptComposerEnabled);
   const setPromptComposerEnabled = useAppStore((s) => s.setPromptComposerEnabled);
   const promptComposerAlwaysVisible = useAppStore((s) => s.promptComposerAlwaysVisible);
@@ -4543,26 +4545,33 @@ export default function SettingsPane() {
                 <ToggleSwitch checked={perProjectEditor} onChange={setPerProjectEditor} />
               </SettingsRow>
             </SettingsSection>
-            <SettingsSection id="composer" title="MadeComposer" description="The prompt composer overlay (Ctrl+I).">
+            <SettingsSection id="composer" title="MadeComposer" description="Ctrl+I toggles input in an AI pane.">
               <SettingsRow label="Enable MadeComposer">
                 <ToggleSwitch checked={promptComposerEnabled} onChange={setPromptComposerEnabled} />
               </SettingsRow>
               {promptComposerEnabled && (
                 <>
-                  <SettingsRow label="Always visible">
-                    <ToggleSwitch checked={promptComposerAlwaysVisible} onChange={setPromptComposerAlwaysVisible} />
+                  <SettingsRow label="MadeComposer v2" description="Docked chat. Turn off for inline v1.">
+                    <ToggleSwitch checked={promptComposerV2} onChange={setPromptComposerV2} />
                   </SettingsRow>
-                  <SettingsRow label="Expansion direction">
-                    <SegmentedControl
-                      options={[
-                        { value: "up" as ComposerExpansion, label: "Up" },
-                        { value: "down" as ComposerExpansion, label: "Down" },
-                        { value: "scroll" as ComposerExpansion, label: "Scroll" },
-                      ]}
-                      value={composerExpansion}
-                      onChange={setComposerExpansion}
-                    />
-                  </SettingsRow>
+                  {!promptComposerV2 && (
+                    <>
+                      <SettingsRow label="Always visible">
+                        <ToggleSwitch checked={promptComposerAlwaysVisible} onChange={setPromptComposerAlwaysVisible} />
+                      </SettingsRow>
+                      <SettingsRow label="Expansion direction">
+                        <SegmentedControl
+                          options={[
+                            { value: "up" as ComposerExpansion, label: "Up" },
+                            { value: "down" as ComposerExpansion, label: "Down" },
+                            { value: "scroll" as ComposerExpansion, label: "Scroll" },
+                          ]}
+                          value={composerExpansion}
+                          onChange={setComposerExpansion}
+                        />
+                      </SettingsRow>
+                    </>
+                  )}
                 </>
               )}
             </SettingsSection>

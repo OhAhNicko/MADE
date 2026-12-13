@@ -643,9 +643,9 @@ function getRemoteExecCommand(
   const resumeArgs = sessionResumeId && supportsSessionResume(type)
     ? getResumeFlag(type, sessionResumeId).split(" ")
     : [];
-  // Extra CLI flags (e.g. `--name SUPPORT-24920` for Jira ticket panes) —
-  // claude only; the other CLIs don't take them.
-  const extraArgs = type === "claude" && extraCliArgs?.length ? extraCliArgs : [];
+  // Both PTY hooks assemble flags for the selected CLI, including model
+  // overrides. Preserve them over SSH just as we do for local spawns.
+  const extraArgs = supportsSessionResume(type) ? extraCliArgs ?? [] : [];
 
   /**
    * The exec statement for the CLI — for a Claude resume, a server-side guard

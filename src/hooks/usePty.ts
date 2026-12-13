@@ -45,6 +45,7 @@ interface UsePtyOptions {
   ready?: boolean;
   /** Bump to trigger PTY kill + re-spawn (restart). */
   restartKey?: number;
+  composerArgs?: string[];
   /** When true, YOLO flag is always applied regardless of current global setting. */
   forceYolo?: boolean;
   /** Per-tab backend override (wsl/windows). Falls back to global setting if omitted. */
@@ -70,6 +71,7 @@ export function usePty({
   injectShellIntegration = false,
   ready = true,
   restartKey = 0,
+  composerArgs = [],
   forceYolo = false,
   backend: backendProp,
 }: UsePtyOptions) {
@@ -259,6 +261,7 @@ export function usePty({
         }
         // Must stay LAST — getRemoteExecCommand emits `<resume> <extraArgs>`,
         // so a positional placed earlier would swallow the next flag's value.
+        if (!parkedTicket?.model) remoteClaudeArgs.push(...composerArgs);
         const remotePendingPrompt = takePendingPrompt(termId);
         if (remotePendingPrompt) remoteClaudeArgs.push(...firstPromptArgs(terminalType, remotePendingPrompt));
         const ssh = getSshCommand(
@@ -372,6 +375,7 @@ export function usePty({
         // Must be pushed LAST: getTerminalConfig emits `<extraArgs> <resumeArgs>`,
         // and a positional placed before `--session-id <uuid>` would swallow the
         // uuid as a second positional.
+        if (!parkedTicket?.model) extraArgs.push(...composerArgs);
         const pendingPrompt = takePendingPrompt(termId);
         if (pendingPrompt) extraArgs.push(...firstPromptArgs(terminalType, pendingPrompt));
         cwd = currentWorkingDir || undefined;

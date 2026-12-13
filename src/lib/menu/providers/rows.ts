@@ -1379,6 +1379,14 @@ const rowProvider: MenuProvider<"row"> = {
         return serverRow(ctx);
       case "devserver":
         return devServerRow(ctx);
+      case "composer-chat": {
+        const selection = window.getSelection()?.toString();
+        return [{ id: "edit", items: [{
+          id: "row.composer-chat.copy", iconId: "copy", label: selection ? "Copy selection" : "Copy message",
+          unavailable: selection || ctx.label ? undefined : { reason: "Select text to copy" },
+          run: () => { void copy(selection || ctx.label); },
+        }] }];
+      }
       case "editor-tab":
         return editorTab(ctx);
       case "browser":

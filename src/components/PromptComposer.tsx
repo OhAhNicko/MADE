@@ -10,7 +10,6 @@ import { getImageLabel, resolveImagePath } from "../lib/clipboard-insert";
 import { registerImageMask } from "../lib/image-mask";
 import { SLASH_COMMANDS, SLASH_ARG_HINTS, loadUserSkills, type SlashCommand } from "../lib/slash-commands";
 import { resolveTerminalFontFamily, terminalFontStack } from "../lib/terminal-fonts";
-import type { TerminalType } from "../types";
 import { useKnowledgeStore } from "../store/knowledgeStore";
 import { canonicalProjectKey } from "../lib/knowledge/keys";
 import { getCachedNoteIndex, warmNoteIndex } from "../lib/knowledge/note-index-cache";
@@ -29,6 +28,16 @@ import { useUndoClearStore } from "../store/undoClearStore";
 import { BiSolidSend } from "react-icons/bi";
 import { AiFillCode } from "react-icons/ai";
 import { FaAngleRight, FaExpand, FaBug } from "react-icons/fa";
+import { open } from "@tauri-apps/plugin-dialog";
+import { LuArrowUp, LuFolder, LuGitBranch, LuMic, LuPlus, LuShieldAlert } from "react-icons/lu";
+import { getCachedBranch } from "../lib/git-branch-cache";
+import { isImagePath, readImageDataUri } from "../lib/screenshots";
+import { nativeTermFocusKeyboard } from "../lib/native-term-bridge";
+import { useComposerFocus, useComposerScreen } from "../hooks/useComposerScreen";
+import { inspectDialog } from "../lib/composer-dialog";
+import ComposerChat, { type Sent } from "./ComposerChat";
+import ComposerPicker, { type ComposerTarget } from "./ComposerPicker";
+import "./composer.css";
 import ImagePreviewModal from "./ImagePreviewModal";
 
 const PLACEHOLDER_SUGGESTIONS = [
@@ -136,7 +145,14 @@ function renderWithArrows(text: string): React.ReactNode {
   return <>{nodes}</>;
 }
 
-interface PromptComposerProps {
+interface PromptComposerProps extends ComposerTarget {
+  nativeId?: number | null;
+  nativeCellHeight?: number;
+  isTabActive: boolean;
+  onActivate: () => void;
+  yolo: boolean;
+  serverId?: string;
+  /** Update pane-local history and scroll markers after the shared paste starts. */
   onSubmit: (text: string) => void;
   onClose: () => void;
   write: (data: string) => void;
@@ -147,8 +163,6 @@ interface PromptComposerProps {
   fontSize: number;
   containerRef: React.RefObject<HTMLDivElement | null>;
   terminal: Terminal | null;
-  terminalId: string;
-  terminalType: TerminalType;
   workingDir: string;
   scrollToPrompt: () => void;
   scrollToNextPrompt: () => void;
@@ -163,12 +177,13 @@ export default function PromptComposer({
   onClose,
   write,
   alwaysVisible,
-  terminalBg,
-  terminalFg,
-  terminalCursor,
+  terminalBg: paneBg,
+  terminalFg: paneFg,
+  terminalCursor: paneCursor,
   fontSize,
   containerRef,
-  terminal,
+  terminal: xterm,
+  state, backend, sessionId, context, nativeId, nativeCellHeight, isTabActive, onActivate, yolo, serverId,
   terminalId,
   terminalType,
   workingDir,
@@ -178,19 +193,49 @@ export default function PromptComposer({
   didStealRef,
   suppressAutoFocus = false,
 }: PromptComposerProps) {
+  const { docked, chat } = state;
+  const terminalBg = docked ? "#202020" : paneBg;
+  const terminalFg = docked ? "#e5e5e5" : paneFg;
+  const terminalCursor = docked ? "#eeeeee" : paneCursor;
+  // Only inline xterm reads and modifies the xterm prompt. Chat never steals
+  // typed CLI text or uses the xterm renderer's private geometry.
+  const terminal = docked ? null : xterm;
+  const [tools, setTools] = useState(false);
+  const [sent, setSent] = useState<Sent | null>(null);
+  useEffect(() => {
+    if (!sent) return;
+    if (sent.sessionId && sent.sessionId !== sessionId) {
+      setSent(null);
+      return;
+    }
+    const timer = setTimeout(() => setSent(null), Math.max(0, sent.at + 30000 - Date.now()));
+    return () => clearTimeout(timer);
+  }, [sessionId, sent]);
+  const [attachmentError, setAttachmentError] = useState("");
+  const branch = getCachedBranch(workingDir)?.branch;
+  function showTerminal() {
+    state.setTerminal(true);
+    requestAnimationFrame(() => {
+      if (!isActiveRef.current || fullscreenModalOpen()) return;
+      if (nativeId != null) void nativeTermFocusKeyboard(nativeId).catch(() => {});
+      else xterm?.focus();
+    });
+  }
   // Track the terminal's actual font size (may differ from the store value when
   // TerminalPane's doFit() scales font down for narrow panes). Updated by
   // resize observers so the composer re-renders when the terminal font changes.
-  const [effectiveFontSize, setEffectiveFontSize] = useState(terminal?.options.fontSize ?? fontSize);
+  const [measuredFontSize, setEffectiveFontSize] = useState(terminal?.options.fontSize ?? fontSize);
   // The pane's face — same source the terminal itself resolves, including the
   // per-CLI override, because every layer below draws ON TOP of terminal text
   // (the ghost textarea, the tag overlay, the slash-command color overlay). A
   // different family here is a visible glyph-by-glyph misalignment, not a
   // styling nicety. Resolved inside the selector so it yields a string; a
   // selector returning the font triple as an object re-renders forever.
-  const fontStack = useAppStore((s) =>
+  const effectiveFontSize = docked ? 13 : nativeId != null ? fontSize : measuredFontSize;
+  const terminalStack = useAppStore((s) =>
     terminalFontStack(resolveTerminalFontFamily(s, terminalType)),
   );
+  const fontStack = docked ? "var(--ezy-font-ui, system-ui)" : terminalStack;
   const panePromptHistory = useAppStore((s) => s.panePromptHistory);
   const promptHistory = panePromptHistory[terminalId] ?? EMPTY_HISTORY;
   const addPromptHistory = useAppStore((s) => s.addPromptHistory);
@@ -198,13 +243,19 @@ export default function PromptComposer({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const composerRef = useRef<HTMLDivElement>(null);
   const isActiveRef = useRef(isActive);
-  isActiveRef.current = isActive;
+  isActiveRef.current = isActive && isTabActive;
   const [value, setValue] = useState("");
   // Start offscreen (-9999) until first valid prompt is found; avoids flash at top
   const [topOffset, setTopOffset] = useState<number>(-9999);
-  const [cellHeight, setCellHeight] = useState(0);
+  const [measuredHeight, setCellHeight] = useState(0);
+  const cellHeight = nativeCellHeight ?? measuredHeight;
+  const { screen, offset, read } = useComposerScreen(nativeId, xterm, isTabActive, docked, chat, nativeCellHeight, containerRef, composerRef);
+  const nativeInline = nativeId != null && !docked;
+  const waiting = chat && inspectDialog(screen.lines).kind !== "none";
   const [hidden, setHidden] = useState(false);
   const hiddenRef = useRef(false);
+  const visible = docked || (nativeInline ? offset != null : !hidden);
+  useComposerFocus(isActive && isTabActive, visible, nativeId, textareaRef, !suppressAutoFocus && (chat || !docked));
   const resizingUntilRef = useRef(0); // timestamp until which auto-hide is suppressed (resize transition)
   // Silent by default. Enable with `window.__ezyComposerDebug = true` in DevTools
   // to trace hide/show transitions and scanner behavior.
@@ -269,6 +320,24 @@ export default function PromptComposer({
   const imgCycleRef = useRef<{ num: number } | null>(null); // tracks current [Img N] for Tab cycling
   const slashTokenRef = useRef<{ start: number; end: number } | null>(null); // position of current slash token in value
   const [localImages, setLocalImages] = useState<ClipboardImage[]>([]);
+  async function attachFiles() {
+    try {
+      const paths = await open({ multiple: true });
+      if (!paths) return;
+      setAttachmentError("");
+      for (const path of paths) {
+        const dataUri = isImagePath(path) ? await readImageDataUri(path) : null;
+        if (dataUri) {
+          const image: ClipboardImage = { id: crypto.randomUUID(), timestamp: Date.now(), winPath: path, dataUri, source: "external" };
+          setLocalImages(old => old.some(i => i.winPath === path) ? old : [...old, image]);
+        } else {
+          const resolved = await resolveImagePath(path, "drop", terminalId);
+          if (resolved) setValue(old => (old ? old + " " : "") + resolved);
+        }
+      }
+      textareaRef.current?.focus();
+    } catch (e) { setAttachmentError(String(e)); }
+  }
   const [previewImage, setPreviewImage] = useState<{ dataUri: string; winPath: string } | null>(null);
   const [imgCtxMenu, setImgCtxMenu] = useState<{ x: number; y: number; imgId: string } | null>(null);
   // Overlay-rendered at the cursor (kind "anchored-menu"). Id stays
@@ -660,6 +729,7 @@ export default function PromptComposer({
   const foundPromptRef = useRef(false);
   const seenPass1Ref = useRef(false); // tracks if we've ever found a Pass 1 prompt (real "> " prompt)
   useEffect(() => {
+    if (!terminal) return;
     function tryFind() {
       const result = scanPromptPosition();
       if (result) {
@@ -1099,20 +1169,14 @@ export default function PromptComposer({
     loadUserSkills(terminalType, workingDir).then(setUserSkills).catch(() => {});
   }, [terminalType, workingDir]);
 
-  // Auto-focus on mount + register this pane's composer as mounted. The
+  // Register this pane's composer as mounted. The
   // registry is presence-only: screenshot attaches resolve their TARGET from
   // the caret pane, then ask the registry whether that pane has a composer.
   // (The old "claim active-composer on mount" global let background panes in
   // other tabs steal the attach target every time their composer remounted.)
   useEffect(() => {
     useClipboardImageStore.getState().registerComposer(terminalId);
-    const timer = suppressAutoFocus
-      ? null // pane opened in background — don't steal focus
-      : setTimeout(() => {
-          if (!fullscreenModalOpen()) textareaRef.current?.focus();
-        }, 30);
     return () => {
-      if (timer !== null) clearTimeout(timer);
       useClipboardImageStore.getState().unregisterComposer(terminalId);
     };
   }, [terminalId]);
@@ -1142,7 +1206,7 @@ export default function PromptComposer({
     if (!ta) return;
     ta.style.height = "auto";
     const sh = ta.scrollHeight;
-    if (composerExpansion === "scroll") {
+    if (docked || composerExpansion === "scroll") {
       const h = Math.min(sh, 120);
       ta.style.height = `${h}px`;
       ta.style.overflowY = sh > 120 ? "auto" : "hidden";
@@ -1151,13 +1215,13 @@ export default function PromptComposer({
       ta.style.height = `${h}px`;
       ta.style.overflowY = "hidden";
     }
-  }, [value, composerExpansion]);
+  }, [value, composerExpansion, docked, visible]);
 
   // "down" mode: add paddingBottom to the xterm parent so the terminal shrinks,
   // making room for the composer at the bottom. The existing ResizeObserver on the
   // xterm container detects the size change and calls fitAddon.fit() automatically.
   useEffect(() => {
-    if (composerExpansion !== "down") {
+    if (docked || composerExpansion !== "down") {
       // Reset padding when not in "down" mode
       const parent = containerRef.current?.parentElement;
       if (parent) parent.style.paddingBottom = "";
@@ -1180,7 +1244,7 @@ export default function PromptComposer({
       ro.disconnect();
       parent.style.paddingBottom = "";
     };
-  }, [composerExpansion, containerRef]);
+  }, [composerExpansion, containerRef, docked]);
 
   // Re-scan prompt position after expansion mode changes.
   // When switching from "down" → "up"/"scroll", the paddingBottom cleanup alters
@@ -1514,7 +1578,7 @@ export default function PromptComposer({
     const ta = textareaRef.current;
     if (!ta) return;
     let text = ta.value.trim();
-    if (!text) return;
+    if ((!text && (!docked || !localImages.length)) || !state.ready || waiting) return;
     // One submit at a time. Everything below can suspend — image upload,
     // reference resolution — while the text stays in the textarea, so a second
     // Enter in that window re-read it and handed the CLI the same prompt twice.
@@ -1538,7 +1602,7 @@ export default function PromptComposer({
         const resolvedEntries = await Promise.all(
           localImages.map(async (img) => ({
             img,
-            filePath: await resolveImagePath(img.winPath, "clipboard"),
+            filePath: await resolveImagePath(img.winPath, "clipboard", terminalId),
           }))
         );
         const resolvedImages = resolvedEntries.filter(
@@ -1616,8 +1680,18 @@ export default function PromptComposer({
           }
         }
       }
+      if (!text.trim() || !textareaRef.current?.isConnected) return;
+      if (docked || nativeInline) {
+        const live = await read().catch(() => null);
+        if (!live || !textareaRef.current?.isConnected || inspectDialog(live.lines).kind !== "none") {
+          if (chat) showTerminal();
+          return;
+        }
+      }
+      if (!state.paste(outgoing, write, read)) return;
+      if (docked) setSent({ text, sessionId, at: Date.now() });
       addPromptHistory(terminalId, text);
-      onSubmit(outgoing);
+      onSubmit(text);
       // The prompt is out. NOW the ledger can honestly say what went with it —
       // the revisions from the package that was actually appended, not a fresh
       // resolution of whatever the graph holds a moment later.
@@ -1773,6 +1847,14 @@ export default function PromptComposer({
     }
     // Scroll-to-prompt: PgUp/PgDn jump between prompts (same behavior as terminal)
     if (!e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) {
+      if (chat && (e.key === "PageUp" || e.key === "PageDown")) {
+        const log = composerRef.current?.parentElement?.querySelector(".mc-scroll");
+        if (log) {
+          e.preventDefault();
+          log.scrollBy(0, (e.key === "PageUp" ? -1 : 1) * log.clientHeight * 0.9);
+        }
+        return;
+      }
       if (e.key === "PageUp") {
         e.preventDefault();
         scrollToPrompt();
@@ -1954,7 +2036,7 @@ export default function PromptComposer({
       }
 
       // Placeholder ghost — accept the rotating placeholder suggestion (strip trailing "...", add space)
-      if (!value && placeholder) {
+      if (!docked && !value && placeholder) {
         e.preventDefault();
         setValue(placeholder.replace(/\.\.\.$/, "") + " ");
         return;
@@ -2100,14 +2182,22 @@ export default function PromptComposer({
     : isGemini
       ? -(Math.round((cellHeight * 0.4 + 6) / 2) + 2)
       : -(Math.round(claudeOverflow) - 3);
-  const positionStyle: React.CSSProperties = { top: `${topOffset + promptNudge}px` };
+  const positionStyle: React.CSSProperties = {
+    top: offset == null ? topOffset + promptNudge : Math.max(0, offset + promptNudge),
+  };
 
   return (
     <>
+    {docked && <ComposerChat key={sessionId || terminalId} {...{ sessionId, backend, terminalId, terminalType, context, state, workingDir, screen, read, write, sent }}
+      visible={isTabActive && chat} openTerminal={showTerminal} setSent={setSent}/>}
     <div
       ref={composerRef}
       data-composer
-      style={{
+      data-terminal-id={terminalId}
+      data-ctx-surface={docked ? "composer-chat" : undefined}
+      className={docked ? "mc-dock" : undefined}
+      onMouseDownCapture={() => { if (!isActive) onActivate(); }}
+      style={docked ? undefined : {
         position: "absolute",
         ...positionStyle,
         left: cardLeft,
@@ -2115,7 +2205,7 @@ export default function PromptComposer({
         zIndex: 20,
         backgroundColor: useCard ? lightenHex(terminalBg, 20) : terminalBg,
         padding: cardPadding,
-        display: hidden ? "none" : "flex",
+        display: !visible ? "none" : "flex",
         alignItems: "center",
         gap: 8,
         ...(useCard
@@ -2128,7 +2218,7 @@ export default function PromptComposer({
       }}
       onClick={(e) => e.stopPropagation()}
       onWheel={(e) => {
-        if (e.ctrlKey) return; // let Ctrl+Scroll propagate for zoom
+        if (docked || e.ctrlKey) return; // let Ctrl+Scroll propagate for zoom
         if (terminal) terminal.scrollLines(e.deltaY > 0 ? 3 : -3);
       }}
     >
@@ -2139,7 +2229,7 @@ export default function PromptComposer({
         const canScrollDown = slashScrollOffset + SLASH_VISIBLE < slashMatches.length;
         const visibleSlice = slashMatches.slice(slashScrollOffset, slashScrollOffset + SLASH_VISIBLE);
         return (
-          <div
+          <div data-mc-popup
             style={{
               position: "absolute",
               bottom: "100%",
@@ -2240,7 +2330,7 @@ export default function PromptComposer({
         const token = atTokenRef.current;
         const typed = token ? value.slice(token.start + 1, token.end).toLowerCase() : "";
         return (
-          <div
+          <div data-mc-popup
             style={{
               position: "absolute",
               bottom: "100%",
@@ -2339,7 +2429,7 @@ export default function PromptComposer({
           </div>
         );
       })()}
-      <FaAngleRight
+      {!docked && <FaAngleRight
         style={{
           color: terminalCursor,
           fontSize: effectiveFontSize,
@@ -2350,9 +2440,11 @@ export default function PromptComposer({
           top: useCard ? 0 : -3,
           transform: "scale(1.2)",
         }}
-      />
-      <div style={{ flex: 1, position: "relative", minWidth: 0, top: isGemini ? 4 : isCodex ? 4 : 0 }}>
+      />}
+      <div className={docked ? "mc-entry" : undefined} style={docked ? undefined : { flex: 1, position: "relative", minWidth: 0, top: isGemini ? 4 : isCodex ? 4 : 0 }}>
         <textarea
+          aria-label="Message"
+          placeholder={docked && !effectiveGhost ? "Ask anything, @ or /" : undefined}
           ref={textareaRef}
           value={value}
           onChange={(e) => {
@@ -2431,7 +2523,7 @@ export default function PromptComposer({
             fontFamily: fontStack,
             fontSize: effectiveFontSize,
             lineHeight: 1.4,
-            letterSpacing: 1,
+            letterSpacing: docked ? "normal" : 1,
             border: "none",
             outline: "none",
             resize: "none",
@@ -2441,7 +2533,7 @@ export default function PromptComposer({
             overflowY: composerExpansion === "scroll" ? "auto" : "hidden",
             overflowX: "hidden",
             caretColor: terminalCursor,
-            animation: promptifying ? "promptify-pulse 1.5s ease-in-out infinite" : "none",
+            opacity: promptifying ? 0.65 : 1,
           }}
         />
         {/* Console tag overlay — renders all text with the tag grayed out */}
@@ -2462,7 +2554,7 @@ export default function PromptComposer({
                 fontFamily: fontStack,
                 fontSize: effectiveFontSize,
                 lineHeight: 1.4,
-                letterSpacing: 1,
+                letterSpacing: docked ? "normal" : 1,
                 padding: 0,
                 margin: 0,
                 marginTop: 0,
@@ -2489,7 +2581,7 @@ export default function PromptComposer({
               fontFamily: fontStack,
               fontSize: effectiveFontSize,
               lineHeight: 1.4,
-              letterSpacing: 1,
+              letterSpacing: docked ? "normal" : 1,
               padding: 0,
               margin: 0,
               marginTop: 0,
@@ -2515,7 +2607,7 @@ export default function PromptComposer({
               fontFamily: fontStack,
               fontSize: effectiveFontSize,
               lineHeight: 1.4,
-              letterSpacing: 1,
+              letterSpacing: docked ? "normal" : 1,
               padding: 0,
               margin: 0,
               marginTop: 0,
@@ -2540,7 +2632,7 @@ export default function PromptComposer({
               fontFamily: fontStack,
               fontSize: effectiveFontSize,
               lineHeight: 1.4,
-              letterSpacing: 1,
+              letterSpacing: docked ? "normal" : 1,
               padding: 0,
               margin: 0,
               marginTop: 0,
@@ -2558,7 +2650,7 @@ export default function PromptComposer({
           </div>
         )}
         {/* Custom placeholder overlay — offset from cursor to prevent overlap */}
-        {!value && !effectiveGhost && !slashGhostSuffix && !argHintGhost && (
+        {!docked && !value && !effectiveGhost && !slashGhostSuffix && !argHintGhost && (
           <div
             aria-hidden
             style={{
@@ -2570,7 +2662,7 @@ export default function PromptComposer({
               fontFamily: fontStack,
               fontSize: effectiveFontSize,
               lineHeight: 1.4,
-              letterSpacing: 1,
+              letterSpacing: docked ? "normal" : 1,
               padding: 0,
               margin: 0,
               marginTop: 0,
@@ -2595,14 +2687,19 @@ export default function PromptComposer({
           />
         )}
       </div>
-      {promptifying && (
-        <style>{`@keyframes promptify-pulse {
-          0%, 100% { opacity: 1; }
-          50% { opacity: 0.35; }
-        }`}</style>
-      )}
+      {docked && localImages.length > 0 && <div className="mc-attachments">
+        {localImages.map((img, i) => <div key={img.id} onContextMenu={e => {
+          e.preventDefault(); e.stopPropagation();
+          setImgCtxMenu({ x: e.clientX, y: e.clientY, imgId: img.id });
+        }}>
+          <button aria-label={"Preview image " + (i + 1)} onClick={() => setPreviewImage(img)}>
+            <img src={img.dataUri} alt=""/><span>#{i + 1}</span>
+          </button>
+          <button aria-label="Remove image" onClick={() => setLocalImages(old => old.filter(a => a.id !== img.id))}>×</button>
+        </div>)}
+      </div>}
       {/* Attached image thumbnails */}
-      {localImages.map((img, i) => (
+      {!docked && localImages.map((img, i) => (
           <div
             key={img.id}
             onClick={() => setLocalImages((prev) => prev.filter((im) => im.id !== img.id))}
@@ -2678,6 +2775,12 @@ export default function PromptComposer({
             </div>
           </div>
         ))}
+      {docked && <>
+        <button aria-label="Attach files" data-tooltip="Attach files" onClick={attachFiles}><LuPlus size={16}/></button>
+        <button aria-label="Permissions and prompt tools" data-tooltip="Permissions and prompt tools" aria-expanded={tools} onClick={() => setTools(!tools)}><LuShieldAlert size={14}/></button>
+      </>}
+      <div className={docked ? "mc-extra" : undefined} style={{ display: docked ? tools ? "flex" : "none" : "contents" }}>
+      {docked && <span>{yolo ? "CLI bypass enabled" : "CLI permissions"}</span>}
       {/* Error Debug button — auto-collects error entries */}
       {browserPreviewOpen && autoDebug && consoleErrorCount > 0 && (
         <div
@@ -2851,8 +2954,24 @@ export default function PromptComposer({
           <FaWandMagicSparkles size={16} color={terminalCursor} />
         )}
       </div>
-      {/* Send button */}
-      <div
+      </div>
+      {docked ? <>
+        <ComposerPicker key={terminalType} {...{ sessionId, backend, terminalId, terminalType, context, state }}/>
+        {context && context.window > 0 && <span className="mc-meter" data-tooltip={Math.round(context.percent) + "% context remaining"}
+          style={{ background: "conic-gradient(#888 " + (100 - context.percent) + "%, #393939 0)" }}/>}
+        <button aria-label="Voice typing" data-tooltip="Use Windows voice typing (Win+H)" onClick={() => {
+          textareaRef.current?.focus(); setAttachmentError("Press Win+H to dictate into the message field.");
+        }}><LuMic size={15}/></button>
+        <button className="mc-send" aria-label="Send" onClick={submit} disabled={!state.ready || waiting || (!value.trim() && !localImages.length)}>
+          <LuArrowUp size={17}/>
+        </button>
+        {attachmentError && <button className="mc-error" onClick={() => setAttachmentError("")}>{attachmentError}</button>}
+        <footer>
+          <button onClick={() => chat ? showTerminal() : state.setTerminal(false)} aria-label={chat ? "Switch to Terminal" : "Switch to Chat"}>{chat ? "Terminal" : "Chat"}</button>
+          <LuFolder/><span>{workingDir.split(/[\\/]/).filter(Boolean).pop()}</span>
+          {!serverId && branch && <><LuGitBranch/><span>{branch}</span></>}
+        </footer>
+      </> : <div
         tabIndex={0}
         onClick={submit}
         style={{
@@ -2873,7 +2992,7 @@ export default function PromptComposer({
         data-tooltip="Send (Enter)"
       >
         <BiSolidSend size={16} color={terminalCursor} />
-      </div>
+      </div>}
     </div>
     {previewImage && (
       <ImagePreviewModal

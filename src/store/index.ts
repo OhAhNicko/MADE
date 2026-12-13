@@ -81,6 +81,7 @@ export const useAppStore = create<AppStore>()(
         autoInsertClipboardImage: state.autoInsertClipboardImage,
         cliFontSizes: state.cliFontSizes,
         cliYolo: state.cliYolo,
+        promptComposerV2: state.promptComposerV2,
         promptComposerEnabled: state.promptComposerEnabled,
         promptComposerAlwaysVisible: state.promptComposerAlwaysVisible,
         composerExpansion: state.composerExpansion,

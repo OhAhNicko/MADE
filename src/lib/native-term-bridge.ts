@@ -732,6 +732,10 @@ export function nativeTermGetMetrics(id: NativeTermId): Promise<[number, number]
   return invoke<[number, number]>("native_term_get_metrics", { id });
 }
 
+export function nativeTermSetComposerEnabled(id: NativeTermId, enabled: boolean): Promise<void> {
+  return invoke("native_term_set_composer_enabled", { id, enabled });
+}
+
 // N-b copy-on-select: mirror the JS `copyOnSelect` store flag onto the pane.
 // When false (legacy default), a mouse-selection in the native pane emits its
 // `selection` event but does NOT auto-copy to the clipboard. Rust reads this

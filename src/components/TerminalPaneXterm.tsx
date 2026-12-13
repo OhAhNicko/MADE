@@ -39,6 +39,7 @@ import { isAiCli } from "../lib/cli-availability";
 import { SshSpawnFailureWatch, sshWatchLog } from "../lib/ssh-reachability";
 import CommandBlockOverlay from "./CommandBlockOverlay";
 import { useClipboardImagePaste } from "../hooks/useClipboardImagePaste";
+import { useMadeComposer } from "../hooks/useMadeComposer";
 import PromptComposer from "./PromptComposer";
 import PaneSearchBar from "./PaneSearchBar";
 import { useXtermSearch } from "../hooks/usePaneSearch";
@@ -310,7 +311,6 @@ export default function TerminalPane({
   const [launchedWithYolo, setLaunchedWithYolo] = useState(() => !!useAppStore.getState().cliYolo[terminalType]);
   const [restartKey, setRestartKey] = useState(0);
   const [exited, setExited] = useState(false);
-  const [composerOpen, setComposerOpen] = useState(false);
   const composerDidStealRef = useRef(false);
   const [commandBlocks, setCommandBlocks] = useState<CommandBlock[]>([]);
   const blockParserRef = useRef<CommandBlockParser | null>(null);
@@ -366,7 +366,6 @@ export default function TerminalPane({
     if (connectFailure) {
       sshWatchLog(`${terminalId} verdict: offline "${connectFailure}"`);
       setSshOffline(connectFailure);
-      setComposerOpen(false);
       return;
     }
     sshWatchLog(
@@ -377,6 +376,8 @@ export default function TerminalPane({
   const zoomIndicatorTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const searchAddonRef = useRef<SearchAddon | null>(null);
   const [searchAddon, setSearchAddon] = useState<SearchAddon | null>(null);
+  const composer = useMadeComposer(terminalType, !hideChrome && !exited && termReady && preflight.gate === "ok" && !sshOffline);
+  const { chat, toggleRef } = composer;
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchFocusBump, setSearchFocusBump] = useState(0);
   const xtermSearch = useXtermSearch(
@@ -429,10 +430,7 @@ export default function TerminalPane({
   const scrollbackLinesRef = useRef(scrollbackLines);
   scrollbackLinesRef.current = scrollbackLines;
   const useShellIntegration = shouldInjectShellIntegration(terminalType);
-  // MadeComposer is only for AI CLI terminals — not plain shell or devserver
-  const composerSupported = terminalType !== "shell" && terminalType !== "devserver";
-  const composerSupportedRef = useRef(composerSupported);
-  composerSupportedRef.current = composerSupported;
+
 
   // Session resume: look up session ID from Claude's local storage on disk
   const onSessionResumeIdRef = useRef(onSessionResumeId);
@@ -449,8 +447,7 @@ export default function TerminalPane({
   // Records when the PTY first produced output — used to bound session detection
   // so brand-new panes can't be assigned to pre-existing sessions in the project.
   const ptySpawnTimeRef = useRef<number>(0);
-  // Tracks whether we're waiting for PTY data after a restart (hides composer until loaded)
-  const awaitingRestartDataRef = useRef(false);
+
 
   // Header context (model / context % / cost / session name / rate limits) plus
   // late-detection, drift-detection and registry auto-naming. Shared verbatim
@@ -574,15 +571,6 @@ export default function TerminalPane({
     // These side-effects must stay immediate (per-chunk):
     // Notify external data listeners (e.g. port detection for dev servers)
     getTerminalDataListener(terminalId)?.(data);
-
-    // Re-open composer after restart once PTY has started producing output
-    if (awaitingRestartDataRef.current) {
-      awaitingRestartDataRef.current = false;
-      const s = useAppStore.getState();
-      if (composerSupported && s.promptComposerEnabled && s.promptComposerAlwaysVisible) {
-        setComposerOpen(true);
-      }
-    }
 
     // On first data from a resumable CLI, look up session ID from disk after a short delay.
     // Skip if this pane already has a session ID (restored from persist).
@@ -817,7 +805,8 @@ export default function TerminalPane({
     // awaits WSL/CLI caches for seconds, and write() drops data until the
     // spawn resolves, so the dev-server auto-start command written 300ms
     // after mount vanished into a not-yet-spawned PTY every startup.
-    onSpawned: () => onPtyReadyRef.current?.(),
+    composerArgs: composer.args,
+    onSpawned: () => { composer.setReady(true); onPtyReadyRef.current?.(); },
     injectShellIntegration: useShellIntegration,
     ready: termReady && preflight.gate === "ok",
     restartKey,
@@ -1300,14 +1289,7 @@ export default function TerminalPane({
 
       // Ctrl+I — toggle prompt composer (AI terminals only)
       if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && (e.key === "i" || e.key === "I")) {
-        const enabled = useAppStore.getState().promptComposerEnabled;
-        if (enabled && composerSupportedRef.current) {
-          setComposerOpen((v) => {
-            composerDismissedRef.current = v; // closing → dismissed; opening → clear
-            return !v;
-          });
-          return false;
-        }
+        if (toggleRef.current()) return false;
       }
 
       // Windows Terminal keybindings
@@ -1912,10 +1894,11 @@ export default function TerminalPane({
       // context-menu attach inserts without closing the viewer, and focusing
       // the xterm textarea here would make the viewer drop every key.
       if (useAppStore.getState().openFullscreenModals.size > 0) return;
-      terminalRef.current?.focus();
+      if (chat) containerRef.current?.parentElement?.querySelector<HTMLTextAreaElement>("[data-composer] textarea")?.focus();
+      else terminalRef.current?.focus();
     });
     return () => unregisterTerminalFocus(terminalId);
-  }, [terminalId]);
+  }, [terminalId, chat]);
 
   // Feed completed command blocks into history store
   useEffect(() => {
@@ -1982,23 +1965,7 @@ export default function TerminalPane({
     paneWorkingDir.delete(terminalId);
   }, [terminalId]);
 
-  // Composer settings — declared early because isActive effect references them.
-  const composerAlwaysVisible = useAppStore((s) => s.promptComposerEnabled && s.promptComposerAlwaysVisible);
-  const composerGlobalEnabled = useAppStore((s) => s.promptComposerEnabled);
-  const composerDismissedRef = useRef(false);
-
-  // Close any open composer immediately when the global "Enable MadeComposer"
-  // setting is turned off (otherwise stale composers linger until per-pane Ctrl+I).
-  useEffect(() => {
-    if (!composerGlobalEnabled && composerOpen) {
-      setComposerOpen(false);
-    }
-  }, [composerGlobalEnabled, composerOpen]);
-
-  // Focus the active pane — also removes the DOM focus blocker if it was
-  // installed by the "open in background" feature, and opens the deferred
-  // composer (was skipped to prevent focus steal on background open).
-  //
+  // Focus the active pane, unless chat owns its input.
   // `isTabActive` is load-bearing in BOTH directions:
   //   - as a dep, because a tab switch does not change `isActive` (it is
   //     per-Workspace and every tab stays mounted), so without it this effect
@@ -2008,24 +1975,18 @@ export default function TerminalPane({
   //   - as a guard, because a background tab's active pane calling .focus()
   //     yanks DOM focus out of the tab the user is actually looking at. That
   //     could already happen here whenever a composer flag changed.
-  // Composer opening stays on `isActive` alone: it is not focus, and deferring
-  // it until the tab is viewed would regress the background-open flow.
   useEffect(() => {
     if (isActive) {
       // Never claim while a fullscreen modal (screenshot viewer, palette,
       // search) is open — term.focus() lands on xterm's helper TEXTAREA,
       // which the modal's keydown handlers treat as "user is typing" and
       // drop every key.
-      if (isTabActive && useAppStore.getState().openFullscreenModals.size === 0) {
+      if (!chat && isTabActive && useAppStore.getState().openFullscreenModals.size === 0) {
         focusRestorerRef.current?.();
         terminalRef.current?.focus();
       }
-      // Open composer now that the pane is active (deferred from background open)
-      if (composerSupported && composerAlwaysVisible && !composerDismissedRef.current && !composerOpen) {
-        setComposerOpen(true);
-      }
     }
-  }, [isActive, isTabActive, composerAlwaysVisible, composerOpen, composerSupported]);
+  }, [isActive, isTabActive, chat]);
 
   // Hollow the cursor while a NON-terminal pane (browser/editor/kanban/…) is
   // the engaged one. Panes like kanban/file viewer never steal DOM focus, so
@@ -2097,15 +2058,6 @@ export default function TerminalPane({
   // ResizeObserver still fires if the window size actually changed. If true
   // WebGL context loss ever shows up in the wild, handle it via the
   // 'webglcontextlost' event on the specific canvas instead.
-
-  // Auto-open composer when "always visible" is enabled.
-  useEffect(() => {
-    // Open composer for all panes (including background). The suppressAutoFocus
-    // prop on PromptComposer already prevents focus-stealing for background panes.
-    if (composerSupported && composerAlwaysVisible && !composerDismissedRef.current) {
-      setComposerOpen(true);
-    }
-  }, [composerAlwaysVisible, composerSupported]);
 
   // Theme hot-swap
   useEffect(() => {
@@ -2192,46 +2144,19 @@ export default function TerminalPane({
         timestamp: Date.now(),
       });
     }
-
-    if (isCli) {
-      // Always use bracketed paste for CLI terminals so the TUI ingests the
-      // entire input atomically.  Without it, long text (e.g. file paths for
-      // image attachments) may not be fully processed before Enter arrives,
-      // causing incomplete submissions.
-      //
-      // Claude Code parses bracketed paste asynchronously — long text needs a
-      // proportionally longer delay before Enter, otherwise Enter arrives while
-      // the REPL is still ingesting and the text shows as "[Text #N]" instead
-      // of being submitted.  Scale: 150ms base + 1ms per char over 200 chars,
-      // capped at 2s.
-      const content = text + (terminalType === "gemini" ? " " : "");
-      const baseDelay = terminalType === "claude" ? 150 : 80;
-      const extraDelay = terminalType === "claude" ? Math.min(Math.max(0, content.length - 200), 1850) : 0;
-      const pasteDelay = baseDelay + extraDelay;
-      write("\x1b[200~" + content + "\x1b[201~");
-      setTimeout(() => write("\r"), pasteDelay);
-    } else {
-      // Shell terminals: write directly (no bracketed paste needed)
-      write(text + "\r");
-    }
-    // Don't steal focus from textarea when always-visible — the composer handles its own focus
-    const alwaysOn = useAppStore.getState().promptComposerEnabled && useAppStore.getState().promptComposerAlwaysVisible;
-    if (!alwaysOn) {
-      terminalRef.current?.focus();
-    }
-  }, [write, terminalType]);
+  }, [terminalType]);
 
   const handleComposerClose = useCallback(() => {
-    composerDismissedRef.current = true;
-    setComposerOpen(false);
+    composer.close();
     terminalRef.current?.focus();
-  }, []);
+  }, [composer.close]);
 
   const handleRestart = useCallback(() => {
     if (terminalRef.current) {
       terminalRef.current.clear();
       terminalRef.current.reset();
     }
+    composer.setReady(false);
     // Capture current YOLO state at restart time — updates badge + forceYolo for spawn
     setLaunchedWithYolo(!!useAppStore.getState().cliYolo[terminalType]);
     sshWatchRef.current?.reset();
@@ -2247,9 +2172,6 @@ export default function TerminalPane({
     setContextInfo(null);
     setCommandBlocks([]);
     promptTimestampsRef.current = [];
-    // Hide composer and search bar until PTY produces output again
-    awaitingRestartDataRef.current = true;
-    setComposerOpen(false);
     setSearchOpen(false);
     // Only re-enable session lookup if we don't already have a session ID.
     // If we DO have one, keep it — restart should use the SAME session, not find a new one.
@@ -2265,6 +2187,8 @@ export default function TerminalPane({
   onSwitchSessionRef.current = onSwitchSession;
 
   const handleSwitchSession = useCallback((newSessionId: string | undefined) => {
+    composer.setReady(false);
+    composer.setModel(undefined);
     // User explicitly switched — mark as trusted
     setSessionTrusted(!!newSessionId);
     // Release old session claim
@@ -2300,8 +2224,6 @@ export default function TerminalPane({
     setContextInfo(null);
     setCommandBlocks([]);
     promptTimestampsRef.current = [];
-    awaitingRestartDataRef.current = true;
-    setComposerOpen(false);
     setSearchOpen(false);
     // Update layout tree (prop will update on re-render)
     onSwitchSessionRef.current?.(newSessionId);
@@ -2368,6 +2290,7 @@ export default function TerminalPane({
   // in App.tsx can reach us regardless of xterm focus state.
   useEffect(() => {
     registerPaneSearch(terminalId, () => {
+      composer.setTerminal(true);
       setSearchOpen(true);
       setSearchFocusBump((n) => n + 1);
     });
@@ -2442,6 +2365,7 @@ export default function TerminalPane({
       data-terminal-renderer="xterm"
       onClick={(e) => {
         onFocus();
+        if (chat) return;
         // Caret parity for EVERY pane type (PowerShell included): a click
         // anywhere in the pane — header, padding, not just xterm's own
         // viewport — lands the caret in the terminal, even when the pane is
@@ -2484,14 +2408,14 @@ export default function TerminalPane({
       {/* data-terminal-surface: the part of the pane below the header — what an
           approval card anchors to, the same rect a native pane's anchor div is. */}
       <div
-        className="flex-1 min-h-0 relative"
+        className={composer.docked ? "mc-surface" : "flex-1 min-h-0 relative"}
         data-terminal-surface
-        style={{ backgroundColor: containerBg }}
+        style={chat ? undefined : { backgroundColor: containerBg }}
       >
         <div
           ref={containerRef}
           className="h-full w-full"
-          style={preflight.gate === "ok" && !sshOffline ? undefined : { visibility: "hidden" }}
+          style={!chat && preflight.gate === "ok" && !sshOffline ? undefined : { visibility: "hidden" }}
         />
         {/* The CLI is not on this backend. The terminal stays mounted but
             hidden — xterm needs a laid-out container to size itself, and it
@@ -2542,12 +2466,20 @@ export default function TerminalPane({
             focusBump={searchFocusBump}
           />
         )}
-        {composerOpen && !hideChrome && (
+        {composer.open && (
           <PromptComposer
+            state={composer}
+            backend={preflight.backend}
+            sessionId={sessionResumeId}
+            context={contextInfo}
+            serverId={serverId}
+            yolo={launchedWithYolo}
+            isTabActive={isTabActive}
+            onActivate={onFocus}
             onSubmit={handleComposerSubmit}
             onClose={handleComposerClose}
             write={write}
-            alwaysVisible={composerAlwaysVisible}
+            alwaysVisible={composer.alwaysVisible}
             terminalBg={theme.terminal.background ?? "#0d1117"}
             terminalFg={theme.terminal.foreground ?? "#e6edf3"}
             terminalCursor={theme.terminal.cursor ?? "#58a6ff"}
@@ -2592,7 +2524,7 @@ export default function TerminalPane({
             alternate screen AND the program is mouse-tracking — i.e. Claude's
             fullscreen view, where xterm's own scrollbar has nothing to show
             because the alt buffer has no scrollback. */}
-        <XtermTuiScrollbar
+        {!chat && <XtermTuiScrollbar
           terminal={terminalRef.current}
           terminalType={terminalType}
           write={write}
@@ -2601,7 +2533,7 @@ export default function TerminalPane({
           backend={backend}
           remote={!!serverId}
           submitNonce={xtermSubmitNonce}
-        />
+        />}
         {/* Jump-to-bottom button — appears below scrollbar thumb when scrolled up */}
         <div
           ref={jumpBtnRef}

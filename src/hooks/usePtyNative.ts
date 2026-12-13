@@ -46,6 +46,7 @@ interface UsePtyNativeOptions {
   injectShellIntegration?: boolean;
   ready?: boolean;
   restartKey?: number;
+  composerArgs?: string[];
   forceYolo?: boolean;
   backend?: TerminalBackend;
   /** When set, attaches the spawned PTY to this native term id via the
@@ -69,6 +70,7 @@ export function usePtyNative({
   injectShellIntegration = false,
   ready = true,
   restartKey = 0,
+  composerArgs = [],
   forceYolo = false,
   backend: backendProp,
   attachTo,
@@ -247,6 +249,7 @@ export function usePtyNative({
         }
         // Must stay LAST — getRemoteExecCommand emits `<resume> <extraArgs>`,
         // so a positional placed earlier would swallow the next flag's value.
+        if (!parkedTicket?.model) remoteClaudeArgs.push(...composerArgs);
         const remotePendingPrompt = takePendingPrompt(termId);
         if (remotePendingPrompt) remoteClaudeArgs.push(...firstPromptArgs(terminalType, remotePendingPrompt));
         const ssh = getSshCommand(
@@ -346,6 +349,7 @@ export function usePtyNative({
         // First prompt for a Jira ticket pane — see the twin in usePty.ts. Must
         // stay LAST in extraArgs: getTerminalConfig emits `<extraArgs> <resume>`,
         // so a positional placed earlier would swallow `--session-id`'s uuid.
+        if (!parkedTicket?.model) extraArgs.push(...composerArgs);
         const pendingPrompt = takePendingPrompt(termId);
         if (pendingPrompt) extraArgs.push(...firstPromptArgs(terminalType, pendingPrompt));
         cwd = currentWorkingDir || undefined;

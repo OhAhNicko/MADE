@@ -1,0 +1,134 @@
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import type { Terminal } from "@xterm/xterm";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { nativeTermGetBufferLines, nativeTermGetViewportState, nativeTermFocusKeyboard } from "../lib/native-term-bridge";
+import { queueRegion } from "../native-term/frameSync";
+import { useAppStore } from "../store";
+import { inspectDialog } from "../lib/composer-dialog";
+
+type ElementRef = RefObject<HTMLDivElement | null>;
+export type Screen = { lines: string[]; bottom: boolean };
+const empty: Screen = { lines: [], bottom: false };
+
+// No text deletion here. A plain native buffer read cannot tell typed input
+// from a dim suggestion. Only use it to identify and place the prompt.
+function promptRow(screen: Screen) {
+  if (!screen.bottom || inspectDialog(screen.lines).kind !== "none") return -1;
+  let last = -1;
+  for (let i = screen.lines.length - 1; i >= 0; i--) {
+    const line = screen.lines[i];
+    if (!line.trim()) continue;
+    if (last < 0) last = i;
+    if (last - i > 6) break;
+    if (/^(?:\s?|│\s*)[>❯›»](?!\s*\d+[.)])/.test(line)) return i;
+  }
+  return -1;
+}
+
+export function useComposerScreen(
+  nativeId: number | null | undefined, xterm: Terminal | null, visible: boolean,
+  docked: boolean, chat: boolean, cellHeight: number | undefined, anchor: ElementRef,
+  composer: ElementRef,
+) {
+  const [screen, setScreen] = useState(empty);
+  const read = useCallback(async (): Promise<Screen> => {
+    if (nativeId != null) {
+      const vp = await nativeTermGetViewportState(nativeId);
+      return { bottom: vp.viewportY === 0, lines: await nativeTermGetBufferLines(nativeId, 0, vp.rows) };
+    }
+    if (!xterm) return empty;
+    const buf = xterm.buffer.active;
+    return {
+      bottom: buf.baseY === buf.viewportY,
+      lines: Array.from({ length: xterm.rows }, (_, i) => buf.getLine(buf.baseY + i)?.translateToString(true) ?? ""),
+    };
+  }, [nativeId, xterm]);
+
+  useEffect(() => {
+    if (!visible || (!chat && (docked || nativeId == null))) return;
+    let cancelled = false;
+    let timer: number;
+    const tick = async () => {
+      if (!document.hidden && anchor.current?.clientHeight) {
+        const next = await read().catch(() => empty);
+        if (cancelled) return;
+        setScreen(prev => prev.bottom === next.bottom && prev.lines.length === next.lines.length &&
+          prev.lines.every((line, i) => line === next.lines[i]) ? prev : next);
+      }
+      timer = window.setTimeout(tick, chat ? 380 : 140);
+    };
+    void tick();
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [read, chat, docked, nativeId, visible, anchor]);
+
+  // A DOM z-index can't outrank the child HWND. Clip only the input and
+  // open popovers, in logical pane coordinates. Clear on every exit path.
+  useEffect(() => {
+    const el = composer.current;
+    const pane = anchor.current;
+    if (!el || !pane || nativeId == null || chat || !visible) return;
+    let previous = "";
+    const update = () => {
+      const base = pane.getBoundingClientRect();
+      const targets = Array.from(el.querySelectorAll<HTMLElement>("[data-mc-popup]"));
+      if (!docked) targets.push(el);
+      const holes = targets.map(t => t.getBoundingClientRect())
+        .filter(r => r.width && r.height && r.bottom > base.top && r.top < base.bottom)
+        .map(r => ({ x: r.left - base.left, y: r.top - base.top, width: r.width, height: r.height }));
+      const key = JSON.stringify(holes);
+      if (key !== previous) { previous = key; queueRegion(nativeId, holes); }
+    };
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    ro.observe(pane);
+    const mo = new MutationObserver(update);
+    mo.observe(el, { subtree: true, childList: true, attributes: true });
+    update();
+    return () => { ro.disconnect(); mo.disconnect(); queueRegion(nativeId, []); };
+  }, [nativeId, chat, visible, docked, anchor, composer]);
+
+  const row = nativeId != null && !docked ? promptRow(screen) : -1;
+  const pane = anchor.current;
+  const origin = row >= 0 && pane?.parentElement
+    ? pane.getBoundingClientRect().top - pane.parentElement.getBoundingClientRect().top : 0;
+  const offset = row < 0 || !cellHeight ? null : Math.round(origin + row * cellHeight);
+  return { screen, read, offset };
+}
+
+export function useComposerFocus(
+  active: boolean, visible: boolean, nativeId: number | null | undefined,
+  textarea: RefObject<HTMLTextAreaElement | null>, auto: boolean,
+) {
+  const held = useRef(false);
+  useEffect(() => {
+    const el = textarea.current;
+    if (!active || !el) return;
+    if (!visible) {
+      if (held.current && nativeId != null && !useAppStore.getState().openFullscreenModals.size) {
+        void nativeTermFocusKeyboard(nativeId).catch(() => {});
+      }
+      held.current = false;
+      return;
+    }
+    if (!auto) return;
+    const timer = window.setTimeout(() => {
+      const state = useAppStore.getState();
+      if (!state.appWindowFocused || state.openFullscreenModals.size || state.overlayFocused ||
+          state.nonTerminalPaneActive || !el.isConnected || !el.getClientRects().length) return;
+      const owner = document.activeElement;
+      if (owner !== el && owner?.matches("textarea, input, [contenteditable=true]") &&
+          !owner.closest("[data-terminal-id]")) return;
+      if (nativeId != null && !document.hasFocus()) void getCurrentWebview().setFocus().catch(() => {});
+      el.focus({ preventScroll: true });
+    }, 60);
+    const onFocus = () => { held.current = true; };
+    const onBlur = () => { held.current = false; };
+    el.addEventListener("focus", onFocus);
+    el.addEventListener("blur", onBlur);
+    return () => {
+      clearTimeout(timer);
+      el.removeEventListener("focus", onFocus);
+      el.removeEventListener("blur", onBlur);
+    };
+  }, [active, visible, nativeId, textarea, auto]);
+}
