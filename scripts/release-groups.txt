@@ -1,35 +1,143 @@
-# Commit groups for MADE v0.3.8. Read by scripts/release.sh.
+# Commit groups for MADE v0.3.9. Read by scripts/release.sh.
 
-feat(composer): add native terminal support and MadeComposer v2 chat
-  AGENTS.md
-  scripts/composer.test.mjs
-  src-tauri/capabilities/default.json
-  src-tauri/src/composer_chat.rs
+feat(projects): choose Windows, WSL or SSH folders and make the AGENTS.md template optional
+  scripts/remote-project.test.mjs
+  scripts/wsl-project.test.mjs
+  src/components/CreateProjectModal.tsx
+  src/components/RemoteFileBrowser.tsx
+  src/hooks/useTabLaunchMenu.tsx
+  src/lib/remote-project.ts
+  src/lib/wsl-project.ts
+
+feat(workspace): preview launch layouts and add multiple panes to an existing workspace
+  scripts/pane-batch.test.mjs
+  src/components/AddPanesDialog.css
+  src/components/AddPanesDialog.tsx
+  src/components/LaunchDialog.tsx
+  src/components/TabBar.tsx
+  src/components/TemplatePicker.css
+  src/components/TemplatePicker.tsx
+  src/components/VerticalTabBarV2.tsx
+  src/components/Workspace.tsx
+  src/components/workspace-aurora.webp
+  src/hooks/useAddPaneMenu.ts
+  src/lib/menu-icons.tsx
+  src/lib/menu/context.ts
+  src/lib/menu/providers/rows.ts
+  src/lib/pane-batch.ts
+  src/lib/surface-actions.ts
+
+feat(antigravity): replace Gemini CLI and migrate saved panes, sessions and agent integrations
+  scripts/antigravity.test.mjs
+  scripts/cli-catalog.test.mjs
+  scripts/knowledge-mcp-smoke.mjs
+  src-tauri/src/agy_sessions.rs
+  src-tauri/src/bin/made-knowledge-mcp/identity.rs
+  src-tauri/src/bin/made-knowledge-mcp/main.rs
+  src-tauri/src/bin/made-knowledge-mcp/server.rs
+  src-tauri/src/bin/made-knowledge-mcp/wire.rs
+  src-tauri/src/cli_install.rs
+  src-tauri/src/knowledge/commands.rs
+  src-tauri/src/knowledge/mcp_config.rs
+  src-tauri/src/knowledge/mod.rs
   src-tauri/src/lib.rs
+  src-tauri/src/native_term/key_encoding.rs
   src-tauri/src/native_term/mod.rs
   src-tauri/src/native_term/window/mod.rs
   src-tauri/src/native_term/window/win32.rs
-  src/components/ClearDataModal.tsx
+  src/App.tsx
+  src/components/AntigravityIcon.tsx
+  src/components/CliInstallModal.tsx
+  src/components/EmptyTabLauncher.tsx
+  src/components/KnowledgeMcpStartupCheck.tsx
+  src/components/NewJiraTicketModal.tsx
+  src/components/Sidebar.tsx
+  src/components/ToolSelector.tsx
+  src/components/UnlockKeychainModal.tsx
+  src/components/VerticalTabBar.tsx
+  src/components/knowledge/KnowledgeAgentAccess.tsx
+  src/components/knowledge/KnowledgeMcpRow.tsx
+  src/components/knowledge/KnowledgeSidebar.tsx
+  src/hooks/useAiTimeTracker.ts
+  src/hooks/useCliPreflight.ts
+  src/hooks/useClipboardImagePaste.ts
+  src/lib/agent-file-backfill.ts
+  src/lib/cli-availability.ts
+  src/lib/cli-catalog.ts
+  src/lib/cli-install-modal.ts
+  src/lib/cli-install.ts
+  src/lib/clipboard-insert.ts
+  src/lib/gemini-notifications.ts
+  src/lib/jira-layout.ts
+  src/lib/jira-mcp.ts
+  src/lib/jira-project.ts
+  src/lib/jira-session.ts
+  src/lib/jira-surface-actions.ts
+  src/lib/keybindings.ts
+  src/lib/keychain.ts
+  src/lib/knowledge/agent-instructions.ts
+  src/lib/knowledge/api.ts
+  src/lib/knowledge/mcp.ts
+  src/lib/knowledge/types.ts
+  src/lib/macos-cli-cache.ts
+  src/lib/menu/providers/file.ts
+  src/lib/migrate-antigravity.ts
+  src/lib/native-term-bridge.ts
+  src/lib/prompt-lines.ts
+  src/lib/remote-cli-shells.ts
+  src/lib/session-exists.ts
+  src/lib/session-resume.ts
+  src/lib/session-title.ts
+  src/lib/sessions-index.ts
+  src/lib/slash-commands.ts
+  src/lib/terminal-activity.ts
+  src/lib/terminal-config.ts
+  src/lib/terminal-paste.ts
+  src/lib/voice/dispatcher.ts
+  src/lib/voice/llmClient.ts
+  src/lib/voice/tools.ts
+  src/lib/voice/whisperClient.ts
+  src/lib/windows-cli-cache.ts
+  src/lib/wsl-cache.ts
+  src/native-term/TuiScrollbar.tsx
+  src/native-term/tui-scroll-model.ts
+  src/store/aiTimeSlice.ts
+  src/store/sessionSlice.ts
+  src/types/index.ts
+
+feat(composer): add pane permissions, full-width chat, prompt navigation and session image editing
+  scripts/composer.test.mjs
+  src-tauri/src/composer_chat.rs
   src/components/ComposerChat.tsx
+  src/components/ComposerChatImages.tsx
+  src/components/ComposerPermissions.tsx
   src/components/ComposerPicker.tsx
+  src/components/ComposerTurnRail.tsx
   src/components/PromptComposer.tsx
-  src/components/SettingsPane.tsx
-  src/components/TerminalPaneNative.tsx
-  src/components/TerminalPaneXterm.tsx
+  src/components/ScreenshotsOverlay.tsx
   src/components/composer.css
-  src/hooks/useComposerScreen.ts
   src/hooks/useMadeComposer.ts
   src/hooks/usePty.ts
   src/hooks/usePtyNative.ts
-  src/lib/composer-dialog.ts
+  src/lib/composer-images.ts
   src/lib/composer-models.ts
-  src/lib/menu/context.ts
-  src/lib/menu/providers/rows.ts
-  src/lib/native-term-bridge.ts
-  src/lib/terminal-config.ts
+  src/lib/composer-permissions.ts
+  src/lib/composer-turns.ts
+  src/lib/screenshots.ts
+
+feat(composer): add configurable context and usage rings and move the view switch into the header
+  src/components/ClearDataModal.tsx
+  src/components/ComposerMeter.tsx
+  src/components/SettingsPane.tsx
+  src/components/TerminalHeader.tsx
+  src/components/TerminalPaneNative.tsx
+  src/components/TerminalPaneXterm.tsx
+  src/hooks/useSessionContext.ts
+  src/lib/composer-usage.ts
+  src/lib/context-parser.ts
   src/store/index.ts
   src/store/recentProjectsSlice.ts
 
-chore: bump version metadata for v0.3.8
+chore: bump version metadata for v0.3.9
   package-lock.json
   scripts/release-groups.txt
