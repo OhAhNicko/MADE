@@ -1,13 +1,35 @@
-# Commit groups for the GitHub repository rename to MADE.
-# Read by scripts/release.sh; subjects become the release notes.
+# Commit groups for MADE v0.3.8. Read by scripts/release.sh.
 
-fix(updater): use the renamed MADE repository for updates, version installs and release notes
-  src-tauri/tauri.conf.json
+feat(composer): add native terminal support and MadeComposer v2 chat
+  AGENTS.md
+  scripts/composer.test.mjs
+  src-tauri/capabilities/default.json
+  src-tauri/src/composer_chat.rs
   src-tauri/src/lib.rs
-  src/lib/release-notes.ts
+  src-tauri/src/native_term/mod.rs
+  src-tauri/src/native_term/window/mod.rs
+  src-tauri/src/native_term/window/win32.rs
+  src/components/ClearDataModal.tsx
+  src/components/ComposerChat.tsx
+  src/components/ComposerPicker.tsx
+  src/components/PromptComposer.tsx
+  src/components/SettingsPane.tsx
+  src/components/TerminalPaneNative.tsx
+  src/components/TerminalPaneXterm.tsx
+  src/components/composer.css
+  src/hooks/useComposerScreen.ts
+  src/hooks/useMadeComposer.ts
+  src/hooks/usePty.ts
+  src/hooks/usePtyNative.ts
+  src/lib/composer-dialog.ts
+  src/lib/composer-models.ts
+  src/lib/menu/context.ts
+  src/lib/menu/providers/rows.ts
+  src/lib/native-term-bridge.ts
+  src/lib/terminal-config.ts
+  src/store/index.ts
+  src/store/recentProjectsSlice.ts
 
-chore(release): migrate release tooling and instructions to the MADE repository
-  scripts/release.sh
-  scripts/release-groups.txt
-  .claude/skills/release/SKILL.md
+chore: bump version metadata for v0.3.8
   package-lock.json
+  scripts/release-groups.txt
