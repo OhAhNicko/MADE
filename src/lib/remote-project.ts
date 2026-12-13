@@ -14,7 +14,7 @@ export interface RemoteScaffoldSpec {
   filename: string;
   /** Local template path; null/"" writes an empty file. */
   source: string | null;
-  role: "claude" | "agents" | "gemini" | "custom";
+  role: "claude" | "agents" | "custom";
 }
 
 /** Mirror of `pointer_stub` in src-tauri/src/lib.rs — keep the wording in sync. */
@@ -38,18 +38,18 @@ export async function createRemoteProject(
 
   await invoke("ssh_mkdir", { ...base, path: projectDir });
 
-  const hasAgentsWithSource = scaffolds.some((s) => s.role === "agents" && !!s.source);
+  const usePointers = singleSourcePointers && scaffolds.some((s) => s.role === "agents");
 
   for (const s of scaffolds) {
     const dest = remoteJoin(projectDir, s.filename);
-    const isAgent = s.role === "claude" || s.role === "agents" || s.role === "gemini";
 
     let content = "";
-    if (singleSourcePointers && isAgent && s.role !== "agents" && hasAgentsWithSource) {
+    if (usePointers && s.role === "claude") {
       content = pointerStub(s.filename);
     } else if (s.source) {
       content = await invoke<string>("read_file", { path: s.source });
     }
-    await invoke("ssh_write_file", { ...base, path: dest, content });
+    const preserveExisting = usePointers && s.role === "agents" && !s.source;
+    await invoke("ssh_write_file", { ...base, path: dest, content, preserveExisting });
   }
 }

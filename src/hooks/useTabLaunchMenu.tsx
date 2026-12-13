@@ -76,7 +76,6 @@ export function useTabLaunchMenu(opts: UseTabLaunchMenuOptions) {
 
   const recentProjects = useAppStore((s) => s.recentProjects);
   const servers = useAppStore((s) => s.servers);
-  const projectsDir = useAppStore((s) => s.projectsDir);
   const terminalBackend = useAppStore((s) => s.terminalBackend);
   const setPendingDir = useAppStore((s) => s.setPendingDir);
   const toggleProjectQuickOpen = useAppStore((s) => s.toggleProjectQuickOpen);
@@ -242,9 +241,8 @@ export function useTabLaunchMenu(opts: UseTabLaunchMenuOptions) {
               backendLabel: backend ?? undefined,
             };
           }),
-          // The modal itself offers local + server locations, so creating is
-          // possible as soon as EITHER exists.
-          canCreate: !!projectsDir || servers.length > 0,
+          // A parent directory can be chosen directly in the dialog.
+          canCreate: true,
           servers: servers.map((sv) => ({ id: sv.id, name: sv.name })),
           hoverTracking,
         }

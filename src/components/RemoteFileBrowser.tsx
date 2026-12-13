@@ -28,7 +28,7 @@ export default function RemoteFileBrowser({
 
   const [currentPath, setCurrentPath] = useState("/");
   const [entries, setEntries] = useState<string[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
@@ -115,6 +115,7 @@ export default function RemoteFileBrowser({
           });
           setEntries(result);
           setCurrentPath(start);
+          setLoading(false);
           return;
         } catch {
           // fall through to root
@@ -435,16 +436,18 @@ export default function RemoteFileBrowser({
             Cancel
           </button>
           <button
+            disabled={loading || !!error || creating}
             onClick={() => onSelect(currentPath)}
             style={{
               padding: "6px 16px",
               backgroundColor: "var(--ezy-accent-dim)",
+              opacity: loading || error || creating ? 0.5 : 1,
               border: "none",
               borderRadius: "calc(var(--ezy-radius-scale, 1) * 6px)",
               color: "#ffffff",
               fontSize: "calc(var(--ezy-font-scale, 1) * 12px)",
               fontWeight: 600,
-              cursor: "pointer",
+              cursor: loading || error || creating ? "not-allowed" : "pointer",
               fontFamily: "inherit",
             }}
           >

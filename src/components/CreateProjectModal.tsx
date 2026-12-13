@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef, useMemo } from "react";
+import { useState, useLayoutEffect, useCallback, useEffect, useRef, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import LoadingDots from "./LoadingDots";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
@@ -7,7 +7,10 @@ import { useModal } from "../store/modalCoordinationSlice";
 import { createRemoteProject, remoteJoin } from "../lib/remote-project";
 import RemoteFileBrowser from "./RemoteFileBrowser";
 import ModalCloseButton from "./ModalCloseButton";
-import { MODAL_BACKDROP, MODAL_MAX_HEIGHT } from "../lib/modal-layout";
+import { fromWslFolderPicker, wslProjectParent } from "../lib/wsl-project";
+import { useWslProjectLocation } from "../lib/wsl-cache";
+import { isWindows } from "../lib/platform";
+import { MODAL_BACKDROP } from "../lib/modal-layout";
 
 interface CreateProjectModalProps {
   /** serverId is set when the project was created on a remote server. */
@@ -17,7 +20,7 @@ interface CreateProjectModalProps {
 
 const INVALID_CHARS = /[/\\:*?"<>|]/;
 
-type AgentRole = "claude" | "agents" | "gemini";
+type AgentRole = "claude" | "agents";
 type ScaffoldRole = AgentRole | "custom";
 
 interface ScaffoldRow {
@@ -47,10 +50,10 @@ function basename(path: string): string {
 export default function CreateProjectModal({ onCreated, onClose }: CreateProjectModalProps) {
   const overlayRef = useRef<HTMLDivElement>(null);
   useModal("create-project");
+  const wsl = useWslProjectLocation();
   const projectsDir = useAppStore((s) => s.projectsDir);
   const defaultClaudeMdPath = useAppStore((s) => s.defaultClaudeMdPath);
   const defaultAgentsMdPath = useAppStore((s) => s.defaultAgentsMdPath);
-  const defaultGeminiMdPath = useAppStore((s) => s.defaultGeminiMdPath);
   const defaultUseSingleSourcePointers = useAppStore((s) => s.defaultUseSingleSourcePointers);
   const customScaffolds = useAppStore((s) => s.customScaffolds);
   const servers = useAppStore((s) => s.servers);
@@ -59,34 +62,52 @@ export default function CreateProjectModal({ onCreated, onClose }: CreateProject
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState("");
   const [existsWarning, setExistsWarning] = useState(false);
-  // "local" or a RemoteServer id.
-  const [locationId, setLocationId] = useState<string>("local");
-  const [remoteParent, setRemoteParent] = useState("");
-  const [showRemoteBrowser, setShowRemoteBrowser] = useState(false);
+  const [locationId, setLocationId] = useState(!projectsDir && wsl ? "wsl" : "local");
+  const [parents, setParents] = useState<Record<string, string>>({});
+  const [remoteBrowserPath, setRemoteBrowserPath] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  const remoteServer = locationId === "local" ? null : servers.find((s) => s.id === locationId) ?? null;
+  const groupServers = servers.length > 2;
+  const locations = [
+    { id: "local", label: "This computer" },
+    ...(wsl ? [{ id: "wsl", label: wsl.distro }] : []),
+    ...(groupServers ? [] : servers.map((s) => ({ id: s.id, label: s.name }))),
+  ];
+  const isLocal = locationId === "local";
+  const isWsl = locationId === "wsl";
+  const remoteServer = servers.find((s) => s.id === locationId);
   const remoteServerHasKey = !!(remoteServer && remoteServer.authMethod === "ssh-key" && remoteServer.sshKeyPath);
+
+  const canBrowse = isLocal || (isWsl && !!wsl) || remoteServerHasKey;
+  const defaultParent = isLocal
+    ? projectsDir
+    : isWsl && wsl
+      ? remoteJoin(wsl.home, "projects")
+      : remoteServer?.projectsDir ?? "";
+  const parentInput = parents[locationId] ?? defaultParent;
+  const setParent = (path: string) => {
+    setError("");
+    setParents((prev) => ({ ...prev, [locationId]: path }));
+  };
 
   const pickLocation = (id: string) => {
     setLocationId(id);
     setError("");
-    if (id !== "local") {
-      const sv = servers.find((s) => s.id === id);
-      setRemoteParent(sv?.projectsDir || "");
-    }
   };
 
   // Build initial scaffold rows from settings. Rebuilt only when defaults/customs change.
-  const [rows, setRows] = useState<ScaffoldRow[]>(() =>
+  const [selectedRows, setRows] = useState<ScaffoldRow[]>(() =>
     buildInitialRows(
       defaultClaudeMdPath,
       defaultAgentsMdPath,
-      defaultGeminiMdPath,
       customScaffolds,
     ),
   );
   const [singleSource, setSingleSource] = useState(defaultUseSingleSourcePointers);
+  // Show and submit the same canonical file, even when it has no template.
+  const rows = useMemo(() => singleSource
+    ? selectedRows.map((row) => row.role === "agents" ? { ...row, checked: true } : row)
+    : selectedRows, [selectedRows, singleSource]);
 
   // If the user opens Settings and changes defaults while the modal is open, refresh rows.
   useEffect(() => {
@@ -94,86 +115,93 @@ export default function CreateProjectModal({ onCreated, onClose }: CreateProject
       buildInitialRows(
         defaultClaudeMdPath,
         defaultAgentsMdPath,
-        defaultGeminiMdPath,
         customScaffolds,
       ),
     );
-  }, [defaultClaudeMdPath, defaultAgentsMdPath, defaultGeminiMdPath, customScaffolds]);
+  }, [defaultClaudeMdPath, defaultAgentsMdPath, customScaffolds]);
 
   const trimmed = name.trim();
   const validationError = validateName(trimmed);
 
-  const isRemote = remoteServer !== null;
-  const remoteParentTrimmed = remoteParent.trim();
-  const remoteParentOk = remoteParentTrimmed.startsWith("/");
-  const sep = projectsDir.includes("\\") ? "\\" : "/";
-  const fullPath = !trimmed
-    ? ""
-    : isRemote
-      ? remoteParentOk
-        ? remoteJoin(remoteParentTrimmed, trimmed)
-        : ""
-      : `${projectsDir}${sep}${trimmed}`;
+  const parent = parentInput.trim();
+  const localParent = isWsl ? wslProjectParent(wsl?.distro ?? "", parent) : parent;
+  const windowsFolder = isLocal && isWindows();
+  const parentOk = windowsFolder
+    ? /^(?:[a-z]:[\\/]|\\\\[^\\]+\\[^\\]+)/i.test(parent)
+    : isWsl ? !!localParent : parent.startsWith("/");
+  const sep = localParent.includes("\\") ? "\\" : "/";
+  const fullPath = !parentOk || !trimmed ? "" : remoteServer
+    ? remoteJoin(parent, trimmed)
+    : `${localParent.replace(/[\\/]+$/, "")}${sep}${trimmed}`;
+  const preview = isWsl && fullPath ? remoteJoin(parent, trimmed) : fullPath;
 
-  const agentsRow = useMemo(() => rows.find((r) => r.role === "agents"), [rows]);
-  const agentsHasSource = !!agentsRow?.sourcePath;
-  const singleSourceBlocked = singleSource && (!agentsRow?.checked || !agentsHasSource);
+  const browseParent = async () => {
+    if (remoteServer) {
+      // Start near this server's previous projects when no default was set.
+      // A stale mount is only a browsing hint, never a creation destination.
+      const recent = useAppStore.getState().recentProjects.find(
+        (p) => p.serverId === remoteServer.id && p.path.startsWith("/") && !p.isJira,
+      );
+      const lastParent = recent?.path.replace(/\/+$/, "").replace(/\/[^/]*$/, "");
+      setRemoteBrowserPath(parentOk ? parent : lastParent || "/");
+      return;
+    }
+    try {
+      const selected = await openDialog({
+        directory: true,
+        multiple: false,
+        title: isWsl ? `Choose a folder in ${wsl?.distro}` : "Choose a projects folder",
+        defaultPath: parentOk ? localParent : isWsl && wsl ? wslProjectParent(wsl.distro, wsl.home) : undefined,
+      });
+      if (!selected) return;
+      if (isLocal) {
+        setParent(selected);
+        return;
+      }
+      if (!wsl) return;
+      const path = fromWslFolderPicker(wsl.distro, selected);
+      if (!path) {
+        setError(`Choose a folder inside ${wsl.distro}.`);
+        return;
+      }
+      setParent(path);
+    } catch (err) {
+      setError(String(err));
+    }
+  };
 
-  const localBlocked = !isRemote && !projectsDir;
-  const remoteBlocked = isRemote && (!remoteParentOk || !remoteServerHasKey);
-  const canCreate =
-    trimmed.length > 0 &&
-    !validationError &&
-    !creating &&
-    !singleSourceBlocked &&
-    !localBlocked &&
-    !remoteBlocked;
+  const canCreate = !!fullPath && !validationError && !creating && canBrowse;
 
   useEffect(() => {
     inputRef.current?.focus();
   }, []);
 
   useEffect(() => {
-    if (!trimmed || validationError) {
-      setExistsWarning(false);
-      return;
-    }
+    setExistsWarning(false);
+    if (!fullPath || validationError || !canBrowse) return;
+    let cancelled = false;
     const timer = setTimeout(async () => {
       try {
-        if (isRemote) {
-          if (!remoteServer || !remoteParentOk) {
-            setExistsWarning(false);
-            return;
-          }
-          const entries = await invoke<string[]>("ssh_ls", {
-            host: remoteServer.host,
-            username: remoteServer.username,
-            path: remoteParentTrimmed,
-            identityFile: remoteServerHasKey ? remoteServer.sshKeyPath : null,
-          });
-          const exists = entries.some(
-            (e) => e.replace(/\/$/, "").toLowerCase() === trimmed.toLowerCase(),
-          );
-          setExistsWarning(exists);
-        } else {
-          const entries = await invoke<{ name: string }[]>("list_dir", { path: projectsDir });
-          const exists = entries.some((e) => e.name.toLowerCase() === trimmed.toLowerCase());
-          setExistsWarning(exists);
+        const names = remoteServer
+          ? (await invoke<string[]>("ssh_ls", {
+              host: remoteServer.host,
+              username: remoteServer.username,
+              path: parent,
+              identityFile: remoteServer.sshKeyPath,
+            })).map((entry) => entry.replace(/\/$/, ""))
+          : (await invoke<{ name: string }[]>("list_dir", { path: localParent })).map((entry) => entry.name);
+        if (!cancelled) {
+          setExistsWarning(names.some((n) => isWsl ? n === trimmed : n.toLowerCase() === trimmed.toLowerCase()));
         }
       } catch {
-        setExistsWarning(false);
+        // The parent may not exist yet. Creation will make it.
       }
     }, 300);
-    return () => clearTimeout(timer);
-  }, [trimmed, projectsDir, validationError, isRemote, remoteServer, remoteParentTrimmed, remoteParentOk, remoteServerHasKey]);
-
-  // When pointer mode flips on, force-check AGENTS.md.
-  useEffect(() => {
-    if (!singleSource) return;
-    setRows((prev) =>
-      prev.map((r) => (r.role === "agents" ? { ...r, checked: true } : r)),
-    );
-  }, [singleSource]);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [trimmed, fullPath, localParent, validationError, isWsl, remoteServer, parent, canBrowse]);
 
   const toggleRow = (key: string) => {
     setRows((prev) =>
@@ -246,11 +274,37 @@ export default function CreateProjectModal({ onCreated, onClose }: CreateProject
     [canCreate, handleCreate, onClose],
   );
 
+  // Give the form its natural height. Use the backdrop's spare space first,
+  // then scale only if even a centered panel cannot fit the viewport.
+  useLayoutEffect(() => {
+    const panel = overlayRef.current!;
+    const fit = () => {
+      const available = Math.max(1, window.innerHeight - 24);
+      const height = panel.offsetHeight;
+      const lift = Math.min(window.innerHeight * 0.12, Math.max(0, (available - height) / 2));
+      panel.style.transform = `translateY(-${lift}px) scale(${Math.min(1, available / height)})`;
+    };
+    const observer = new ResizeObserver(fit);
+    observer.observe(panel);
+    window.addEventListener("resize", fit);
+    fit();
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", fit);
+    };
+  }, []);
+
+  const [page, setPage] = useState(0);
+  const pageSize = 3;
+  const pageCount = Math.ceil(rows.length / pageSize);
+  const currentPage = Math.min(page, pageCount - 1);
+
   return (
     <>
     <div
       style={{
         ...MODAL_BACKDROP,
+        padding: 12,
         backgroundColor: "rgba(0,0,0,0.6)",
         zIndex: 200,
       }}
@@ -258,6 +312,9 @@ export default function CreateProjectModal({ onCreated, onClose }: CreateProject
     >
       <div
         ref={overlayRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Create New Project"
         style={{
           maxWidth: 520,
           width: "100%",
@@ -266,22 +323,6 @@ export default function CreateProjectModal({ onCreated, onClose }: CreateProject
           borderRadius: "calc(var(--ezy-radius-scale, 1) * 10px)",
           overflow: "hidden",
           boxShadow: "0 24px 64px rgba(0,0,0,0.5)",
-          // FIXED height, not `maxHeight`. Under `align-items: center` an
-          // auto-height panel grows in BOTH directions, so every line that
-          // appears while typing — the path preview, the exists warning —
-          // moved the whole dialog out from under the pointer. A constant
-          // height is the only thing that holds it still across all of them.
-          //
-          // Scaled by the font token because the content is text, and clamped
-          // by the shared 68vh ceiling so a short window scrolls the body
-          // instead of overflowing off the top (see modal-layout.ts).
-          //
-          // 500 was measured, not guessed: it is the natural height of the
-          // fullest ordinary case — servers configured, a name typed, three
-          // scaffold rows — with a little slack. Configurations beyond that
-          // (many custom scaffolds, several servers) scroll the body, which is
-          // the deal a fixed height makes.
-          height: `min(calc(var(--ezy-font-scale, 1) * 500px), ${MODAL_MAX_HEIGHT})`,
           display: "flex",
           flexDirection: "column",
         }}
@@ -306,115 +347,118 @@ export default function CreateProjectModal({ onCreated, onClose }: CreateProject
           <ModalCloseButton onClose={onClose} />
         </div>
 
-        {/* Body — the only scrolling region. `flex: 1` + `minHeight: 0` are
-            both load-bearing: a flex child defaults to `min-height: auto` and
-            refuses to shrink below its content, so `overflowY` alone never
-            scrolls. */}
-        <div style={{ padding: "16px", flex: 1, minHeight: 0, overflowY: "auto" }}>
-          {/* Location — local machine or one of the configured servers */}
-          {servers.length > 0 && (
-            <div style={{ marginBottom: 14 }}>
-              <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "var(--ezy-text-muted)", marginBottom: 6, fontWeight: 500 }}>
+        <div style={{ padding: "12px 16px" }}>
+          {(wsl || servers.length > 0) && (
+            <div style={{ marginBottom: 10 }}>
+              <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "var(--ezy-text-muted)", marginBottom: 5, fontWeight: 500 }}>
                 Location
               </div>
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
-                {[{ id: "local", label: "This computer" }, ...servers.map((s) => ({ id: s.id, label: s.name }))].map(
-                  (loc) => (
-                    <div
-                      key={loc.id}
-                      onClick={() => pickLocation(loc.id)}
-                      style={{
-                        padding: "5px 12px",
-                        fontSize: "calc(var(--ezy-font-scale, 1) * 12px)",
-                        fontWeight: 600,
-                        borderRadius: "calc(var(--ezy-radius-scale, 1) * 5px)",
-                        cursor: "pointer",
-                        color: locationId === loc.id ? "#fff" : "var(--ezy-text-muted)",
-                        backgroundColor: locationId === loc.id ? "var(--ezy-accent-dim)" : "var(--ezy-surface)",
-                        border: `1px solid ${locationId === loc.id ? "var(--ezy-accent-dim)" : "var(--ezy-border)"}`,
-                        transition: "all 120ms ease",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      {loc.label}
-                    </div>
-                  ),
+              <div style={{ display: "flex", gap: 4 }}>
+                {locations.map((loc) => (
+                  <button
+                    key={loc.id}
+                    aria-pressed={locationId === loc.id}
+                    onClick={() => pickLocation(loc.id)}
+                    title={loc.label}
+                    style={{
+                      padding: "5px 12px",
+                      fontSize: "calc(var(--ezy-font-scale, 1) * 12px)",
+                      fontWeight: 600,
+                      borderRadius: "calc(var(--ezy-radius-scale, 1) * 5px)",
+                      cursor: "pointer",
+                      color: locationId === loc.id ? "#fff" : "var(--ezy-text-secondary)",
+                      backgroundColor: locationId === loc.id ? "var(--ezy-accent-dim)" : "var(--ezy-surface)",
+                      border: `1px solid ${locationId === loc.id ? "var(--ezy-accent-dim)" : "var(--ezy-border)"}`,
+                      whiteSpace: "nowrap",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                    }}
+                  >
+                    {loc.label}
+                  </button>
+                ))}
+                {groupServers && (
+                  <select
+                    aria-label="Remote server"
+                    value={remoteServer?.id ?? ""}
+                    onChange={(e) => pickLocation(e.target.value)}
+                    style={{
+                      minWidth: 0, padding: "4px 8px", fontSize: "calc(var(--ezy-font-scale, 1) * 12px)",
+                      backgroundColor: remoteServer ? "var(--ezy-accent-dim)" : "var(--ezy-surface)",
+                      color: "var(--ezy-text)", borderRadius: "calc(var(--ezy-radius-scale, 1) * 5px)",
+                    }}
+                  >
+                    <option value="" disabled>Server</option>
+                    {servers.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+                  </select>
                 )}
               </div>
-              {isRemote && !remoteServerHasKey && (
-                <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "#e55", marginTop: 6 }}>
-                  This server needs a working SSH key first — set one up in the Servers panel.
+              {remoteServer && !remoteServerHasKey && (
+                <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "var(--ezy-red)", marginTop: 6 }}>
+                  Set up an SSH key for this server in the Servers panel.
                 </div>
               )}
             </div>
           )}
 
-          {/* Remote parent directory */}
-          {isRemote && (
-            <div style={{ marginBottom: 14 }}>
-              <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "var(--ezy-text-muted)", marginBottom: 6, fontWeight: 500 }}>
-                Parent directory on {remoteServer?.name}
-              </div>
-              <div style={{ display: "flex", gap: 6 }}>
-                <input
-                  type="text"
-                  value={remoteParent}
-                  onChange={(e) => setRemoteParent(e.target.value)}
-                  placeholder="/home/user/projects"
-                  spellCheck={false}
-                  style={{
-                    flex: 1,
-                    padding: "8px 10px",
-                    fontSize: "calc(var(--ezy-font-scale, 1) * 13px)",
-                    color: "var(--ezy-text)",
-                    backgroundColor: "var(--ezy-surface)",
-                    border: "1px solid var(--ezy-border)",
-                    borderRadius: "calc(var(--ezy-radius-scale, 1) * 6px)",
-                    outline: "none",
-                    fontFamily: "inherit",
-                    boxSizing: "border-box",
-                    minWidth: 0,
-                  }}
-                />
-                <button
-                  onClick={() => setShowRemoteBrowser(true)}
-                  disabled={!remoteServerHasKey}
-                  style={{
-                    padding: "3px 12px",
-                    fontSize: "calc(var(--ezy-font-scale, 1) * 12px)",
-                    fontWeight: 500,
-                    color: "var(--ezy-text-secondary)",
-                    backgroundColor: "var(--ezy-surface-raised)",
-                    border: "1px solid var(--ezy-border)",
-                    borderRadius: "calc(var(--ezy-radius-scale, 1) * 6px)",
-                    cursor: remoteServerHasKey ? "pointer" : "not-allowed",
-                    opacity: remoteServerHasKey ? 1 : 0.5,
-                    fontFamily: "inherit",
-                    flexShrink: 0,
-                  }}
-                >
-                  Browse
-                </button>
-              </div>
-              {remoteParentTrimmed.length > 0 && !remoteParentOk && (
-                <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "#e55", marginTop: 4 }}>
-                  Use an absolute path starting with / (no ~).
-                </div>
-              )}
+          <div style={{ marginBottom: 10 }}>
+            <label htmlFor="project-parent" style={{ display: "block", fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "var(--ezy-text-muted)", marginBottom: 5, fontWeight: 500 }}>
+              Parent directory
+            </label>
+            <div style={{ display: "flex", gap: 6 }}>
+              <input
+                id="project-parent"
+                type="text"
+                value={parentInput}
+                onChange={(e) => setParent(e.target.value)}
+                placeholder={windowsFolder ? "Choose a projects folder" : "/home/user/projects"}
+                spellCheck={false}
+                style={{
+                  flex: 1,
+                  padding: "8px 10px",
+                  fontSize: "calc(var(--ezy-font-scale, 1) * 13px)",
+                  color: "var(--ezy-text)",
+                  backgroundColor: "var(--ezy-surface)",
+                  border: "1px solid var(--ezy-border)",
+                  borderRadius: "calc(var(--ezy-radius-scale, 1) * 6px)",
+                  outlineColor: "var(--ezy-accent)",
+                  fontFamily: "inherit",
+                  boxSizing: "border-box",
+                  minWidth: 0,
+                }}
+              />
+              <button
+                onClick={browseParent}
+                disabled={!canBrowse}
+                style={{
+                  padding: "3px 12px",
+                  fontSize: "calc(var(--ezy-font-scale, 1) * 12px)",
+                  fontWeight: 500,
+                  color: "var(--ezy-text-secondary)",
+                  backgroundColor: "var(--ezy-surface-raised)",
+                  border: "1px solid var(--ezy-border)",
+                  borderRadius: "calc(var(--ezy-radius-scale, 1) * 6px)",
+                  cursor: canBrowse ? "pointer" : "not-allowed",
+                  opacity: canBrowse ? 1 : 0.5,
+                  fontFamily: "inherit",
+                  flexShrink: 0,
+                }}
+              >
+                Browse
+              </button>
             </div>
-          )}
-
-          {localBlocked && (
-            <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "var(--ezy-text-muted)", marginBottom: 12 }}>
-              Set a projects directory in Settings to create local projects
-              {servers.length > 0 ? ", or pick a server above." : "."}
-            </div>
-          )}
-
-          <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "var(--ezy-text-muted)", marginBottom: 6, fontWeight: 500 }}>
-            Project Name
+            {parent.length > 0 && !parentOk && (
+              <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "var(--ezy-red)", marginTop: 4 }}>
+                {windowsFolder ? "Enter a full drive or network path." : "Enter an absolute path starting with /."}
+              </div>
+            )}
           </div>
+
+          <label htmlFor="project-name" style={{ display: "block", fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "var(--ezy-text-muted)", marginBottom: 6, fontWeight: 500 }}>
+            Project Name
+          </label>
           <input
+            id="project-name"
             ref={inputRef}
             type="text"
             value={name}
@@ -430,51 +474,29 @@ export default function CreateProjectModal({ onCreated, onClose }: CreateProject
               fontSize: "calc(var(--ezy-font-scale, 1) * 13px)",
               color: "var(--ezy-text)",
               backgroundColor: "var(--ezy-surface)",
-              border: `1px solid ${validationError ? "#e55" : "var(--ezy-border)"}`,
+              border: `1px solid ${validationError ? "var(--ezy-red)" : "var(--ezy-border)"}`,
               borderRadius: "calc(var(--ezy-radius-scale, 1) * 6px)",
-              outline: "none",
+              outlineColor: "var(--ezy-accent)",
               fontFamily: "inherit",
               boxSizing: "border-box",
             }}
           />
 
-          {/* Reserved slot for everything the name field can say.
-              These three lines used to mount and unmount as you typed, which
-              is what made the panel breathe. The slot is always here at a
-              constant height, so the scaffold section below never moves —
-              44px is the measured height of the tallest combination, a
-              one-line warning plus the path. The warning copy is kept short
-              enough to stay on one line at a raised font scale. */}
-          <div style={{ height: "calc(var(--ezy-font-scale, 1) * 44px)", overflow: "hidden" }}>
+          {/* Keep the name field and scaffold controls still as validation resolves. */}
+          <div style={{ minHeight: "calc(var(--ezy-font-scale, 1) * 34px)", paddingTop: 4, fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", lineHeight: 1.35, color: "var(--ezy-text-muted)" }}>
             {validationError ? (
-              <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "#e55", marginTop: 4, lineHeight: 1.35 }}>
-                {validationError}
-              </div>
-            ) : existsWarning ? (
-              <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "var(--ezy-text-muted)", marginTop: 4, lineHeight: 1.35 }}>
-                This folder exists — scaffold files will overwrite it.
-              </div>
-            ) : null}
-
-            {fullPath && !validationError && (
-              <div
-                style={{
-                  fontSize: "calc(var(--ezy-font-scale, 1) * 11px)",
-                  color: "var(--ezy-text-muted)",
-                  marginTop: 8,
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                }}
-              >
-                {fullPath}
-              </div>
+              <div style={{ color: "var(--ezy-red)" }}>{validationError}</div>
+            ) : (
+              <>
+                <div title={preview} style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {preview}
+                </div>
+                {existsWarning && <div style={{ color: "var(--ezy-red)" }}>Folder exists. Matching files will be overwritten.</div>}
+              </>
             )}
           </div>
 
-          {/* Scaffold section — 8, not 16: the reserved slot above already
-              supplies the separation whether or not it has anything to say. */}
-          <div style={{ marginTop: 8 }}>
+          <div>
             <div
               style={{
                 fontSize: "calc(var(--ezy-font-scale, 1) * 11px)",
@@ -484,9 +506,16 @@ export default function CreateProjectModal({ onCreated, onClose }: CreateProject
               }}
             >
               Scaffold files
+              {pageCount > 1 && (
+                <span style={{ float: "right", display: "flex", gap: 8 }}>
+                  <button disabled={!currentPage} onClick={() => { setPage(currentPage - 1); window.scrollTo(0, 0); }}>Previous</button>
+                  {currentPage + 1} / {pageCount}
+                  <button disabled={currentPage + 1 === pageCount} onClick={() => { setPage(currentPage + 1); window.scrollTo(0, 0); }}>Next</button>
+                </span>
+              )}
             </div>
             <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              {rows.map((row) => (
+              {rows.slice(currentPage * pageSize, (currentPage + 1) * pageSize).map((row) => (
                 <ScaffoldRowView
                   key={row.key}
                   row={row}
@@ -522,26 +551,18 @@ export default function CreateProjectModal({ onCreated, onClose }: CreateProject
                   Single source + pointers
                 </div>
                 <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "var(--ezy-text-muted)", marginTop: 2, lineHeight: 1.3 }}>
-                  AGENTS.md holds the canonical instructions. CLAUDE.md and GEMINI.md (if checked) are written as small pointer files that reference it.
+                  Claude reads the pointer. Codex and Antigravity read AGENTS.md.
                 </div>
               </div>
             </label>
 
-            {singleSource && !agentsHasSource && (
-              <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "#e55", marginTop: 6 }}>
-                AGENTS.md needs a template path to use single-source mode. Set one in Settings or click Browse on the AGENTS.md row.
-              </div>
-            )}
           </div>
 
           {error && (
-            <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "#e55", marginTop: 8 }}>{error}</div>
+            <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "var(--ezy-red)", marginTop: 8, overflowWrap: "anywhere" }}>{error}</div>
           )}
         </div>
 
-        {/* Footer — pinned, like RemoteFileBrowser's. Inside the scroll region
-            the primary action could be scrolled out of reach the moment the
-            body overflows, which a fixed-height panel makes routine. */}
         <div
           style={{
             padding: "12px 16px",
@@ -558,9 +579,9 @@ export default function CreateProjectModal({ onCreated, onClose }: CreateProject
               padding: "8px 0",
               fontSize: "calc(var(--ezy-font-scale, 1) * 13px)",
               fontWeight: 600,
-              color: canCreate ? "#fff" : "var(--ezy-text-muted)",
+              color: canCreate ? "var(--ezy-on-accent)" : "var(--ezy-text-muted)",
               backgroundColor: canCreate ? "var(--ezy-accent)" : "var(--ezy-surface-raised)",
-              border: canCreate ? "none" : "1px solid var(--ezy-border)",
+              border: canCreate ? "1px solid transparent" : "1px solid var(--ezy-border)",
               borderRadius: "calc(var(--ezy-radius-scale, 1) * 6px)",
               cursor: canCreate ? "pointer" : "not-allowed",
               fontFamily: "inherit",
@@ -572,15 +593,15 @@ export default function CreateProjectModal({ onCreated, onClose }: CreateProject
         </div>
       </div>
     </div>
-    {showRemoteBrowser && remoteServer && (
+    {remoteBrowserPath && remoteServer && (
       <RemoteFileBrowser
         server={remoteServer}
-        initialPath={remoteParentOk ? remoteParentTrimmed : undefined}
+        initialPath={remoteBrowserPath}
         onSelect={(p) => {
-          setRemoteParent(p);
-          setShowRemoteBrowser(false);
+          setParent(p);
+          setRemoteBrowserPath(null);
         }}
-        onClose={() => setShowRemoteBrowser(false)}
+        onClose={() => setRemoteBrowserPath(null)}
       />
     )}
     </>
@@ -590,7 +611,6 @@ export default function CreateProjectModal({ onCreated, onClose }: CreateProject
 function buildInitialRows(
   claudePath: string,
   agentsPath: string,
-  geminiPath: string,
   customs: { id: string; filename: string; templatePath: string; enabledByDefault: boolean }[],
 ): ScaffoldRow[] {
   const builtIn: ScaffoldRow[] = [
@@ -607,13 +627,6 @@ function buildInitialRows(
       role: "agents",
       sourcePath: agentsPath,
       checked: !!agentsPath,
-    },
-    {
-      key: "builtin-gemini",
-      filename: "GEMINI.md",
-      role: "gemini",
-      sourcePath: geminiPath,
-      checked: !!geminiPath,
     },
   ];
 
@@ -643,15 +656,13 @@ function ScaffoldRowView({
   onBrowse: () => void;
 }) {
   const isAgents = row.role === "agents";
-  const isAgent = row.role === "claude" || row.role === "agents" || row.role === "gemini";
+  const isAgent = row.role === "claude" || row.role === "agents";
   const willBePointer = pointerMode && isAgent && !isAgents && row.checked;
   const disabled = pointerMode && isAgents;
 
-  const hint = !row.sourcePath
-    ? "no template — file will be empty"
-    : willBePointer
-      ? "will be a pointer to AGENTS.md"
-      : basename(row.sourcePath);
+  const hint = willBePointer
+    ? "Points to AGENTS.md"
+    : row.sourcePath ? basename(row.sourcePath) : "Starts empty";
 
   return (
     <div
@@ -659,7 +670,7 @@ function ScaffoldRowView({
         display: "flex",
         alignItems: "center",
         gap: 8,
-        padding: "6px 8px",
+        padding: "4px 8px",
         borderRadius: "calc(var(--ezy-radius-scale, 1) * 6px)",
         backgroundColor: row.checked ? "var(--ezy-surface)" : "transparent",
         border: "1px solid",
@@ -683,7 +694,7 @@ function ScaffoldRowView({
           onChange={onToggle}
           disabled={disabled}
         />
-        <span style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 12px)", color: "var(--ezy-text)", flexShrink: 0 }}>
+        <span style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 12px)", color: "var(--ezy-text)", flexShrink: 0, maxWidth: "55%", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }} title={row.filename}>
           {row.filename}
         </span>
         {row.role === "custom" && (
@@ -695,13 +706,13 @@ function ScaffoldRowView({
           style={{
             fontSize: "calc(var(--ezy-font-scale, 1) * 11px)",
             color: willBePointer ? "var(--ezy-text-secondary)" : "var(--ezy-text-muted)",
-            fontStyle: row.sourcePath ? "normal" : "italic",
+            fontStyle: row.sourcePath || willBePointer ? "normal" : "italic",
             overflow: "hidden",
             textOverflow: "ellipsis",
             whiteSpace: "nowrap",
             minWidth: 0,
           }}
-          data-tooltip={row.sourcePath || undefined}
+          data-tooltip={willBePointer ? undefined : row.sourcePath || undefined}
         >
           {hint}
         </span>
