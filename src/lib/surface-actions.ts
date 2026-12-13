@@ -15,6 +15,7 @@
  * of rendering an action that silently does nothing.
  */
 export type SurfaceRole =
+  | "pane-batch"
   | "kanban-card"
   | "kanban-col"
   | "review-file"

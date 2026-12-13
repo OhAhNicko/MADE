@@ -27,6 +27,7 @@ import PaneGrid from "./PaneGrid";
 import BrowserPreview from "./BrowserPreview";
 import TerminalPane, { suppressFocusTerminals } from "./TerminalPane";
 import ToolSelector from "./ToolSelector";
+import AddPanesDialog from "./AddPanesDialog";
 import EmptyTabLauncher from "./EmptyTabLauncher";
 import FloatingPanesLayer from "./FloatingPanesLayer";
 import { type RenderLeafCallbacks, parkSlot } from "../lib/render-pane";
@@ -632,7 +633,7 @@ export default function Workspace({ tab }: WorkspaceProps) {
     // Look for existing AI terminal in current tab layout
     const allIds = findAllTerminalIds(tab.layout);
     const terms = useAppStore.getState().terminals;
-    const aiTypes: TerminalType[] = ["claude", "codex", "gemini"];
+    const aiTypes: TerminalType[] = ["claude", "codex", "agy"];
 
     for (const tid of allIds) {
       const t = terms[tid];
@@ -681,6 +682,63 @@ export default function Workspace({ tab }: WorkspaceProps) {
     // find slots already in place (parentElement === el) and skip DOM work
     handleLayoutChange(swapPanes(tab.layout!, paneA, paneB));
   }, [tab.layout, handleLayoutChange]);
+
+  // Deliver the menu action only to the project it was opened for. Inactive
+  // workspaces remain mounted, so a tab switch also dismisses the picker.
+  const [addingPanes, setAddingPanes] = useState(false);
+  useEffect(() => {
+    if (!isTabActive || tab.isJiraProject || tab.isHibernated) {
+      setAddingPanes(false);
+      return;
+    }
+    const open = (event: Event) => {
+      if ((event as CustomEvent).detail?.tabId === tab.id) setAddingPanes(true);
+    };
+    window.addEventListener("made:add-panes", open);
+    return () => window.removeEventListener("made:add-panes", open);
+  }, [isTabActive, tab.id, tab.isJiraProject, tab.isHibernated]);
+
+  const batchDialog = addingPanes && isTabActive && !tab.isJiraProject && !tab.isHibernated && createPortal(
+    <AddPanesDialog
+      tab={tab}
+      layout={needsInitialTerminal ? null : tab.layout}
+      onClose={() => setAddingPanes(false)}
+      onAdd={(types, plan, wideGrid) => {
+        // A terminal can acquire a resume ID while the dialog is open. Never
+        // overwrite a more recent layout with an older preview.
+        const state = useAppStore.getState();
+        const live = state.tabs.find((t) => t.id === tab.id);
+        if (!live || state.activeTabId !== live.id || live.layout !== tab.layout ||
+            live.isJiraProject || live.isHibernated || state.wideGridLayout !== wideGrid ||
+            live.workingDir !== tab.workingDir || live.serverId !== tab.serverId) return false;
+
+        // A restored tab can have live terminals before its local focus is set.
+        const previous = activeTerminalId && allTerminalIds.includes(activeTerminalId)
+          ? activeTerminalId
+          : allTerminalIds.find((id) => state.terminals[id]?.isActive) ?? allTerminalIds.find((id) => state.terminals[id]);
+        const keepFocus = state.openPanesInBackground && previous;
+        if (!state.useNativeTerminalRenderer) {
+          for (const id of plan.terminalIds.slice(keepFocus ? 0 : 1)) suppressFocusTerminals.add(id);
+        }
+        // Register once and install the exact preview tree once. Dispatching
+        // individual splits would repeatedly start from the same old layout.
+        addTerminals(plan.terminalIds.map((id, i) => ({
+          id, type: types[i], workingDir: live.workingDir, serverId: live.serverId,
+        })));
+        handleLayoutChange(plan.layout);
+        setAddingPanes(false);
+        if (keepFocus) {
+          if (previous !== activeTerminalId) handleTerminalFocus(previous);
+          refocusPrevious();
+        } else {
+          handleTerminalFocus(plan.terminalIds[0]);
+        }
+        for (const type of new Set(types)) maybeOfferAgentFile(type, live.workingDir, live.serverId);
+        return true;
+      }}
+    />,
+    document.body,
+  );
 
   // Listen for split-terminal events from the chevron dropdown
   useEffect(() => {
@@ -1082,6 +1140,7 @@ export default function Workspace({ tab }: WorkspaceProps) {
         className="h-full w-full flex items-center justify-center workspace-enter"
         style={{ backgroundColor: "var(--ezy-bg)" }}
       >
+        {batchDialog}
         <div style={{ position: "relative" }}>
           <button
             onClick={() => setShowToolSelector((v) => !v)}
@@ -1145,11 +1204,12 @@ export default function Workspace({ tab }: WorkspaceProps) {
   // the rail's model — this was exactly the "This tab is empty" bug when
   // clicking Assigned on a fresh keyed project).
   if (!tab.layout && !tab.isJiraProject) {
-    return <EmptyTabLauncher />;
+    return <>{batchDialog}<EmptyTabLauncher /></>;
   }
 
   return withRail(
     <div className="h-full w-full workspace-enter">
+      {batchDialog}
       {assignedActive ? (
         assignedPreview ? (
           // Placeholder the slot-sync effect positions the preview onto —
@@ -1249,7 +1309,7 @@ export default function Workspace({ tab }: WorkspaceProps) {
             backend={tab.backend}
             onSessionResumeId={(id) => {
               updatePaneSessionResumeId(tab.id, termId, id);
-              // Codex/Gemini ticket panes learn their session id by detection,
+              // Codex/Antigravity ticket panes learn their session id by detection,
               // not by minting it (`--session-id` is a Claude flag), so this is
               // the first moment their rail row can be named after the ticket.
               // A no-op for every other pane: nameTicketSession returns unless

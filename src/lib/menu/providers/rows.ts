@@ -46,7 +46,7 @@ function sendTextToActiveTerminal(text: string): void {
   if (!t) return;
   const write = getPtyWrite(t.id);
   if (!write) return;
-  const isCli = t.type === "claude" || t.type === "codex" || t.type === "gemini";
+  const isCli = t.type === "claude" || t.type === "codex" || t.type === "agy";
   write(isCli ? "\x1b[200~" + text + "\x1b[201~" : text);
 }
 
@@ -1172,7 +1172,7 @@ function knowledgeProjectPath(): string {
 function knowledgeAgentReason(): string | null {
   const t = activeTerminal();
   if (!t) return "No active agent pane";
-  const isAgent = t.type === "claude" || t.type === "codex" || t.type === "gemini";
+  const isAgent = t.type === "claude" || t.type === "codex" || t.type === "agy";
   return isAgent ? null : "No active agent pane";
 }
 
@@ -1369,6 +1369,23 @@ const rowProvider: MenuProvider<"row"> = {
   order: 10,
   build({ ctx }): MenuGroup[] {
     switch (ctx.role) {
+      case "pane-batch": {
+        const items: MenuItemSpec[] = [];
+        if (ctx.id) {
+          items.push(actionItem(ctx.role, "remove", ctx.id, {
+            id: "batch.remove", label: `Remove new ${ctx.label} pane`, iconId: "close-pane",
+          }));
+        }
+        if (ctx.id || ctx.data.ctxHasChoices === "true") {
+          items.push(actionItem(ctx.role, "clear", "", {
+            id: "batch.clear", label: "Clear new panes", iconId: "clear",
+          }));
+        }
+        items.push(actionItem(ctx.role, "cancel", "", {
+          id: "batch.cancel", label: "Cancel adding panes", iconId: "close-pane",
+        }));
+        return [{ id: "target", items }];
+      }
       case "kanban-card":
         return kanbanCard(ctx);
       case "kanban-col":

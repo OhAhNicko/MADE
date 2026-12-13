@@ -121,6 +121,7 @@ export type RowCtx = Base & {
 };
 
 export type SurfaceRoleName =
+  | "pane-batch"
   | "kanban-card"
   | "kanban-col"
   | "review-file"
@@ -283,6 +284,7 @@ const resolveByCtxAttr: Resolver = (el, point) => {
       // months.) Add every new role in all four places: SurfaceRole,
       // SurfaceRoleName, HERE, and the provider switch.
       const ROLES = [
+        "pane-batch",
         "kanban-card", "kanban-col", "review-file", "server",
         "devserver", "composer-chat", "editor-tab", "browser", "sidebar", "jira-ticket",
         "jira-assigned", "jira-unassigned", "jira-rail",

@@ -5,14 +5,13 @@ import { useTabLaunchMenu } from "../hooks/useTabLaunchMenu";
 import { getQuickOpenServer } from "../lib/dev-server-lookup";
 import { openDevServerUrl, wantsInAppOpen } from "../lib/open-dev-server-url";
 import { findAllTerminalIds, findAllBrowserPanes, addBrowserPaneRight, addBrowserPaneLeft, addPaneAsGrid, removePane, generatePaneId, findKanbanPaneId, addKanbanPane } from "../lib/layout-utils";
-import { TERMINAL_CONFIGS } from "../lib/terminal-config";
 import { getProjectColor } from "../store/recentProjectsSlice";
 import { jiraVirtualDirLabel } from "../lib/jira-virtual-dir";
 import { syncProjectColors } from "../lib/tab-colors";
 import { isTerminalActive } from "../lib/terminal-activity";
 import { startCustomWindowDrag, toggleMaximizeOnDoubleClick } from "../lib/window-chrome";
 import { useRemoteBrowseStore, requestRemoteReload } from "../store/remoteBrowseStore";
-import { useOverlayMenu } from "../lib/useOverlayMenu";
+import { useAddPaneMenu } from "../hooks/useAddPaneMenu";
 import ClipboardImageStrip from "./ClipboardImageStrip";
 import VoiceMicButton from "./VoiceMicButton";
 import { VOICE_ENABLED } from "../lib/voice/feature-flag";
@@ -51,7 +50,6 @@ export default function TabBar() {
   // record itself (never a .filter()/.map(), which would return a fresh array
   // every render and loop) — the map is only rebuilt when a status changes.
   const remoteBrowse = useRemoteBrowseStore((s) => s.byTab);
-  const cliYolo = useAppStore((s) => s.cliYolo);
   const hoverOpenAddPaneMenu = useAppStore((s) => s.hoverOpenAddPaneMenu);
   const showMiniGamesButton = useAppStore((s) => s.showMiniGamesButton ?? false);
   const gameSidebarOpen = useAppStore((s) => s.gameSidebarOpen);
@@ -124,61 +122,13 @@ export default function TabBar() {
   cancelHoverCloseRef.current = cancelHoverClose;
   scheduleHoverCloseRef.current = scheduleHoverClose;
   // "Add pane" dropdown — overlay-rendered (kind "anchored-menu").
-  useOverlayMenu({
+  useAddPaneMenu({
     id: "tabbar-new-tab-menu",
     open: showNewTabMenu,
     anchorRef: newTabChevronRef,
-    payload: showNewTabMenu
-      ? {
-          placement: "below-start",
-          width: 220,
-          gap: 2,
-          hoverTracking: hoverOpenAddPaneMenu,
-          sections: [
-            {
-              title: "Add pane",
-              items: (["claude", "codex", "gemini", "shell"] as const).map(
-                (type) => ({
-                  actionId: `split:${type}`,
-                  label: TERMINAL_CONFIGS[type].label,
-                  iconId: `cli-${type}`,
-                  badge: cliYolo[type] ? "YOLO" : undefined,
-                  trailing: {
-                    actionId: `split-down:${type}`,
-                    iconId: "split-down",
-                    title: "Split Down",
-                  },
-                }),
-              ),
-            },
-          ],
-        }
-      : null,
-    onAction: (actionId) => {
-      if (actionId === "__hoverin__") {
-        cancelHoverClose();
-        return;
-      }
-      if (actionId === "__hoverout__") {
-        scheduleHoverClose();
-        return;
-      }
-      const [verb, type] = actionId.split(":");
-      // No per-pane renderer stamp: new panes follow the global
-      // `useNativeTerminalRenderer` setting (native by default). A pane can
-      // still be flipped after the fact via paneRendererOverride.
-      if (verb === "split") {
-        window.dispatchEvent(
-          new CustomEvent("made:split-terminal", { detail: { type } }),
-        );
-      } else if (verb === "split-down") {
-        window.dispatchEvent(
-          new CustomEvent("made:split-terminal", {
-            detail: { type, direction: "vertical" },
-          }),
-        );
-      }
-    },
+    placement: "below-start",
+    onHoverIn: hoverOpenAddPaneMenu ? cancelHoverClose : undefined,
+    onHoverOut: hoverOpenAddPaneMenu ? scheduleHoverClose : undefined,
     onClose: () => setShowNewTabMenu(false),
   });
   const dragStartRef = useRef<{ tabId: string; offsetX: number; startX: number; startY: number; tabWidth: number; tabTop: number } | null>(null);
@@ -1070,7 +1020,7 @@ export default function TabBar() {
             <FaChevronDown size={8} color={showNewTabMenu ? "var(--ezy-text)" : "var(--ezy-text-muted)"} />
           </div>
 
-          {/* Add-pane menu — overlay-rendered (useOverlayMenu above). */}
+          {/* Add-pane menu — overlay-rendered (useAddPaneMenu above). */}
           </>}
         </div>
 

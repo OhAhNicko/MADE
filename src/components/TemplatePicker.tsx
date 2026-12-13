@@ -1,17 +1,20 @@
-import { useState, useCallback, useEffect, useRef, useMemo } from "react";
+import { useState, useEffect, useRef, useMemo } from "react";
 import { WORKSPACE_TEMPLATES, type WorkspaceTemplate } from "../lib/workspace-templates";
 import { useAppStore } from "../store";
 import { useKnowledgeStore } from "../store/knowledgeStore";
 import { useModal } from "../store/modalCoordinationSlice";
 import { getServerCommandSuggestions, BUILTIN_SERVER_COMMANDS } from "../lib/server-commands";
-import { isWindows } from "../lib/platform";
 import * as knowledgeApi from "../lib/knowledge/api";
 import { addAgentInstructions } from "../lib/knowledge/agent-instructions";
-import { MEMORY_DIR_NAME } from "../lib/knowledge/keys";
+import { MEMORY_DIR_NAME, projectLeafName } from "../lib/knowledge/keys";
 import { usableKnowledgePath } from "../lib/knowledge/remote-mirror";
-import type { TerminalType } from "../types";
-import { MODAL_BACKDROP, MODAL_MAX_HEIGHT } from "../lib/modal-layout";
-import ModalCloseButton from "./ModalCloseButton";
+import { addKanbanPane, addPaneAsGrid, buildLayoutFromTemplate } from "../lib/layout-utils";
+import type { PaneLayout, TerminalType } from "../types";
+import {
+  LuRocket, LuBrainCircuit, LuCheck, LuChevronDown, LuChevronLeft, LuChevronRight,
+  LuFolderOpen, LuMinus, LuPlus, LuTerminal, LuX,
+} from "react-icons/lu";
+import { AGENT_ICON, EXTRAS, FLEET_AGENTS, LaunchDialog, renderLaunchGrid } from "./LaunchDialog";
 
 export type ExtraPaneType = "codereview" | "fileviewer" | "browser" | "kanban";
 
@@ -26,32 +29,6 @@ interface TemplatePickerProps {
   serverId?: string;
 }
 
-/** The dialog's checkbox mark. Matches the "No dev server" and pane toggles. */
-function CheckSquare({ on, size = 14 }: { on: boolean; size?: number }) {
-  return (
-    <div
-      style={{
-        width: size,
-        height: size,
-        borderRadius: "calc(var(--ezy-radius-scale, 1) * 3px)",
-        border: `1.5px solid ${on ? "var(--ezy-accent)" : "var(--ezy-border-light)"}`,
-        backgroundColor: on ? "var(--ezy-accent)" : "transparent",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        flexShrink: 0,
-        transition: "all 120ms ease",
-      }}
-    >
-      {on && (
-        <svg width={size - 6} height={size - 6} viewBox="0 0 10 10" fill="none" stroke="#fff" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-          <polyline points="2,5.5 4,7.5 8,3" />
-        </svg>
-      )}
-    </div>
-  );
-}
-
 /** Distribute `count` panes across `cols` columns (taller columns first). */
 function distributePreviewColumns(count: number, cols: number): number[] {
   if (cols <= 0) return [count];
@@ -60,171 +37,242 @@ function distributePreviewColumns(count: number, cols: number): number[] {
   return Array.from({ length: cols }, (_, i) => base + (i < remainder ? 1 : 0));
 }
 
-function GridPreview({ template }: { template: WorkspaceTemplate }) {
-  const { cols, paneCount } = template;
-  const colHeights = distributePreviewColumns(paneCount, cols);
+type OptionalPane = (typeof EXTRAS)[number]["type"];
 
+function SessionGrid({ template }: { template: WorkspaceTemplate }) {
+  const heights = distributePreviewColumns(template.paneCount, template.cols);
   return (
-    <div style={{ display: "flex", gap: 2, width: 64, height: 44 }}>
-      {colHeights.map((rowCount, c) => (
-        <div key={c} style={{ flex: 1, display: "flex", flexDirection: "column", gap: 2 }}>
-          {Array.from({ length: rowCount }, (_, r) => (
-            <div key={r} style={{ flex: 1, borderRadius: "calc(var(--ezy-radius-scale, 1) * 2px)", backgroundColor: "var(--ezy-border)" }} />
-          ))}
+    <div className="launch-mini" aria-hidden="true">
+      {heights.map((height, col) => (
+        <div className="launch-column" key={col}>
+          {Array.from({ length: height }, (_, row) => <i key={row} />)}
         </div>
       ))}
     </div>
   );
 }
 
-const FLEET_AGENTS: { type: TerminalType; label: string; description: string }[] = [
-  { type: "claude", label: "Claude", description: "claude code" },
-  { type: "codex", label: "Codex", description: "codex cli" },
-  { type: "gemini", label: "Gemini", description: "gemini cli" },
-  isWindows()
-    ? { type: "shell" as TerminalType, label: "PowerShell", description: "Windows PowerShell" }
-    : { type: "shell" as TerminalType, label: "Shell", description: "Default shell" },
-];
+function WorkspacePreview({ template, slots, extras, fullColumn, onAssign }: {
+  template: WorkspaceTemplate;
+  slots: Slot[];
+  onAssign: (index: number, type: Slot) => void;
+  extras: Set<OptionalPane>;
+  fullColumn: boolean;
+}) {
+  const [editing, setEditing] = useState<number | null>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const spawnLeft = useAppStore((s) => s.browserSpawnLeft);
+  const wideGrid = useAppStore((s) => s.wideGridLayout);
 
-const EXTRA_PANES: { type: ExtraPaneType; label: string; description: string }[] = [
-  { type: "codereview", label: "Code Review", description: "Git diff viewer" },
-  { type: "browser", label: "Browser Preview", description: "Built-in web preview" },
-  { type: "kanban", label: "Tasks", description: "Kanban task board" },
-];
-
-type FleetCounts = Record<string, number>;
-
-function expandFleetToSlots(counts: FleetCounts): TerminalType[] {
-  const result: TerminalType[] = [];
-  for (const agent of FLEET_AGENTS) {
-    for (let i = 0; i < (counts[agent.type] ?? 0); i++) {
-      result.push(agent.type);
+  // Use the same split geometry and insertion order as handleTemplateSelected.
+  // This builds only a layout tree. No terminals are registered or started.
+  const { layout, terminalIds } = useMemo(() => {
+    const base = buildLayoutFromTemplate(template.id, template.cols, template.rows, template.paneCount);
+    let layout = base.layout;
+    for (const type of extras) {
+      if (type === "kanban") {
+        layout = addKanbanPane(layout) ?? layout;
+        continue;
+      }
+      const pane: PaneLayout = type === "browser" ? { type, id: type, url: "about:blank" } : { type, id: type };
+      layout = fullColumn ? {
+        type: "split",
+        id: `preview-${type}`,
+        direction: "horizontal",
+        children: spawnLeft ? [pane, layout] : [layout, pane],
+        sizes: spawnLeft ? [30, 70] : [70, 30],
+      } : addPaneAsGrid(layout, pane, wideGrid);
     }
+    return { layout, terminalIds: base.terminalIds };
+  }, [template, extras, fullColumn, spawnLeft, wideGrid]);
+
+  const grid = renderLaunchGrid(layout, (pane, size) => {
+    if (pane.type !== "terminal") {
+      const extra = EXTRAS.find((item) => item.type === pane.type);
+      if (!extra) return null;
+      return (
+        <div className="launch-cell launch-extra" style={{ flex: size }} title={extra.label} aria-label={extra.description} role="img">
+          <extra.Icon />
+          <strong>{extra.label}</strong>
+        </div>
+      );
+    }
+    // A grid insert can change the traversal order. Use the original terminal
+    // IDs so that the preview and the launched workspace agree on every slot.
+    const index = terminalIds.indexOf(pane.terminalId);
+    const type = slots[index];
+    const Icon = type ? AGENT_ICON[type] : LuPlus;
+    const label = FLEET_AGENTS.find((a) => a.type === type)?.label;
+    return (
+      <button className="launch-cell" style={{ flex: size }} data-filled={!!type}
+        title={label ?? "Assign agent"} aria-label={`Session ${index + 1}, ${label ?? "assign agent"}`}
+        aria-expanded={editing === index}
+        onClick={(event) => {
+          trigger.current = event.currentTarget;
+          setEditing(index);
+        }}>
+        <span><LuTerminal />{String(index + 1).padStart(2, "0")}</span>
+        <Icon />
+        <strong>{label ?? "Assign agent"}</strong>
+      </button>
+    );
+  });
+
+  function dismiss() {
+    setEditing(null);
+    trigger.current?.focus({ preventScroll: true });
   }
-  return result;
-}
-
-function makeAllClaude(slotCount: number): FleetCounts {
-  const counts: FleetCounts = {};
-  FLEET_AGENTS.forEach((agent) => {
-    counts[agent.type] = agent.type === "claude" ? slotCount : 0;
-  });
-  return counts;
-}
-
-function makeEvenFleet(slotCount: number): FleetCounts {
-  const agentCount = FLEET_AGENTS.length;
-  const base = Math.floor(slotCount / agentCount);
-  const remainder = slotCount % agentCount;
-  const counts: FleetCounts = {};
-  FLEET_AGENTS.forEach((agent, i) => {
-    counts[agent.type] = base + (i < remainder ? 1 : 0);
-  });
-  return counts;
-}
-
-function makeOneEach(slotCount: number): FleetCounts {
-  const agentCount = FLEET_AGENTS.length;
-  if (slotCount < agentCount) {
-    // Not enough slots for all agents — fill what we can starting from first
-    const counts: FleetCounts = {};
-    FLEET_AGENTS.forEach((agent, i) => {
-      counts[agent.type] = i < slotCount ? 1 : 0;
-    });
-    return counts;
-  }
-  const counts: FleetCounts = {};
-  FLEET_AGENTS.forEach((agent) => {
-    counts[agent.type] = 1;
-  });
-  // Fill remainder with Claude
-  counts["claude"] += slotCount - agentCount;
-  return counts;
-}
-
-function SlotAllocation({ assigned, total }: { assigned: number; total: number }) {
-  const pct = total > 0 ? (assigned / total) * 100 : 0;
-  const isFull = assigned === total && total > 0;
 
   return (
-    <div
-      style={{
-        backgroundColor: "var(--ezy-surface)",
-        border: "1px solid var(--ezy-border)",
-        borderRadius: "calc(var(--ezy-radius-scale, 1) * 8px)",
-        padding: "14px 16px",
-        display: "flex",
-        flexDirection: "column",
-        gap: 12,
-        minWidth: 160,
-      }}
-    >
-      <div
-        style={{
-          fontSize: "calc(var(--ezy-font-scale, 1) * 9px)",
-          fontWeight: 700,
-          letterSpacing: "0.1em",
-          color: "var(--ezy-text-muted)",
-          textTransform: "uppercase",
-        }}
-      >
-        Slot Allocation
-      </div>
-
-      <div style={{ display: "flex", alignItems: "baseline", gap: 4 }}>
-        <span style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 22px)", fontWeight: 700, color: "var(--ezy-text)", lineHeight: 1 }}>
-          {assigned}
-        </span>
-        <span style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 12px)", color: "var(--ezy-text-muted)" }}>
-          / {total} slots
-        </span>
-      </div>
-
-      {/* Progress bar */}
-      <div
-        style={{
-          height: 6,
-          backgroundColor: "var(--ezy-border)",
-          borderRadius: "calc(var(--ezy-radius-scale, 1) * 3px)",
-          overflow: "hidden",
-        }}
-      >
-        <div
-          style={{
-            height: "100%",
-            width: `${pct}%`,
-            backgroundColor: isFull ? "var(--ezy-accent)" : "var(--ezy-accent-dim)",
-            borderRadius: "calc(var(--ezy-radius-scale, 1) * 3px)",
-            transition: "width 200ms ease, background-color 200ms ease",
-          }}
-        />
-      </div>
-
-      {/* Status indicator */}
-      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-        <div
-          style={{
-            width: 6,
-            height: 6,
-            borderRadius: "50%",
-            backgroundColor: isFull ? "var(--ezy-accent)" : "var(--ezy-text-muted)",
-            flexShrink: 0,
-          }}
-        />
-        <span
-          style={{
-            fontSize: "calc(var(--ezy-font-scale, 1) * 11px)",
-            color: isFull ? "var(--ezy-accent)" : "var(--ezy-text-muted)",
-            fontWeight: 500,
-          }}
-        >
-          {isFull ? "All slots assigned" : `${total - assigned} slot${total - assigned !== 1 ? "s" : ""} remaining`}
-        </span>
-      </div>
+    <div className="launch-preview" role="group" aria-label="Workspace preview">
+      <div className="launch-live">{grid}</div>
+      {editing !== null && (
+        <div className="launch-assign" role="group" aria-label={`Choose an agent for session ${editing + 1}`}
+          onMouseDown={(e) => e.preventDefault()}
+          onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setEditing(null); }}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.stopPropagation();
+              dismiss();
+            }
+          }}>
+          <div className="launch-line">
+            <h2>Session {editing + 1}</h2>
+            {slots[editing] && (
+              <button className="launch-unassign" aria-label="Clear session"
+                onClick={() => { onAssign(editing, null); dismiss(); }}>Clear</button>
+            )}
+            <button aria-label="Close agent selector" onClick={dismiss}><LuX /></button>
+          </div>
+          <div className="launch-choices">
+            {FLEET_AGENTS.map(({ type, label }, i) => {
+              const Logo = AGENT_ICON[type];
+              return (
+                <button key={type} autoFocus={slots[editing] ? slots[editing] === type : i === 0}
+                  aria-pressed={slots[editing] === type}
+                  onClick={() => { onAssign(editing, type); dismiss(); }}>
+                  <Logo className={`launch-logo is-${type}`} />{label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
 
+// A full column sits outside the terminal grid. Inline panes share the grid's
+// four-row limit, reduced to three rows when Tasks is present (layout-utils).
+function layoutConflict(count: number, extras: Set<OptionalPane>, fullColumn: boolean) {
+  const tasks = extras.has("kanban");
+  const inline = fullColumn ? 0 : extras.size - Number(tasks);
+  if (tasks && count + inline > 12) return "Tasks needs a layout with at most three rows";
+  if (count + inline > 16) return "Choose fewer sessions to make room for additional panes";
+  return undefined;
+}
+
+function ServerCommand({
+  value, onChange, disabled, onDisable,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  disabled: boolean;
+  onDisable: (disabled: boolean) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [page, setPage] = useState(0);
+  const input = useRef<HTMLInputElement>(null);
+  const remove = useAppStore((s) => s.removeCustomServerCommand);
+  // Subscribe so deleting a saved suggestion refreshes the open list.
+  useAppStore((s) => s.customServerCommands);
+  const suggestions = getServerCommandSuggestions(value.trim() || undefined);
+  const pages = Math.ceil(suggestions.length / 5);
+  const current = Math.min(page, Math.max(0, pages - 1));
+  const pageTo = (n: number) => {
+    setPage(n);
+    window.scrollTo(0, 0);
+  };
+
+  return (
+    <section className="launch-server">
+      <div className="launch-line">
+        <label htmlFor="launch-command">Server command</label>
+        <label className="launch-choice">
+          <input type="checkbox" checked={disabled} onChange={(e) => onDisable(e.target.checked)} />
+          No dev server
+        </label>
+      </div>
+      <div className="launch-command"
+        onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setOpen(false); }}
+        onKeyDown={(e) => {
+          if (e.key === "Escape" && open) {
+            e.stopPropagation();
+            input.current?.focus();
+            setOpen(false);
+          }
+        }}
+      >
+        <LuTerminal aria-hidden />
+        <input ref={input} id="launch-command" value={value} disabled={disabled}
+          placeholder="e.g. npm run dev" autoComplete="off" spellCheck={false}
+          onChange={(e) => { onChange(e.target.value); setPage(0); setOpen(true); }}
+          onFocus={() => setOpen(true)}
+          onKeyDown={(e) => { if (e.key === "Enter") setOpen(false); }}
+        />
+        <button aria-label="Server command suggestions" disabled={disabled}
+          aria-expanded={open && pages > 0}
+          onClick={() => { input.current?.focus(); setOpen(!open); }}>
+          <LuChevronDown />
+        </button>
+        {open && !disabled && pages > 0 && (
+          <div className="launch-suggestions" onMouseDown={(e) => e.preventDefault()}>
+            {suggestions.slice(current * 5, current * 5 + 5).map(({ command, isCustom }) => (
+              <div key={command}>
+                <button title={command} onClick={() => {
+                  onChange(command);
+                  input.current?.focus();
+                  setOpen(false);
+                  setPage(0);
+                }}><span>{command}</span></button>
+                {isCustom && (
+                  <button aria-label={`Remove ${command}`} onClick={() => remove(command)}><LuX /></button>
+                )}
+              </div>
+            ))}
+            {pages > 1 && (
+              <div className="launch-pages">
+                <button aria-label="Previous commands" disabled={!current} onClick={() => pageTo(current - 1)}><LuChevronLeft /></button>
+                {current + 1} / {pages}
+                <button aria-label="Next commands" disabled={current + 1 === pages} onClick={() => pageTo(current + 1)}><LuChevronRight /></button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+type Slot = TerminalType | null;
+
+// Keep every in-range assignment when changing layouts. Move displaced
+// agents into empty sessions before dropping any that no longer fit.
+function resizeSlots(slots: Slot[], count: number): Slot[] {
+  const overflow = slots.slice(count).filter((type) => type !== null);
+  return Array.from({ length: count }, (_, i) => slots[i] ?? overflow.shift() ?? null);
+}
+
+function presetSlots(count: number, preset: "claude" | "each" | "even"): TerminalType[] {
+  if (preset === "claude") return Array(count).fill("claude");
+  const agents = FLEET_AGENTS.length;
+  return FLEET_AGENTS.flatMap(({ type }, i) => {
+    const n = preset === "even"
+      ? Math.floor(count / agents) + Number(i < count % agents)
+      : Number(i < count) + (i === 0 ? Math.max(0, count - agents) : 0);
+    return Array<TerminalType>(n).fill(type);
+  });
+}
 
 export default function TemplatePicker({
   onSelect,
@@ -250,15 +298,12 @@ export default function TemplatePicker({
 
   const cliYolo = useAppStore((s) => s.cliYolo);
   const addCustomServerCommand = useAppStore((s) => s.addCustomServerCommand);
-  const removeCustomServerCommand = useAppStore((s) => s.removeCustomServerCommand);
-  const [selectedTemplate, setSelectedTemplate] = useState<WorkspaceTemplate | null>(null);
-  const [fleetCounts, setFleetCounts] = useState<FleetCounts>({});
-  const [extraPanes, setExtraPanes] = useState<Set<ExtraPaneType>>(new Set());
+  const [selectedTemplate, setSelectedTemplate] = useState(WORKSPACE_TEMPLATES[1]);
+  const [slots, setSlots] = useState<Slot[]>(() => Array(selectedTemplate.paneCount).fill(null));
+  const fullColumn = useAppStore((s) => s.browserFullColumn);
+  const [extraPanes, setExtraPanes] = useState<Set<OptionalPane>>(new Set());
   const [noDevServer, setNoDevServer] = useState(initialNoDevServer ?? false);
   const [serverCommand, setServerCommand] = useState(initialServerCommand ?? "");
-  const [showSuggestions, setShowSuggestions] = useState(false);
-  const cmdInputRef = useRef<HTMLInputElement>(null);
-
   // ── NexusMind ────────────────────────────────────────────────────────────
   //
   // The one place both project flows pass through: this dialog opens after
@@ -299,73 +344,31 @@ export default function TemplatePicker({
     };
   }, [knowledgePath]);
 
-  const suggestions = getServerCommandSuggestions(serverCommand.trim() || undefined);
+  const slotCount = selectedTemplate.paneCount;
+  const assigned = slots.filter((type) => type !== null);
+  const totalAssigned = assigned.length;
+  const canLaunch = totalAssigned === slotCount;
+  const remaining = slotCount - totalAssigned;
 
-  const slotCount = useMemo(() => {
-    if (!selectedTemplate) return 0;
-    return selectedTemplate.paneCount;
-  }, [selectedTemplate]);
-
-  const totalAssigned = useMemo(() => {
-    return Object.values(fleetCounts).reduce((sum, c) => sum + c, 0);
-  }, [fleetCounts]);
-
-  const handleTemplateSelect = useCallback((template: WorkspaceTemplate) => {
+  function handleTemplateSelect(template: WorkspaceTemplate) {
     setSelectedTemplate(template);
-    const newSlotCount = template.paneCount;
-    setFleetCounts((prev) => {
-      const prevTotal = Object.values(prev).reduce((s, c) => s + c, 0);
-      if (prevTotal === 0) return prev; // no prior choices — stay empty
-      // Clamp if new layout has fewer slots
-      if (prevTotal <= newSlotCount) return prev;
-      // Trim from the end of the agent list until we fit
-      const clamped = { ...prev };
-      let excess = prevTotal - newSlotCount;
-      for (let i = FLEET_AGENTS.length - 1; i >= 0 && excess > 0; i--) {
-        const key = FLEET_AGENTS[i].type;
-        const reduce = Math.min(clamped[key] ?? 0, excess);
-        clamped[key] = (clamped[key] ?? 0) - reduce;
-        excess -= reduce;
-      }
-      return clamped;
-    });
-  }, []);
+    setSlots((current) => resizeSlots(current, template.paneCount));
+  }
 
-  const handleIncrement = useCallback((agentType: string) => {
-    setFleetCounts((prev) => {
-      const currentTotal = Object.values(prev).reduce((s, c) => s + c, 0);
-      if (currentTotal >= slotCount) return prev;
-      return { ...prev, [agentType]: (prev[agentType] ?? 0) + 1 };
-    });
-  }, [slotCount]);
+  function assign(index: number, type: Slot) {
+    setSlots((current) => current.map((slot, i) => i === index ? type : slot));
+  }
 
-  const handleDecrement = useCallback((agentType: string) => {
-    setFleetCounts((prev) => {
-      const current = prev[agentType] ?? 0;
-      if (current <= 0) return prev;
-      return { ...prev, [agentType]: current - 1 };
-    });
-  }, []);
+  function handleToggle(type: TerminalType) {
+    if (slots.includes(type)) setSlots(slots.map((slot) => slot === type ? null : slot));
+    else assign(slots.indexOf(null), type);
+  }
 
-  const handleToggle = useCallback((agentType: string) => {
-    setFleetCounts((prev) => {
-      const current = prev[agentType] ?? 0;
-      if (current > 0) {
-        // Toggling off
-        return { ...prev, [agentType]: 0 };
-      }
-      // Toggling on — add 1 if slots available
-      const currentTotal = Object.values(prev).reduce((s, c) => s + c, 0);
-      if (currentTotal >= slotCount) return prev;
-      return { ...prev, [agentType]: 1 };
-    });
-  }, [slotCount]);
-
-  const handleCreate = useCallback(() => {
-    if (selectedTemplate) {
-      const cmd = noDevServer ? undefined : (serverCommand || undefined);
-      if (cmd && !BUILTIN_SERVER_COMMANDS.includes(cmd.trim())) {
-        addCustomServerCommand(cmd.trim());
+  function handleCreate() {
+    if (canLaunch) {
+      const cmd = noDevServer ? undefined : (serverCommand.trim() || undefined);
+      if (cmd && !BUILTIN_SERVER_COMMANDS.includes(cmd)) {
+        addCustomServerCommand(cmd);
       }
       // `initialize` is the ONLY sanctioned path that may create the memory
       // folder, and it is a module store, so `getState()` outside a component
@@ -383,732 +386,147 @@ export default function TemplatePicker({
           if (ok && tellAgents) await addAgentInstructions(knowledgePath).catch(() => {});
         })();
       }
-      const slots = expandFleetToSlots(fleetCounts);
       const extras = extraPanes.size > 0 ? Array.from(extraPanes) : undefined;
-      onSelect(selectedTemplate, slots, cmd, extras, noDevServer || undefined);
+      onSelect(selectedTemplate, assigned, cmd, extras, noDevServer);
     }
-  }, [selectedTemplate, fleetCounts, extraPanes, onSelect, serverCommand, noDevServer, addCustomServerCommand, knowledgePath, nexusEnabled, nexusAlreadyOn, keepOutOfGit, tellAgents]);
+  }
 
-  const canLaunch = selectedTemplate && totalAssigned === slotCount;
+  const project = projectLeafName(projectPath) || projectPath;
+  const host = useAppStore((s) => s.servers.find((server) => server.id === serverId)?.name);
 
-  const quickActionStyle: React.CSSProperties = {
-    padding: "4px 10px",
-    fontSize: "calc(var(--ezy-font-scale, 1) * 10px)",
-    fontWeight: 600,
-    letterSpacing: "0.04em",
-    color: "var(--ezy-text-secondary)",
-    backgroundColor: "transparent",
-    border: "1px solid var(--ezy-border)",
-    borderRadius: 100,
-    cursor: "pointer",
-    fontFamily: "inherit",
-    transition: "all 120ms ease",
-    whiteSpace: "nowrap",
+  const toggleExtra = (type: OptionalPane) => {
+    const next = new Set(extraPanes);
+    if (next.has(type)) next.delete(type);
+    else next.add(type);
+    setExtraPanes(next);
   };
 
   return (
-    <div
-      style={{
-        ...MODAL_BACKDROP,
-        backgroundColor: "rgba(0,0,0,0.6)",
-        zIndex: 200,
-      }}
-      onClick={onClose}
-    >
-      <div
-        style={{
-          maxWidth: 560,
-          width: "100%",
-          // Without a height clamp a tall panel overflows the centered
-          // backdrop EQUALLY in both directions and the top is unreachable
-          // (fixed backdrops don't scroll) — the picker only "fit" fullscreen.
-          maxHeight: MODAL_MAX_HEIGHT,
-          backgroundColor: "var(--ezy-surface-raised)",
-          border: "1px solid var(--ezy-border)",
-          borderRadius: "calc(var(--ezy-radius-scale, 1) * 10px)",
-          overflowX: "hidden",
-          overflowY: "auto",
-          boxShadow: "0 24px 64px rgba(0,0,0,0.5)",
-        }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        {/* Header */}
-        <div
-          style={{
-            height: 32,
-            padding: "0 16px",
-            borderBottom: "1px solid var(--ezy-border)",
-            backgroundColor: "var(--ezy-surface)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-          }}
-        >
-          <span style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 13px)", fontWeight: 600, color: "var(--ezy-text)" }}>
-            New Workspace
-          </span>
-          <ModalCloseButton onClose={onClose} />
-        </div>
-
-        {/* Server Command combobox */}
-        <div style={{ padding: "12px 16px 0", position: "relative" }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
-            <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "var(--ezy-text-muted)", fontWeight: 500 }}>
-              Server Command (optional)
-            </div>
-            <label
-              style={{ display: "flex", alignItems: "center", gap: 5, cursor: "pointer", userSelect: "none" }}
-              onClick={() => setNoDevServer((v) => !v)}
-            >
-              <div
-                style={{
-                  width: 14,
-                  height: 14,
-                  borderRadius: "calc(var(--ezy-radius-scale, 1) * 3px)",
-                  border: `1.5px solid ${noDevServer ? "var(--ezy-accent)" : "var(--ezy-border-light)"}`,
-                  backgroundColor: noDevServer ? "var(--ezy-accent)" : "transparent",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  flexShrink: 0,
-                  transition: "all 120ms ease",
-                }}
-              >
-                {noDevServer && (
-                  <svg width="8" height="8" viewBox="0 0 10 10" fill="none" stroke="#fff" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-                    <polyline points="2,5.5 4,7.5 8,3" />
-                  </svg>
-                )}
-              </div>
-              <span style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 10px)", fontWeight: 500, color: "var(--ezy-text-muted)" }}>No dev server</span>
-            </label>
+    <LaunchDialog onClose={onClose}>
+      <section className="launch-layouts">
+        <header className="launch-header">
+          <h1 id="launch-title">Launch workspace</h1>
+          <p title={projectPath}><LuFolderOpen /> <span>{host && `${host} / `}{project}</span></p>
+        </header>
+        <WorkspacePreview template={selectedTemplate} slots={slots} extras={extraPanes}
+          fullColumn={fullColumn} onAssign={assign} />
+        <div className="launch-picker">
+          <div className="launch-line">
+            <h2>Session layout</h2>
+            <span>{slotCount} {slotCount === 1 ? "terminal" : "terminals"}</span>
           </div>
-          <div style={{ position: "relative", opacity: noDevServer ? 0.35 : 1, pointerEvents: noDevServer ? "none" : "auto", transition: "opacity 150ms ease" }}>
-            <input
-              ref={cmdInputRef}
-              type="text"
-              value={serverCommand}
-              onChange={(e) => {
-                setServerCommand(e.target.value);
-                setShowSuggestions(true);
-              }}
-              onFocus={() => setShowSuggestions(true)}
-              onBlur={() => setTimeout(() => setShowSuggestions(false), 150)}
-              placeholder="e.g. npm run dev"
-              disabled={noDevServer}
-              style={{
-                width: "100%",
-                padding: "6px 28px 6px 10px",
-                backgroundColor: "var(--ezy-bg)",
-                border: "1px solid var(--ezy-border)",
-                borderRadius: "calc(var(--ezy-radius-scale, 1) * 6px)",
-                color: "var(--ezy-text)",
-                fontSize: "calc(var(--ezy-font-scale, 1) * 12px)",
-                fontFamily: "inherit",
-                outline: "none",
-                boxSizing: "border-box",
-              }}
-            />
-            <svg
-              width="12"
-              height="12"
-              viewBox="0 0 12 12"
-              fill="none"
-              stroke="var(--ezy-text-muted)"
-              strokeWidth="1.5"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              style={{
-                position: "absolute",
-                right: 8,
-                top: "50%",
-                transform: "translateY(-50%)",
-                cursor: "pointer",
-              }}
-              onClick={() => {
-                setShowSuggestions((v) => !v);
-                cmdInputRef.current?.focus();
-              }}
-            >
-              <polyline points="2,4 6,8 10,4" />
-            </svg>
-            {showSuggestions && (
-              <div
-                style={{
-                  position: "absolute",
-                  top: "calc(100% + 2px)",
-                  left: 0,
-                  right: 0,
-                  backgroundColor: "var(--ezy-surface-raised)",
-                  border: "1px solid var(--ezy-border)",
-                  borderRadius: "calc(var(--ezy-radius-scale, 1) * 6px)",
-                  overflow: "hidden",
-                  zIndex: 10,
-                  boxShadow: "0 8px 24px rgba(0,0,0,0.4)",
-                }}
-              >
-                {suggestions.map(({ command: cmd, isCustom }) => (
-                    <div
-                      key={cmd}
-                      style={{
-                        padding: "6px 10px",
-                        fontSize: "calc(var(--ezy-font-scale, 1) * 12px)",
-                        color: "var(--ezy-text-secondary)",
-                        cursor: "pointer",
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                      }}
-                      onMouseEnter={(e) => e.currentTarget.style.backgroundColor = "var(--ezy-accent-glow)"}
-                      onMouseLeave={(e) => e.currentTarget.style.backgroundColor = "transparent"}
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        setServerCommand(cmd);
-                        setShowSuggestions(false);
-                      }}
-                    >
-                      <span>{cmd}</span>
-                      {isCustom && (
-                        <svg
-                          width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="var(--ezy-text-muted)" strokeWidth="1.3" strokeLinecap="round"
-                          className="devserver-cmd-remove"
-                          style={{ flexShrink: 0, opacity: 0, transition: "opacity 100ms ease", cursor: "pointer" }}
-                          onMouseDown={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            removeCustomServerCommand(cmd);
-                          }}
-                        >
-                          <line x1="2" y1="2" x2="8" y2="8" />
-                          <line x1="8" y1="2" x2="2" y2="8" />
-                        </svg>
-                      )}
-                    </div>
-                  ))}
-              </div>
-            )}
+          <div className="launch-templates" role="group" aria-label="Session layout">
+            {WORKSPACE_TEMPLATES.map((template) => {
+              const blocked = layoutConflict(template.paneCount, extraPanes, fullColumn);
+              return (
+                <button key={template.id} disabled={!!blocked} aria-label={template.name}
+                  aria-pressed={selectedTemplate.id === template.id}
+                  title={blocked ?? template.description}
+                  onClick={() => handleTemplateSelect(template)}>
+                  <SessionGrid template={template} />
+                  {template.paneCount}
+                </button>
+              );
+            })}
           </div>
         </div>
+        <div className="launch-allocation">
+          <div className="launch-line" role="status">
+            <strong>{totalAssigned} / {slotCount} assigned</strong>
+            <span>{remaining ? `${remaining} slot${remaining === 1 ? "" : "s"} remaining` : <><LuCheck /> Ready to launch</>}</span>
+          </div>
+          <div className="launch-meter" aria-hidden="true">
+            {slots.map((slot, i) => <i key={i} data-filled={!!slot} />)}
+          </div>
+        </div>
+      </section>
 
-        {/* NexusMind — a fact about the project, not about the layout, so it
-            sits outside the `selectedTemplate` branch and is here from the
-            first paint. Absent entirely when there is no local folder to write
-            into: an unlinked remote project cannot be offered this here, and a
-            greyed row would only advertise something unreachable. */}
-        {knowledgePath && (
-          <div style={{ padding: "12px 16px 0" }}>
-            <div
-              style={{
-                border: "1px solid var(--ezy-border)",
-                borderRadius: "calc(var(--ezy-radius-scale, 1) * 6px)",
-                backgroundColor: "var(--ezy-surface)",
-                padding: "8px 10px",
-                // Floor = the taller (checkbox + sub-checkbox) variant. The
-                // probe resolves a frame or two after paint, so without this
-                // an already-initialized project renders the tall variant and
-                // then snaps to the short one, yanking the layout grid up —
-                // the very flavour of jump this dialog pass exists to remove.
-                minHeight: "calc(var(--ezy-font-scale, 1) * 83px)",
-              }}
-            >
-              {nexusAlreadyOn ? (
-                // Settled state — no checkbox, because unticking one here would
-                // read as "remove it" and this dialog does not remove anything.
-                <div style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
-                  <CheckSquare on />
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 12px)", color: "var(--ezy-text)" }}>
-                      NexusMind is already on for this project
-                    </div>
-                    <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "var(--ezy-text-muted)", marginTop: 2, lineHeight: 1.3 }}>
-                      Manage it in the NexusMind sidebar.
-                    </div>
+      <div className="launch-settings">
+        <section className="launch-agents">
+          <h2>Assign agents</h2>
+          <div className="launch-roster">
+            {FLEET_AGENTS.map(({ type, label, description }) => {
+              const count = slots.filter((slot) => slot === type).length;
+              const Logo = AGENT_ICON[type];
+              return (
+                <div className="launch-agent" key={type}>
+                  <label title={description}>
+                    <input type="checkbox" checked={count > 0} disabled={!count && canLaunch}
+                      onChange={() => handleToggle(type)} aria-label={label} />
+                    <Logo className={`launch-logo is-${type}`} aria-hidden />
+                    <strong>{label}{cliYolo[type] && <b>YOLO</b>}</strong>
+                  </label>
+                  <div className="launch-stepper">
+                    <button disabled={!count} aria-label={`Remove one ${label}`}
+                      onClick={() => assign(slots.lastIndexOf(type), null)}><LuMinus /></button>
+                    <output aria-label={`${label} sessions`}>{count}</output>
+                    <button disabled={canLaunch} aria-label={`Add one ${label}`}
+                      onClick={() => assign(slots.indexOf(null), type)}><LuPlus /></button>
                   </div>
                 </div>
-              ) : (
-                <>
-                  <label
-                    style={{ display: "flex", alignItems: "flex-start", gap: 8, cursor: "pointer", userSelect: "none" }}
-                    onClick={() => setNexusEnabled((v) => !v)}
-                  >
-                    <div style={{ marginTop: 1 }}>
-                      <CheckSquare on={nexusEnabled} />
-                    </div>
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 12px)", color: "var(--ezy-text)" }}>
-                        NexusMind project memory
-                      </div>
-                      <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "var(--ezy-text-muted)", marginTop: 2, lineHeight: 1.3 }}>
-                        Shared memory your agents read and write. Creates{" "}
-                        <span style={{ color: "var(--ezy-text-secondary)" }}>{MEMORY_DIR_NAME}/</span> in the project.
-                      </div>
-                    </div>
-                  </label>
-
-                  {/* Always rendered, dimmed when the parent is off — the same
-                      treatment the server-command input gets under "No dev
-                      server". Mounting it on tick would grow the card under
-                      the pointer that just ticked it. */}
-                  <label
-                    style={{
-                      display: "flex",
-                      alignItems: "flex-start",
-                      gap: 8,
-                      marginTop: 8,
-                      marginLeft: 22,
-                      cursor: "pointer",
-                      userSelect: "none",
-                      opacity: nexusEnabled ? 1 : 0.35,
-                      pointerEvents: nexusEnabled ? "auto" : "none",
-                      transition: "opacity 150ms ease",
-                    }}
-                    onClick={() => setKeepOutOfGit((v) => !v)}
-                  >
-                    <div style={{ marginTop: 1 }}>
-                      <CheckSquare on={keepOutOfGit} size={12} />
-                    </div>
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "var(--ezy-text)" }}>
-                        Keep it out of Git
-                      </div>
-                      <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "var(--ezy-text-muted)", marginTop: 1, lineHeight: 1.3 }}>
-                        Adds {MEMORY_DIR_NAME}/ to .gitignore.
-                      </div>
-                    </div>
-                  </label>
-
-                  <label
-                    style={{
-                      display: "flex",
-                      alignItems: "flex-start",
-                      gap: 8,
-                      marginTop: 8,
-                      marginLeft: 22,
-                      cursor: "pointer",
-                      userSelect: "none",
-                      opacity: nexusEnabled ? 1 : 0.35,
-                      pointerEvents: nexusEnabled ? "auto" : "none",
-                      transition: "opacity 150ms ease",
-                    }}
-                    onClick={() => setTellAgents((v) => !v)}
-                  >
-                    <div style={{ marginTop: 1 }}>
-                      <CheckSquare on={tellAgents} size={12} />
-                    </div>
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "var(--ezy-text)" }}>
-                        Tell your agents to use it
-                      </div>
-                      <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "var(--ezy-text-muted)", marginTop: 1, lineHeight: 1.3 }}>
-                        Adds a NexusMind section to CLAUDE.md, AGENTS.md or GEMINI.md.
-                      </div>
-                    </div>
-                  </label>
-                </>
-              )}
-            </div>
+              );
+            })}
           </div>
-        )}
-
-        {/* Layout selection — always visible */}
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(3, 1fr)",
-            gap: 8,
-            padding: 16,
-            paddingBottom: selectedTemplate ? 8 : 16,
-          }}
-        >
-          {WORKSPACE_TEMPLATES.map((template) => {
-            const isSelected = selectedTemplate?.id === template.id;
-            const isDisabledByKanban = extraPanes.has("kanban") && template.rows >= 4;
-            return (
-              <button
-                key={template.id}
-                disabled={isDisabledByKanban}
-                data-tooltip={isDisabledByKanban ? "Max 3 rows when Kanban is enabled" : undefined} aria-label={isDisabledByKanban ? "Max 3 rows when Kanban is enabled" : undefined}
-                style={{
-                  display: "flex",
-                  flexDirection: "column",
-                  alignItems: "center",
-                  gap: 6,
-                  padding: "12px 8px",
-                  backgroundColor: isSelected ? "var(--ezy-accent-glow)" : "transparent",
-                  border: `1px solid ${isSelected ? "var(--ezy-accent)" : "var(--ezy-border)"}`,
-                  borderRadius: "calc(var(--ezy-radius-scale, 1) * 8px)",
-                  cursor: isDisabledByKanban ? "not-allowed" : "pointer",
-                  transition: "all 150ms ease",
-                  fontFamily: "inherit",
-                  opacity: isDisabledByKanban ? 0.35 : 1,
-                }}
-                onMouseEnter={(e) => {
-                  if (!isSelected && !isDisabledByKanban) {
-                    e.currentTarget.style.borderColor = "var(--ezy-accent)";
-                    e.currentTarget.style.backgroundColor = "var(--ezy-accent-glow)";
-                  }
-                }}
-                onMouseLeave={(e) => {
-                  if (!isSelected && !isDisabledByKanban) {
-                    e.currentTarget.style.borderColor = "var(--ezy-border)";
-                    e.currentTarget.style.backgroundColor = "transparent";
-                  }
-                }}
-                onClick={() => !isDisabledByKanban && handleTemplateSelect(template)}
-              >
-                <GridPreview template={template} />
-                <span style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", fontWeight: 600, color: "var(--ezy-text)" }}>
-                  {template.name}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Agent assignment — appears when a template is selected */}
-        {selectedTemplate && (
-          <div style={{ padding: "0 16px 16px" }}>
-            {/* Section header */}
-            <div style={{ marginBottom: 4 }}>
-              <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 12px)", fontWeight: 600, color: "var(--ezy-text)" }}>
-                Assign Agents
-              </div>
-              <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "var(--ezy-text-muted)", marginTop: 2 }}>
-                Choose agents for your {slotCount} terminal slot{slotCount !== 1 ? "s" : ""}.
-              </div>
-            </div>
-
-            {/* Quick action buttons */}
-            <div style={{ display: "flex", gap: 6, marginBottom: 12, marginTop: 10, flexWrap: "wrap" }}>
-              <button
-                style={quickActionStyle}
-                onMouseEnter={(e) => {
-                  e.currentTarget.style.borderColor = "var(--ezy-accent)";
-                  e.currentTarget.style.color = "var(--ezy-text)";
-                }}
-                onMouseLeave={(e) => {
-                  e.currentTarget.style.borderColor = "var(--ezy-border)";
-                  e.currentTarget.style.color = "var(--ezy-text-secondary)";
-                }}
-                onClick={() => setFleetCounts(makeAllClaude(slotCount))}
-              >
-                SELECT ALL
-              </button>
-              <button
-                style={quickActionStyle}
-                onMouseEnter={(e) => {
-                  e.currentTarget.style.borderColor = "var(--ezy-accent)";
-                  e.currentTarget.style.color = "var(--ezy-text)";
-                }}
-                onMouseLeave={(e) => {
-                  e.currentTarget.style.borderColor = "var(--ezy-border)";
-                  e.currentTarget.style.color = "var(--ezy-text-secondary)";
-                }}
-                onClick={() => setFleetCounts(makeOneEach(slotCount))}
-              >
-                1 EACH
-              </button>
-              <button
-                style={quickActionStyle}
-                onMouseEnter={(e) => {
-                  e.currentTarget.style.borderColor = "var(--ezy-accent)";
-                  e.currentTarget.style.color = "var(--ezy-text)";
-                }}
-                onMouseLeave={(e) => {
-                  e.currentTarget.style.borderColor = "var(--ezy-border)";
-                  e.currentTarget.style.color = "var(--ezy-text-secondary)";
-                }}
-                onClick={() => setFleetCounts(makeEvenFleet(slotCount))}
-              >
-                FILL EVENLY
-              </button>
-              <button
-                style={quickActionStyle}
-                onMouseEnter={(e) => {
-                  e.currentTarget.style.borderColor = "var(--ezy-red)";
-                  e.currentTarget.style.color = "var(--ezy-text)";
-                }}
-                onMouseLeave={(e) => {
-                  e.currentTarget.style.borderColor = "var(--ezy-border)";
-                  e.currentTarget.style.color = "var(--ezy-text-secondary)";
-                }}
-                onClick={() => setFleetCounts({ claude: 0, codex: 0, gemini: 0, shell: 0 })}
-              >
-                CLEAR
-              </button>
-            </div>
-
-            {/* Agent config — two-column layout */}
-            <div style={{ display: "flex", gap: 12 }}>
-              {/* Agent list */}
-              <div
-                style={{
-                  flex: 1,
-                  display: "flex",
-                  flexDirection: "column",
-                  border: "1px solid var(--ezy-border)",
-                  borderRadius: "calc(var(--ezy-radius-scale, 1) * 8px)",
-                  overflow: "hidden",
-                }}
-              >
-                {FLEET_AGENTS.map((agent, i) => {
-                  const count = fleetCounts[agent.type] ?? 0;
-                  const isActive = count > 0;
-                  const currentTotal = Object.values(fleetCounts).reduce((s, c) => s + c, 0);
-                  const canIncrement = currentTotal < slotCount;
-
-                  return (
-                    <div
-                      key={agent.type}
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 10,
-                        padding: "10px 12px",
-                        backgroundColor: "var(--ezy-surface)",
-                        borderBottom: i < FLEET_AGENTS.length - 1 ? "1px solid var(--ezy-border)" : "none",
-                      }}
-                    >
-                      {/* Checkbox */}
-                      <div
-                        onClick={() => handleToggle(agent.type)}
-                        style={{
-                          width: 16,
-                          height: 16,
-                          borderRadius: "calc(var(--ezy-radius-scale, 1) * 3px)",
-                          border: `1.5px solid ${isActive ? "var(--ezy-accent)" : "var(--ezy-border-light)"}`,
-                          backgroundColor: isActive ? "var(--ezy-accent)" : "transparent",
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          cursor: "pointer",
-                          flexShrink: 0,
-                          transition: "all 120ms ease",
-                        }}
-                      >
-                        {isActive && (
-                          <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="#fff" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-                            <polyline points="2,5.5 4,7.5 8,3" />
-                          </svg>
-                        )}
-                      </div>
-
-                      {/* Agent info */}
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 12px)", fontWeight: 600, color: "var(--ezy-text)" }}>
-                          {agent.label}
-                          {!!cliYolo[agent.type] && (
-                            <span
-                              style={{
-                                fontSize: "calc(var(--ezy-font-scale, 1) * 9px)",
-                                fontWeight: 700,
-                                letterSpacing: "0.06em",
-                                lineHeight: 1,
-                                padding: "1px 4px",
-                                borderRadius: "calc(var(--ezy-radius-scale, 1) * 3px)",
-                                backgroundColor: "var(--ezy-red, #e55)",
-                                color: "#fff",
-                                marginLeft: 6,
-                                verticalAlign: "middle",
-                              }}
-                            >
-                              YOLO
-                            </span>
-                          )}
-                        </div>
-                        <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 10px)", color: "var(--ezy-text-muted)", marginTop: 1 }}>
-                          {agent.description}
-                        </div>
-                      </div>
-
-                      {/* Stepper */}
-                      <div style={{ display: "flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
-                        <button
-                          onClick={() => handleDecrement(agent.type)}
-                          disabled={count <= 0}
-                          style={{
-                            width: 22,
-                            height: 22,
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "center",
-                            backgroundColor: count > 0 ? "var(--ezy-border)" : "transparent",
-                            border: `1px solid ${count > 0 ? "var(--ezy-border-light)" : "var(--ezy-border)"}`,
-                            borderRadius: "calc(var(--ezy-radius-scale, 1) * 4px)",
-                            color: count > 0 ? "var(--ezy-text)" : "var(--ezy-text-muted)",
-                            fontSize: "calc(var(--ezy-font-scale, 1) * 14px)",
-                            fontWeight: 600,
-                            cursor: count > 0 ? "pointer" : "default",
-                            fontFamily: "inherit",
-                            lineHeight: 1,
-                            padding: 0,
-                            opacity: count > 0 ? 1 : 0.4,
-                            transition: "all 120ms ease",
-                          }}
-                        >
-                          -
-                        </button>
-                        <span
-                          style={{
-                            width: 24,
-                            textAlign: "center",
-                            fontSize: "calc(var(--ezy-font-scale, 1) * 13px)",
-                            fontWeight: 700,
-                            color: isActive ? "var(--ezy-text)" : "var(--ezy-text-muted)",
-                            fontVariantNumeric: "tabular-nums",
-                          }}
-                        >
-                          {count}
-                        </span>
-                        <button
-                          onClick={() => handleIncrement(agent.type)}
-                          disabled={!canIncrement}
-                          style={{
-                            width: 22,
-                            height: 22,
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "center",
-                            backgroundColor: canIncrement ? "var(--ezy-border)" : "transparent",
-                            border: `1px solid ${canIncrement ? "var(--ezy-border-light)" : "var(--ezy-border)"}`,
-                            borderRadius: "calc(var(--ezy-radius-scale, 1) * 4px)",
-                            color: canIncrement ? "var(--ezy-text)" : "var(--ezy-text-muted)",
-                            fontSize: "calc(var(--ezy-font-scale, 1) * 14px)",
-                            fontWeight: 600,
-                            cursor: canIncrement ? "pointer" : "default",
-                            fontFamily: "inherit",
-                            lineHeight: 1,
-                            padding: 0,
-                            opacity: canIncrement ? 1 : 0.4,
-                            transition: "all 120ms ease",
-                          }}
-                        >
-                          +
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-
-              {/* Slot allocation panel */}
-              <SlotAllocation assigned={totalAssigned} total={slotCount} />
-            </div>
-
-            {/* Extra panes */}
-            <div style={{ marginTop: 14 }}>
-              <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", fontWeight: 600, color: "var(--ezy-text-muted)", marginBottom: 8 }}>
-                Additional Panes (optional)
-              </div>
-              <div style={{ display: "flex", gap: 6 }}>
-                {EXTRA_PANES.map((pane) => {
-                  const isOn = extraPanes.has(pane.type);
-                  return (
-                    <button
-                      key={pane.type}
-                      onClick={() => {
-                        setExtraPanes((prev) => {
-                          const next = new Set(prev);
-                          if (next.has(pane.type)) next.delete(pane.type);
-                          else next.add(pane.type);
-                          // If kanban was just enabled, deselect any 4-row template
-                          if (pane.type === "kanban" && next.has("kanban") && selectedTemplate && selectedTemplate.rows >= 4) {
-                            setSelectedTemplate(null);
-                            setFleetCounts({});
-                          }
-                          return next;
-                        });
-                      }}
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        flex: 1,
-                        gap: 5,
-                        padding: "6px 6px",
-                        backgroundColor: isOn ? "var(--ezy-accent-glow)" : "var(--ezy-surface)",
-                        border: `1px solid ${isOn ? "var(--ezy-accent)" : "var(--ezy-border)"}`,
-                        borderRadius: "calc(var(--ezy-radius-scale, 1) * 6px)",
-                        cursor: "pointer",
-                        fontFamily: "inherit",
-                        transition: "all 120ms ease",
-                      }}
-                      onMouseEnter={(e) => {
-                        if (!isOn) {
-                          e.currentTarget.style.borderColor = "var(--ezy-accent)";
-                        }
-                      }}
-                      onMouseLeave={(e) => {
-                        if (!isOn) {
-                          e.currentTarget.style.borderColor = "var(--ezy-border)";
-                        }
-                      }}
-                    >
-                      {/* Mini checkbox */}
-                      <div
-                        style={{
-                          width: 14,
-                          height: 14,
-                          borderRadius: "calc(var(--ezy-radius-scale, 1) * 3px)",
-                          border: `1.5px solid ${isOn ? "var(--ezy-accent)" : "var(--ezy-border-light)"}`,
-                          backgroundColor: isOn ? "var(--ezy-accent)" : "transparent",
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          flexShrink: 0,
-                          transition: "all 120ms ease",
-                        }}
-                      >
-                        {isOn && (
-                          <svg width="8" height="8" viewBox="0 0 10 10" fill="none" stroke="#fff" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-                            <polyline points="2,5.5 4,7.5 8,3" />
-                          </svg>
-                        )}
-                      </div>
-                      <span style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 10px)", fontWeight: 600, color: "var(--ezy-text)", whiteSpace: "nowrap" }}>
-                        {pane.description}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Launch button */}
-            <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 14 }}>
-              <button
-                onClick={handleCreate}
-                disabled={!canLaunch}
-                style={{
-                  padding: "8px 22px",
-                  backgroundColor: canLaunch ? "var(--ezy-accent-dim)" : "var(--ezy-border)",
-                  border: "none",
-                  borderRadius: "calc(var(--ezy-radius-scale, 1) * 6px)",
-                  color: canLaunch ? "#fff" : "var(--ezy-text-muted)",
-                  fontSize: "calc(var(--ezy-font-scale, 1) * 12px)",
-                  fontWeight: 700,
-                  letterSpacing: "0.04em",
-                  cursor: canLaunch ? "pointer" : "default",
-                  fontFamily: "inherit",
-                  transition: "all 150ms ease",
-                  opacity: canLaunch ? 1 : 0.5,
-                }}
-                onMouseEnter={(e) => {
-                  if (canLaunch) {
-                    e.currentTarget.style.backgroundColor = "var(--ezy-accent-hover)";
-                  }
-                }}
-                onMouseLeave={(e) => {
-                  if (canLaunch) {
-                    e.currentTarget.style.backgroundColor = "var(--ezy-accent-dim)";
-                  }
-                }}
-              >
-                LAUNCH WORKSPACE
-              </button>
-            </div>
+          <div className="launch-presets">
+            <button onClick={() => setSlots(presetSlots(slotCount, "claude"))}>All Claude</button>
+            <button title="One of each, then fill remaining slots with Claude"
+              onClick={() => setSlots(presetSlots(slotCount, "each"))}>1 each</button>
+            <button onClick={() => setSlots(presetSlots(slotCount, "even"))}>Fill evenly</button>
+            <button disabled={!totalAssigned} onClick={() => setSlots(Array(slotCount).fill(null))}>Clear</button>
           </div>
+        </section>
+
+        <section className="launch-extras">
+          <h2>Additional panes</h2>
+          <div>
+            {EXTRAS.map(({ type, label, description, Icon }) => {
+              const blocked = layoutConflict(slotCount, new Set([...extraPanes, type]), fullColumn);
+              return (
+                <label key={type} title={blocked ?? description}>
+                  <input type="checkbox" disabled={!!blocked} checked={extraPanes.has(type)} onChange={() => toggleExtra(type)} />
+                  <Icon aria-hidden />{label}
+                </label>
+              );
+            })}
+          </div>
+        </section>
+
+        <ServerCommand value={serverCommand} onChange={setServerCommand} disabled={noDevServer} onDisable={setNoDevServer} />
+
+        {knowledgePath && (
+          <section className="launch-memory">
+            <div className="launch-line">
+              <h2><LuBrainCircuit /><label htmlFor="launch-memory-switch">NexusMind project memory</label></h2>
+              {nexusAlreadyOn
+                ? <span className="launch-on"><LuCheck /> Enabled</span>
+                : <input id="launch-memory-switch" className="launch-switch" type="checkbox" role="switch"
+                    checked={nexusEnabled} onChange={(e) => setNexusEnabled(e.target.checked)} />}
+            </div>
+            {nexusAlreadyOn ? <p>Manage project memory in the NexusMind sidebar.</p> : (
+              <>
+                <p>Share agent notes in <strong>{MEMORY_DIR_NAME}/</strong>.</p>
+                <div className="launch-memory-options">
+                  <label className="launch-choice" title={`Add ${MEMORY_DIR_NAME}/ to .gitignore`}>
+                    <input type="checkbox" checked={nexusEnabled && keepOutOfGit} disabled={!nexusEnabled} onChange={(e) => setKeepOutOfGit(e.target.checked)} />
+                    Keep out of Git
+                  </label>
+                  <label className="launch-choice" title="Add a NexusMind section to CLAUDE.md or AGENTS.md">
+                    <input type="checkbox" checked={nexusEnabled && tellAgents} disabled={!nexusEnabled} onChange={(e) => setTellAgents(e.target.checked)} />
+                    Update agent instructions
+                  </label>
+                </div>
+              </>
+            )}
+          </section>
         )}
       </div>
-    </div>
+
+      <footer className="launch-footer">
+        <button className="launch-cancel" onClick={onClose}>Cancel</button>
+        <button className="launch-go" onClick={handleCreate} disabled={!canLaunch}>
+          <LuRocket /> Launch workspace
+        </button>
+      </footer>
+    </LaunchDialog>
   );
 }

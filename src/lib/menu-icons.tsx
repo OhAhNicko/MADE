@@ -1,3 +1,4 @@
+import { AntigravityIcon } from "../components/AntigravityIcon";
 // Shared ICON REGISTRY for menus rendered by either webview.
 //
 // Icons are shared JSX so a row looks identical whether the MAIN webview or the
@@ -28,6 +29,14 @@ export const CTX_ICONS: Record<string, ReactNode> = {
   clear: (
     <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
       <path d="M3.72 3.72a.75.75 0 011.06 0L8 6.94l3.22-3.22a.75.75 0 111.06 1.06L9.06 8l3.22 3.22a.75.75 0 11-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 01-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 010-1.06z" />
+    </svg>
+  ),
+  "add-panes": (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+      <rect x="1.5" y="1.5" width="5" height="5" rx="1" />
+      <rect x="9.5" y="1.5" width="5" height="5" rx="1" />
+      <rect x="1.5" y="9.5" width="5" height="5" rx="1" />
+      <path d="M12 9.5v5M9.5 12h5" />
     </svg>
   ),
   "split-right": (
@@ -100,14 +109,7 @@ CTX_ICONS["cli-codex"] = (
     />
   </svg>
 );
-CTX_ICONS["cli-gemini"] = (
-  <svg width="14" height="14" viewBox="0 0 24 24">
-    <path
-      d="M11.04 19.32Q12 21.51 12 24q0-2.49.93-4.68.96-2.19 2.58-3.81t3.81-2.55Q21.51 12 24 12q-2.49 0-4.68-.93a12.3 12.3 0 0 1-3.81-2.58 12.3 12.3 0 0 1-2.58-3.81Q12 2.49 12 0q0 2.49-.96 4.68-.93 2.19-2.55 3.81a12.3 12.3 0 0 1-3.81 2.58Q2.49 12 0 12q2.49 0 4.68.96 2.19.93 3.81 2.55t2.55 3.81"
-      fill="#8E75B2"
-    />
-  </svg>
-);
+CTX_ICONS["cli-agy"] = <AntigravityIcon size={14} />;
 CTX_ICONS["cli-shell"] = (
   <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
     <rect x="1.5" y="2.5" width="13" height="11" rx="1.5" fill="none" stroke="var(--ezy-text-muted, rgba(230,237,243,0.5))" strokeWidth="1" />

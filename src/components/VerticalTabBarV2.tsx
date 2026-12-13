@@ -45,8 +45,7 @@ import { PiKanbanDuotone, PiGameControllerDuotone } from "react-icons/pi";
 import { AiOutlinePushpin, AiFillPushpin } from "react-icons/ai";
 import { BiSidebar } from "react-icons/bi";
 import { FaChevronDown } from "react-icons/fa";
-import { TERMINAL_CONFIGS } from "../lib/terminal-config";
-import { useOverlayMenu } from "../lib/useOverlayMenu";
+import { useAddPaneMenu } from "../hooks/useAddPaneMenu";
 import { useTabLaunchMenu } from "../hooks/useTabLaunchMenu";
 import { useRemoteBrowseStore, requestRemoteReload } from "../store/remoteBrowseStore";
 import { FaArrowRotateRight } from "react-icons/fa6";
@@ -277,10 +276,6 @@ export default function VerticalTabBarV2() {
   useEffect(() => cancelLaunchHoverClose, [cancelLaunchHoverClose]);
 
   // ── Add-pane menu (the "⌄" half of the pinned footer) ────────────────────
-  // Same overlay menu the horizontal bar raises from its chevron, same action
-  // events — the payload is small and stateless, so it lives here rather than
-  // behind an extraction.
-  const cliYolo = useAppStore((s) => s.cliYolo);
   const addPaneBtnRef = useRef<HTMLDivElement>(null);
   const [showAddPaneMenu, setShowAddPaneMenu] = useState(false);
   // Adding a free pane has nothing to attach to on a system tab, and on a Jira
@@ -295,45 +290,11 @@ export default function VerticalTabBarV2() {
   useEffect(() => {
     if (!canAddPane) setShowAddPaneMenu(false);
   }, [canAddPane]);
-  useOverlayMenu({
+  useAddPaneMenu({
     id: "vtabbar-add-pane",
     open: showAddPaneMenu,
     anchorRef: addPaneBtnRef,
-    payload: showAddPaneMenu
-      ? {
-          // Opens UPWARD: the footer sits at the bottom of the strip, so a
-          // below-placed menu would immediately clamp against the viewport.
-          placement: dockedRight ? "above-end" : "above-start",
-          width: 220,
-          gap: 2,
-          sections: [
-            {
-              title: "Add pane",
-              items: (["claude", "codex", "gemini", "shell"] as const).map((type) => ({
-                actionId: `split:${type}`,
-                label: TERMINAL_CONFIGS[type].label,
-                iconId: `cli-${type}`,
-                badge: cliYolo[type] ? "YOLO" : undefined,
-                trailing: {
-                  actionId: `split-down:${type}`,
-                  iconId: "split-down",
-                  title: "Split Down",
-                },
-              })),
-            },
-          ],
-        }
-      : null,
-    onAction: (actionId) => {
-      const [verb, type] = actionId.split(":");
-      if (verb === "split") {
-        window.dispatchEvent(new CustomEvent("made:split-terminal", { detail: { type } }));
-      } else if (verb === "split-down") {
-        window.dispatchEvent(
-          new CustomEvent("made:split-terminal", { detail: { type, direction: "vertical" } }),
-        );
-      }
-    },
+    placement: dockedRight ? "above-end" : "above-start",
     onClose: () => setShowAddPaneMenu(false),
   });
 
