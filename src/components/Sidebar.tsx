@@ -213,13 +213,13 @@ export default function Sidebar({ rootDir, onOpenFile }: SidebarProps) {
                 const typeColors: Record<string, string> = {
                   claude: "#e87b35",
                   codex: "#10b981",
-                  gemini: "#a78bfa",
+                  agy: "#a78bfa",
                   shell: "var(--ezy-text-muted)",
                 };
                 const typeLabels: Record<string, string> = {
                   claude: "Claude",
                   codex: "Codex",
-                  gemini: "Gemini",
+                  agy: "Antigravity",
                   shell: "Shell",
                 };
                 return (

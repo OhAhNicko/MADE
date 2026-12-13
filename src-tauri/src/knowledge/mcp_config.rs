@@ -1,8 +1,8 @@
-//! Registering `made-knowledge` with Claude Code, Codex and Gemini.
+//! Registering `made-knowledge` with Claude Code, Codex and Antigravity.
 //!
 //! The adapter binary is useless until a CLI knows to launch it, and each CLI
 //! keeps that registration somewhere different: `~/.claude.json`,
-//! `~/.codex/config.toml`, `~/.gemini/settings.json`. This module detects and
+//! `~/.codex/config.toml`, `~/.gemini/config/mcp_config.json`. This module detects and
 //! writes those registrations — but never by editing the files.
 //!
 //! **MADE always shells out to the CLI's own `mcp add` / `mcp remove`.** The
@@ -31,7 +31,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::{
-    claude_json_at, find_mcp_in_claude_json, find_mcp_in_codex_toml, find_mcp_in_gemini_settings,
+    claude_json_at, find_mcp_in_claude_json, find_mcp_in_codex_toml, find_agy_mcp,
     find_mcp_in_project_file, resolve_wsl_home_for, wait_for_mcp_add, JiraCli, McpEntry,
 };
 
@@ -165,7 +165,7 @@ pub fn is_knowledge_entry(name: &str, value: &serde_json::Value) -> bool {
         return false;
     }
     // Codex's scanner hands over the table BODY as a JSON string; Claude and
-    // Gemini hand over the entry object.
+    // Antigravity hand over the entry object.
     let command = match value {
         serde_json::Value::String(body) => crate::toml_command_in(body),
         _ => crate::json_entry_command(value),
@@ -301,41 +301,11 @@ fn status_for_home(
                 None => KnowledgeMcpStatus::absent(),
             }
         }
-        JiraCli::Gemini => {
-            // Project scope first: it is Gemini's default, and it wins for
-            // panes opened in that folder.
-            if let Some(dir) = project_path.as_deref() {
-                let path = Path::new(dir).join(".gemini").join("settings.json");
-                if let Some(entry) = std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-                    .and_then(|doc| find_mcp_in_gemini_settings(&doc, matcher))
-                {
-                    return KnowledgeMcpStatus::found(entry, "project", expected);
-                }
-            }
-            let Some(home) = home else {
-                return KnowledgeMcpStatus::unknown();
-            };
-            // Same rule as Codex above: absent means none configured, anything
-            // else means we could not look.
-            let raw = match std::fs::read_to_string(home.join(".gemini").join("settings.json")) {
-                Ok(raw) => raw,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound
-                    && home.join(".gemini").is_dir() =>
-                {
-                    return KnowledgeMcpStatus::absent()
-                }
-                Err(_) => return KnowledgeMcpStatus::unknown(),
-            };
-            let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
-                return KnowledgeMcpStatus::unknown();
-            };
-            match find_mcp_in_gemini_settings(&doc, matcher) {
-                Some(entry) => KnowledgeMcpStatus::found(entry, "user", expected),
-                None => KnowledgeMcpStatus::absent(),
-            }
-        }
+        JiraCli::Agy => match find_agy_mcp(home.as_deref(), project_path.as_deref(), matcher) {
+            Ok(Some((entry, scope))) => KnowledgeMcpStatus::found(entry, scope, expected),
+            Ok(None) => KnowledgeMcpStatus::absent(),
+            Err(()) => KnowledgeMcpStatus::unknown(),
+        },
     }
 }
 
@@ -398,9 +368,7 @@ pub async fn knowledge_mcp_status_native(
 ///
 /// User scope everywhere a scope exists, because one registration serves every
 /// project — the adapter resolves which project it is in from its own working
-/// directory. Note the two traps: Claude defaults to LOCAL scope and Gemini
-/// defaults to PROJECT scope, so `--scope user` and `-s user` are both
-/// load-bearing, and Codex has no scope flag at all.
+/// directory. Only Claude needs an explicit scope.
 ///
 /// `--agent <cli>` is the trusted identity: it is baked into the registration
 /// here, where a model can never reach it.
@@ -412,20 +380,14 @@ fn add_args(cli: JiraCli, adapter: &str) -> Vec<String> {
         JiraCli::Claude => owned(&[
             "mcp", "add", "--scope", "user", SERVER_NAME, "--", adapter, "--agent", "claude",
         ]),
-        JiraCli::Codex => owned(&[
-            "mcp", "add", SERVER_NAME, "--", adapter, "--agent", "codex",
-        ]),
-        // Gemini takes the command as a positional and everything after it as
-        // the command's args — no `--` separator in its grammar.
-        JiraCli::Gemini => owned(&[
-            "mcp", "add", "-s", "user", SERVER_NAME, adapter, "--agent", "gemini",
+        // Both CLIs write globally. The separator protects the adapter's --agent flag.
+        JiraCli::Codex | JiraCli::Agy => owned(&[
+            "mcp", "add", SERVER_NAME, "--", adapter, "--agent", cli.binary(),
         ]),
     }
 }
 
-/// The `mcp remove` argv. Verified against each CLI's own `mcp remove --help`:
-/// claude takes `--scope`, gemini takes `-s` (and defaults to project, so
-/// omitting it would fail to remove a user-scope entry), codex takes neither.
+/// Antigravity can discover project entries but its CLI only removes global ones.
 ///
 /// Name and scope come from what DETECTION found, not from what install would
 /// have written. Hardcoding `made-knowledge` at user scope meant an entry found
@@ -434,7 +396,7 @@ fn add_args(cli: JiraCli, adapter: &str) -> Vec<String> {
 /// could not work followed by an install that landed in a scope the existing
 /// entry shadowed. An action that cannot succeed is worse than one that is not
 /// offered.
-fn remove_args(cli: JiraCli, name: &str, scope: &str) -> Vec<String> {
+fn remove_args(cli: JiraCli, name: &str, scope: &str) -> Result<Vec<String>, String> {
     let name = if name.trim().is_empty() { SERVER_NAME } else { name.trim() };
     let mut args = vec!["mcp".to_string(), "remove".to_string(), name.to_string()];
     // Scope reaches a CLI argv, so it is validated against what each CLI
@@ -450,17 +412,12 @@ fn remove_args(cli: JiraCli, name: &str, scope: &str) -> Vec<String> {
             args.push("--scope".into());
             args.push(scope.into());
         }
-        // Gemini knows only user|project. A Claude-style "local" has no meaning
-        // here and must not be forwarded.
-        JiraCli::Gemini => {
-            let scope = if scope.trim() == "project" { "project" } else { "user" };
-            args.push("-s".into());
-            args.push(scope.into());
+        JiraCli::Agy if scope.trim() != "user" => {
+            return Err("Manage this registration in .agents/mcp_config.json.".into());
         }
-        // One global config; no scope flag exists.
-        JiraCli::Codex => {}
+        JiraCli::Agy | JiraCli::Codex => {}
     }
-    args
+    Ok(args)
 }
 
 /// Single-quote for `bash -lic`. The adapter path is the only value in the
@@ -493,7 +450,7 @@ fn wsl_script(cli: JiraCli, args: &[String]) -> String {
         .collect();
     format!(
         "timeout {DEADLINE_SECS} {} {} 2>&1",
-        cli.binary(),
+        cli.shell_binary(),
         quoted.join(" ")
     )
 }
@@ -604,7 +561,7 @@ pub async fn knowledge_mcp_remove(
         kind,
         name.as_deref().unwrap_or(SERVER_NAME),
         scope.as_deref().unwrap_or("user"),
-    );
+    )?;
     run_in_wsl(kind, distro, &args, "remove")
 }
 
@@ -707,7 +664,7 @@ pub async fn knowledge_mcp_remove_direct(
         kind,
         name.as_deref().unwrap_or(SERVER_NAME),
         scope.as_deref().unwrap_or("user"),
-    );
+    )?;
     run_direct(kind, cli_path, &args, "remove")
 }
 
@@ -827,7 +784,7 @@ mod tests {
 
     /// An unreadable config is UNKNOWN, never "not set up".
     ///
-    /// Codex and Gemini both write their config on first `mcp add`, so a
+    /// Codex and Antigravity both write their config on first `mcp add`, so a
     /// missing file really does mean none configured — but the old code reached
     /// that conclusion from ANY read error, including a permission denial or a
     /// dropped `\\wsl.localhost` hop. That renders as "Not set up" and invites
@@ -836,7 +793,7 @@ mod tests {
     fn an_unreadable_config_is_unknown_not_missing() {
         for (cli, dir, file) in [
             (JiraCli::Codex, ".codex", "config.toml"),
-            (JiraCli::Gemini, ".gemini", "settings.json"),
+            (JiraCli::Agy, ".gemini/config", "mcp_config.json"),
         ] {
             // Readable and holding no such server: a real, CHECKED "no".
             let readable = crate::knowledge::testutil::TestDir::new();
@@ -877,7 +834,7 @@ mod tests {
     /// in, and reporting Unknown there would never offer Install.
     #[test]
     fn a_missing_file_under_an_existing_config_dir_is_a_real_no() {
-        for (cli, dir) in [(JiraCli::Codex, ".codex"), (JiraCli::Gemini, ".gemini")] {
+        for (cli, dir) in [(JiraCli::Codex, ".codex"), (JiraCli::Agy, ".gemini/antigravity-cli")] {
             let home = crate::knowledge::testutil::TestDir::new();
             std::fs::create_dir_all(home.path().join(dir)).expect("mkdir");
             let status = status_for_home(cli, Some(home.path().to_path_buf()), None, None);
@@ -887,7 +844,7 @@ mod tests {
 
         // No config directory at all means the CLI has never run here, which is
         // not the same as having run and configured nothing.
-        for cli in [JiraCli::Codex, JiraCli::Gemini] {
+        for cli in [JiraCli::Codex, JiraCli::Agy] {
             let home = crate::knowledge::testutil::TestDir::new();
             let status = status_for_home(cli, Some(home.path().to_path_buf()), None, None);
             assert!(!status.checked, "{}: never-run must be unknown", cli.binary());
@@ -997,20 +954,14 @@ mod tests {
             vec!["mcp", "add", SERVER_NAME, "--", adapter, "--agent", "codex"]
         );
 
-        // Gemini defaults to PROJECT scope, and takes the command as a
-        // positional with no separator.
-        let gemini = add_args(JiraCli::Gemini, adapter);
         assert_eq!(
-            gemini,
-            vec![
-                "mcp", "add", "-s", "user", SERVER_NAME, adapter, "--agent", "gemini"
-            ]
+            add_args(JiraCli::Agy, adapter),
+            vec!["mcp", "add", SERVER_NAME, "--", adapter, "--agent", "agy"]
         );
-        assert!(!gemini.contains(&"--".to_string()));
 
         // Every add bakes in the agent kind: it is the one piece of identity a
         // model can never reach, and it only exists because it is written here.
-        for cli in [JiraCli::Claude, JiraCli::Codex, JiraCli::Gemini] {
+        for cli in [JiraCli::Claude, JiraCli::Codex, JiraCli::Agy] {
             let args = add_args(cli, adapter);
             let at = args.iter().position(|a| a == "--agent").expect("--agent");
             assert_eq!(args[at + 1], cli.binary());
@@ -1041,20 +992,17 @@ mod tests {
 
     #[test]
     fn removes_target_the_same_scope_the_installs_wrote() {
-        // Verified against each CLI's own `mcp remove --help`. Gemini's remove
-        // defaults to project scope just like its add, so dropping `-s user`
-        // would silently fail to remove a user-scope entry.
         assert_eq!(
-            remove_args(JiraCli::Claude, SERVER_NAME, "user"),
+            remove_args(JiraCli::Claude, SERVER_NAME, "user").unwrap(),
             vec!["mcp", "remove", SERVER_NAME, "--scope", "user"]
         );
         assert_eq!(
-            remove_args(JiraCli::Codex, SERVER_NAME, "user"),
+            remove_args(JiraCli::Codex, SERVER_NAME, "user").unwrap(),
             vec!["mcp", "remove", SERVER_NAME]
         );
         assert_eq!(
-            remove_args(JiraCli::Gemini, SERVER_NAME, "user"),
-            vec!["mcp", "remove", SERVER_NAME, "-s", "user"]
+            remove_args(JiraCli::Agy, SERVER_NAME, "user").unwrap(),
+            vec!["mcp", "remove", SERVER_NAME]
         );
     }
 
@@ -1065,34 +1013,26 @@ mod tests {
     #[test]
     fn removal_targets_the_entry_detection_actually_found() {
         assert_eq!(
-            remove_args(JiraCli::Claude, "project-memory", "project"),
+            remove_args(JiraCli::Claude, "project-memory", "project").unwrap(),
             vec!["mcp", "remove", "project-memory", "--scope", "project"]
         );
         assert_eq!(
-            remove_args(JiraCli::Claude, SERVER_NAME, "local"),
+            remove_args(JiraCli::Claude, SERVER_NAME, "local").unwrap(),
             vec!["mcp", "remove", SERVER_NAME, "--scope", "local"]
         );
-        assert_eq!(
-            remove_args(JiraCli::Gemini, SERVER_NAME, "project"),
-            vec!["mcp", "remove", SERVER_NAME, "-s", "project"]
-        );
+        assert!(remove_args(JiraCli::Agy, SERVER_NAME, "project").is_err());
         // Codex has one global config, so a scope it never had is simply not
         // passed rather than invented.
         assert_eq!(
-            remove_args(JiraCli::Codex, "mem", "project"),
+            remove_args(JiraCli::Codex, "mem", "project").unwrap(),
             vec!["mcp", "remove", "mem"]
         );
 
         // Scope reaches a CLI argv, so it is validated rather than forwarded.
-        // "local" is Claude-only; Gemini knows user|project and must not be
-        // handed a word it will reject.
-        assert_eq!(
-            remove_args(JiraCli::Gemini, SERVER_NAME, "local"),
-            vec!["mcp", "remove", SERVER_NAME, "-s", "user"]
-        );
+        assert!(remove_args(JiraCli::Agy, SERVER_NAME, "local").is_err());
         for junk in ["", "  ", "USER", "--force", "user; rm -rf ~"] {
             assert_eq!(
-                remove_args(JiraCli::Claude, SERVER_NAME, junk),
+                remove_args(JiraCli::Claude, SERVER_NAME, junk).unwrap(),
                 vec!["mcp", "remove", SERVER_NAME, "--scope", "user"],
                 "scope {junk:?} was not rejected"
             );
@@ -1100,21 +1040,21 @@ mod tests {
         // An empty name falls back rather than removing "" — which for Claude
         // would be a positional the CLI reads as a missing argument.
         assert_eq!(
-            remove_args(JiraCli::Codex, "   ", "user"),
+            remove_args(JiraCli::Codex, "   ", "user").unwrap(),
             vec!["mcp", "remove", SERVER_NAME]
         );
     }
 
     #[test]
     fn every_wsl_command_is_bounded_and_quotes_the_only_variable_value() {
-        for cli in [JiraCli::Claude, JiraCli::Codex, JiraCli::Gemini] {
+        for cli in [JiraCli::Claude, JiraCli::Codex, JiraCli::Agy] {
             let script = wsl_script(cli, &add_args(cli, "/mnt/c/made/made-knowledge-mcp.exe"));
             assert!(
-                script.starts_with(&format!("timeout {DEADLINE_SECS} {}", cli.binary())),
+                script.starts_with(&format!("timeout {DEADLINE_SECS} {}", cli.shell_binary())),
                 "{script}"
             );
             assert!(script.ends_with("2>&1"), "{script}");
-            let removal = wsl_script(cli, &remove_args(cli, SERVER_NAME, "user"));
+            let removal = wsl_script(cli, &remove_args(cli, SERVER_NAME, "user").unwrap());
             assert!(removal.starts_with("timeout "), "{removal}");
         }
 
@@ -1144,7 +1084,7 @@ mod tests {
         assert!(unknown.path_matches.is_none());
 
         // No home at all: unknown for every CLI, never "not set up".
-        for cli in [JiraCli::Claude, JiraCli::Codex, JiraCli::Gemini] {
+        for cli in [JiraCli::Claude, JiraCli::Codex, JiraCli::Agy] {
             let status = status_for_home(cli, None, None, None);
             assert!(!status.checked, "{} claimed an answer", cli.binary());
         }
@@ -1248,12 +1188,12 @@ mod tests {
             "TOML escapes backslashes and a Windows path is all backslashes"
         );
 
-        // Gemini settings, at whatever depth its schema has moved to.
-        let gemini: serde_json::Value = serde_json::from_str(&format!(
-            r#"{{"general":{{"x":1}},"mcpServers":{{"{SERVER_NAME}":{{"command":"/mnt/c/made/made-knowledge-mcp.exe","args":["--agent","gemini"]}}}}}}"#,
+        // Antigravity uses a top-level mcpServers map.
+        let agy: serde_json::Value = serde_json::from_str(&format!(
+            r#"{{"mcpServers":{{"{SERVER_NAME}":{{"command":"/mnt/c/made/made-knowledge-mcp.exe","args":["--agent","agy"]}}}}}}"#,
         ))
         .unwrap();
-        let entry = find_mcp_in_gemini_settings(&gemini, &is_knowledge_entry).expect("gemini");
+        let entry = crate::find_mcp_in_mcp_servers(&agy, &is_knowledge_entry).expect("agy");
         assert_eq!(entry.command.as_deref(), Some("/mnt/c/made/made-knowledge-mcp.exe"));
 
         // Claude's user scope.
@@ -1268,6 +1208,6 @@ mod tests {
 
         // A config holding only other servers is a clean "no".
         assert!(find_mcp_in_codex_toml("[mcp_servers.blender]\ncommand = \"uvx\"\n", &is_knowledge_entry).is_none());
-        assert!(find_mcp_in_gemini_settings(&json!({ "mcpServers": {} }), &is_knowledge_entry).is_none());
+        assert!(crate::find_mcp_in_mcp_servers(&json!({ "mcpServers": {} }), &is_knowledge_entry).is_none());
     }
 }

@@ -1,5 +1,5 @@
 //! `made-knowledge-mcp` — the MCP stdio server that lets Claude Code, Codex and
-//! Gemini read and write MADE's shared project memory.
+//! Antigravity read and write MADE's shared project memory.
 //!
 //! Each CLI launches this binary itself, from a registration MADE wrote once
 //! (`claude mcp add --scope user made-knowledge -- <path> --agent claude`). It
@@ -71,7 +71,7 @@ fn parse_args() -> Args {
             "--help" | "-h" => {
                 eprintln!(
                     "made-knowledge-mcp {}\n\nAn MCP stdio server for MADE's shared project \
-                     memory. Launched by a CLI, not by hand.\n\n  --agent <claude|codex|gemini>  \
+                     memory. Launched by a CLI, not by hand.\n\n  --agent <claude|codex|agy>  \
                      which CLI launched this adapter\n  --endpoint <path>              an \
                      explicit MADE endpoint file (testing)\n",
                     env!("CARGO_PKG_VERSION")

@@ -7,16 +7,14 @@
  *
  * All three CLIs speak MCP and all three reach the same Atlassian endpoint;
  * they just keep their config in different places and different formats, and
- * their `mcp add` flags differ (Gemini defaults to PROJECT scope, Codex has no
- * scope at all). Each CLI's own writer is invoked rather than MADE editing the
- * files — see the Rust side.
+ * MADE uses each CLI’s own `mcp add` command to write the config.
  *
  * Registration is only half the setup: the server still needs a browser OAuth,
  * and MADE cannot mint that link itself (PKCE + a localhost callback owned by
  * the CLI process). So on local backends the CLI is told to run its own flow —
  * `claude|codex mcp login atlassian` opens the system browser and blocks until
  * the callback (`loginJiraMcp`), and `probeJiraMcpAuth` asks the CLI afterwards
- * whether it worked. Gemini's auth is TUI-only, so it gets a spawned pane
+ * whether it worked. Antigravity's auth is TUI-only, so it gets a spawned pane
  * instead; on SSH the callback would bind the REMOTE host's localhost, so
  * remote projects keep the visible-hint handoff.
  */
@@ -28,20 +26,20 @@ import { getCachedWindowsCliPath } from "./windows-cli-cache";
 import { getCachedNativeCliPath } from "./macos-cli-cache";
 
 /** The CLIs that can carry a Jira ticket pane. */
-export type JiraCli = "claude" | "codex" | "gemini";
+export type JiraCli = "claude" | "codex" | "agy";
 
-export const JIRA_CLIS: readonly JiraCli[] = ["claude", "codex", "gemini"];
+export const JIRA_CLIS: readonly JiraCli[] = ["claude", "codex", "agy"];
 
 /** Narrow a session's/terminal's type to a Jira CLI. Anything else — a shell
  *  pane, or a ticket recorded before the picker existed — means Claude. */
 export function jiraCliOfSession(type: string | undefined): JiraCli {
-  return type === "codex" || type === "gemini" ? type : "claude";
+  return type === "codex" || type === "agy" ? type : "claude";
 }
 
 export const JIRA_CLI_LABEL: Record<JiraCli, string> = {
   claude: "Claude Code",
   codex: "Codex",
-  gemini: "Gemini",
+  agy: "Antigravity",
 };
 
 export interface JiraMcpStatus {
@@ -101,13 +99,13 @@ const AUTH_PROBE_TIMEOUT_MS = 30_000;
 export const JIRA_MCP_AUTH_HINT: Record<JiraCli, string> = {
   claude: "Run claude mcp login atlassian to sign in.",
   codex: "Run codex mcp login atlassian to sign in.",
-  gemini: "Run /mcp auth atlassian in a Gemini pane.",
+  agy: "Open /mcp, select atlassian and choose Authenticate.",
 };
 
 /**
  * Codex's sign-in cannot be completed on a remote host from here, and saying so
  * is the whole point: its OAuth callback binds `127.0.0.1:<random>` ON THAT
- * HOST, which your browser cannot reach. Claude and Gemini both authenticate
+ * HOST, which your browser cannot reach. Claude and Antigravity both authenticate
  * from inside the running pane, so SSH costs them nothing.
  */
 export const CODEX_MCP_SSH_AUTH = "codex mcp login can't finish over SSH.";
@@ -244,7 +242,7 @@ export function invalidateJiraMcpAuth(cli?: JiraCli): void {
  * deadline kills the child.
  *
  * Local backends only: on SSH the OAuth callback would bind the REMOTE host's
- * localhost. Gemini has no headless login at all — its pane flow lives in the
+ * localhost. Antigravity has no headless login at all — its pane flow lives in the
  * settings row.
  */
 export function loginJiraMcp(
@@ -252,8 +250,8 @@ export function loginJiraMcp(
   backend: TerminalBackend,
   name?: string,
 ): Promise<string> {
-  if (cli === "gemini") {
-    return Promise.reject(new Error("gemini has no headless MCP login"));
+  if (cli === "agy") {
+    return Promise.reject(new Error("Use /mcp in Antigravity CLI to sign in."));
   }
   if (backend === "ssh") {
     return Promise.reject(new Error("sign-in must run on the remote host"));
@@ -283,7 +281,7 @@ export function loginJiraMcp(
 /**
  * Is the registered server signed in? Advisory tri-state: `null` ("could not
  * tell") is a first-class answer that the row must render as the old
- * green-plus-hint — never as "Sign in required". Gemini and SSH answer `null`
+ * green-plus-hint — never as "Sign in required". Antigravity and SSH answer `null`
  * without asking (no probe exists / wrong machine to ask).
  */
 export async function probeJiraMcpAuth(
@@ -291,7 +289,7 @@ export async function probeJiraMcpAuth(
   backend: TerminalBackend,
   name?: string,
 ): Promise<JiraMcpAuth> {
-  if (cli === "gemini" || backend === "ssh") return null;
+  if (cli === "agy" || backend === "ssh") return null;
   const key = `${backend}:${cli}`;
   const cached = authCache.get(key);
   if (cached && (cached.value !== null || Date.now() - cached.at < AUTH_NULL_TTL_MS)) {

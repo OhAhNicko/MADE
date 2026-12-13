@@ -13,7 +13,7 @@
  */
 
 import type { TerminalBackend } from "../types";
-import type { AiCli } from "./cli-availability";
+import type { AiCli, CliStatus } from "./cli-availability";
 
 export interface CliInstallRequest {
   cli: AiCli;
@@ -27,6 +27,8 @@ export interface CliInstallRequest {
    * button that cannot act is worse than no button.
    */
   onLaunch?: () => void;
+  /** Keep the originating Settings row in sync even when no pane is opened. */
+  onChecked?: (status: CliStatus) => void;
   /** Button text for `onLaunch`, e.g. "Start Codex". */
   launchLabel?: string;
 }

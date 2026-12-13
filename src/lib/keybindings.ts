@@ -46,10 +46,10 @@ export type CommandId =
   | "pane.focusPrev"
   | "pane.newClaude"
   | "pane.newCodex"
-  | "pane.newGemini"
+  | "pane.newAntigravity"
   | "pane.newClaudeDown"
   | "pane.newCodexDown"
-  | "pane.newGeminiDown"
+  | "pane.newAntigravityDown"
   // Terminal
   | "terminal.copy"
   | "terminal.paste"
@@ -137,13 +137,13 @@ export const KEYBINDINGS: readonly KeyBinding[] = [
   // ── General ────────────────────────────────────────────────────────────
   { command: "pane.newClaude", chords: [C("1", { ctrl: true })], label: "New Claude pane", group: "General", ownedBy: "app" },
   { command: "pane.newCodex", chords: [C("2", { ctrl: true })], label: "New Codex pane", group: "General", ownedBy: "app" },
-  { command: "pane.newGemini", chords: [C("3", { ctrl: true })], label: "New Gemini pane", group: "General", ownedBy: "app" },
+  { command: "pane.newAntigravity", chords: [C("3", { ctrl: true })], label: "New Antigravity pane", group: "General", ownedBy: "app" },
   // App.tsx sends direction:"vertical" for these, which stacks the new pane
   // BELOW. The modal used to call them "(horizontal)" — that described the
   // divider, not the result, and contradicted Ctrl+Shift+D's "(below)".
   { command: "pane.newClaudeDown", chords: [C("!", { ctrl: true, shift: true })], displayKeys: ["Ctrl", "Shift", "1"], label: "New Claude pane (below)", group: "General", ownedBy: "app" },
   { command: "pane.newCodexDown", chords: [C("@", { ctrl: true, shift: true })], displayKeys: ["Ctrl", "Shift", "2"], label: "New Codex pane (below)", group: "General", ownedBy: "app" },
-  { command: "pane.newGeminiDown", chords: [C("#", { ctrl: true, shift: true })], displayKeys: ["Ctrl", "Shift", "3"], label: "New Gemini pane (below)", group: "General", ownedBy: "app" },
+  { command: "pane.newAntigravityDown", chords: [C("#", { ctrl: true, shift: true })], displayKeys: ["Ctrl", "Shift", "3"], label: "New Antigravity pane (below)", group: "General", ownedBy: "app" },
   { command: "pane.splitRight", chords: [C("d", { ctrl: true })], label: "Split pane (right)", group: "General", ownedBy: "app" },
   { command: "pane.splitDown", chords: [C("D", { ctrl: true, shift: true })], label: "Split pane (below)", group: "General", ownedBy: "app" },
   { command: "pane.close", chords: [C("w", { ctrl: true })], label: "Close pane", group: "General", ownedBy: "app" },

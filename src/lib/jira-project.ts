@@ -4,7 +4,7 @@
  * Everything here is composition of machinery that already exists: the tab is an
  * ordinary project tab (flagged), the pane is created by the same
  * `made:split-terminal` path the Add-pane menu uses, the ticket's conversation is
- * an ordinary Claude/Codex/Gemini session in the existing per-project session
+ * an ordinary Claude/Codex/Antigravity session in the existing per-project session
  * registry, and the browser is the existing one-per-tab browser pane. The only
  * genuinely new idea is that a ticket key names the session.
  */
@@ -41,11 +41,11 @@ import { useJiraNotifyStore } from "../store/jiraNotifyStore";
 /** The remembered new-ticket model for a CLI. Claude's is a tier alias; the
  *  other two are literal slugs, because neither CLI has aliases. */
 export function rememberedModel(
-  store: { jiraClaudeModel: string | null; jiraCodexModel: string | null; jiraGeminiModel: string | null },
+  store: { jiraClaudeModel: string | null; jiraCodexModel: string | null; jiraAgyModel: string | null },
   cli: JiraCli,
 ): string | null {
   if (cli === "codex") return store.jiraCodexModel;
-  if (cli === "gemini") return store.jiraGeminiModel;
+  if (cli === "agy") return store.jiraAgyModel;
   return store.jiraClaudeModel;
 }
 
@@ -220,8 +220,8 @@ interface OpenTicketOptions {
   swedish?: boolean;
   english?: boolean;
   /** Model for the fresh pane: a Claude `--model` alias ("fable" | "opus" |
-   *  "sonnet" | "haiku"), or a literal `-m` slug for Codex/Gemini, which have
-   *  no aliases. Omitted/null = the CLI's own default. Fresh conversations
+   *  "sonnet" | "haiku"), or a model ID for Codex or Antigravity.
+   *  Omitted/null = the CLI's own default. Fresh conversations
    *  only — a resumed session keeps whatever it ran on. */
   model?: string | null;
   /** Duplicate number (2+): names the session "TICKET #n" and nests the pane

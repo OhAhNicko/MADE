@@ -1089,9 +1089,8 @@ pub async fn knowledge_append_gitignore(project_path: String) -> Result<Gitignor
 // Agent instructions in the repo
 // ---------------------------------------------------------------------------
 
-/// The files the three CLIs read for standing instructions. Nothing else is
-/// ever written to.
-pub const AGENT_INSTRUCTION_FILES: &[&str] = &["CLAUDE.md", "AGENTS.md", "GEMINI.md"];
+/// Codex and Antigravity share AGENTS.md. Claude reads CLAUDE.md.
+pub const AGENT_INSTRUCTION_FILES: &[&str] = &["CLAUDE.md", "AGENTS.md"];
 pub const AGENT_INSTRUCTIONS_BEGIN: &str = "<!-- made:nexusmind:begin -->";
 pub const AGENT_INSTRUCTIONS_END: &str = "<!-- made:nexusmind:end -->";
 
@@ -1100,7 +1099,7 @@ pub const AGENT_INSTRUCTIONS_END: &str = "<!-- made:nexusmind:end -->";
 /// Why it exists (2026-09-08): an agent moved the repo, changed the setup,
 /// and recorded none of it in NexusMind — the only nudge it ever saw was the
 /// MCP server's one-line instruction, which agents treat as optional. A
-/// CLAUDE.md / AGENTS.md / GEMINI.md section is what they actually follow.
+/// CLAUDE.md / AGENTS.md section is what they actually follow.
 /// It says WHEN to write and WHICH tool, and carries the one rule that keeps
 /// a direct file write importable.
 pub fn agent_instructions_block() -> String {
@@ -1363,7 +1362,7 @@ mod tests {
     /// (2026-09-08: agents never wrote memory on their own because nothing in
     /// the repo told them when to). Append-if-absent like the .gitignore line,
     /// marked so a second call is a no-op, only the files asked for, and only
-    /// the three files the CLIs actually read.
+    /// the instruction files MADE manages.
     #[tokio::test]
     async fn agent_instructions_append_is_idempotent_and_creates_only_requested_files() {
         let dir = crate::knowledge::testutil::TestDir::new();
@@ -1395,8 +1394,7 @@ mod tests {
         ] {
             assert!(claude.contains(needle), "block lacks {needle}");
         }
-        // Not asked for: not created. Asked for and missing: created with the block.
-        assert!(!dir.path().join("GEMINI.md").exists());
+        // A missing file requested explicitly is created with the block.
         let agents = std::fs::read_to_string(dir.path().join("AGENTS.md")).unwrap();
         assert!(agents.trim_start().starts_with(AGENT_INSTRUCTIONS_BEGIN));
 
@@ -1414,13 +1412,13 @@ mod tests {
         let by_name = |n: &str| status.iter().find(|f| f.name == n).expect(n);
         assert!(by_name("CLAUDE.md").exists && by_name("CLAUDE.md").present);
         assert!(by_name("AGENTS.md").present);
-        assert!(!by_name("GEMINI.md").exists && !by_name("GEMINI.md").present);
+        assert_eq!(status.len(), 2);
 
         assert!(
             knowledge_append_agent_instructions(path, vec!["README.md".into()])
                 .await
                 .is_err(),
-            "only the three instruction files are ever touched"
+            "only managed instruction files are ever touched"
         );
     }
 

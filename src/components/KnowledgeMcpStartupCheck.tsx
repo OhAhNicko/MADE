@@ -7,7 +7,7 @@ import { cliStatus } from "../lib/cli-availability";
 import { wslReady } from "../lib/wsl-cache";
 import { useOverlayToast } from "../lib/useOverlayToast";
 import { requestSettingsSection } from "../lib/settings-section";
-import { KNOWLEDGE_CLI_LABEL, type KnowledgeCli } from "../lib/knowledge/types";
+import { KNOWLEDGE_CLIS, KNOWLEDGE_CLI_LABEL, type KnowledgeCli } from "../lib/knowledge/types";
 import { KNOWLEDGE_MCP_SERVER_NAME, readKnowledgeMcpStatus } from "../lib/knowledge/mcp";
 import { usableKnowledgePath } from "../lib/knowledge/remote-mirror";
 
@@ -29,11 +29,8 @@ import { usableKnowledgePath } from "../lib/knowledge/remote-mirror";
  *    install what they already have is worse than staying silent.
  *
  * The read is scoped to the ACTIVE PROJECT, exactly as the Settings row is.
- * MADE registers at user scope, but a user who ran `mcp add` themselves may
- * well have landed at project scope — Gemini's own default — and a user-scope
- * read cannot see that. Omitting the path nagged those users at every launch to
- * install a server they already had, while Settings two clicks away said
- * "Connected (project)".
+ * Include manually configured project servers so an existing connection
+ * never triggers a reminder to install it again.
  */
 
 /** How long to wait for the active project's knowledge to finish attaching. */
@@ -82,7 +79,7 @@ function runCheck(): Promise<KnowledgeCli[] | null> {
     if (!projectPath) return null;
 
     const results = await Promise.all(
-      (["claude", "codex", "gemini"] as const).map(async (cli) => ({
+      KNOWLEDGE_CLIS.map(async (cli) => ({
         cli,
         installed: (await cliStatus(cli, backend)) === "present",
         status: await readKnowledgeMcpStatus(cli, backend, projectPath),

@@ -1,4 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
+import { AI_CLIS } from "./cli-catalog";
+import { create } from "zustand";
 import { useAppStore } from "../store";
 
 interface WslCliCache {
@@ -12,6 +14,10 @@ const CACHE_KEY = "made-wsl-cli-cache";
 const CACHE_TTL = 24 * 60 * 60 * 1000; // 24 hours
 
 let cache: WslCliCache | null = null;
+// Only offer the distro resolved for this run. A persisted CLI cache can
+// outlive a removed distro, a changed default or a different Linux user.
+export const useWslProjectLocation = create<{ distro: string; home: string } | null>(() => null);
+
 let resolving = false;
 /** One delayed re-resolve when startup resolution finds zero CLIs. */
 let retriedEmptyResolve = false;
@@ -78,7 +84,7 @@ export async function resolveWslCliPaths(): Promise<void> {
     let result: Record<string, string>;
     try {
       result = await invoke<Record<string, string>>("wsl_resolve_cli_env", {
-        cliNames: ["claude", "codex", "gemini"],
+        cliNames: AI_CLIS,
         distro: selectedDistro,
       });
       // Landing in a container utility distro is the failure case even when
@@ -98,7 +104,7 @@ export async function resolveWslCliPaths(): Promise<void> {
       if (!fallback) throw e;
       console.warn(`[wsl-cache] default distro failed (${String(e)}) — retrying in "${fallback}"`);
       result = await invoke<Record<string, string>>("wsl_resolve_cli_env", {
-        cliNames: ["claude", "codex", "gemini"],
+        cliNames: AI_CLIS,
         distro: fallback,
       });
     }
@@ -111,9 +117,13 @@ export async function resolveWslCliPaths(): Promise<void> {
     }
     const path = result["PATH"] || "";
     const distro = result["DISTRO"] || "";
+    const home = result["HOME"] || "";
+    useWslProjectLocation.setState(
+      distro && !isUtilityDistro(distro) && home.startsWith("/") ? { distro, home } : null,
+    );
     const resolvedPaths: Record<string, string> = {};
     for (const [key, value] of Object.entries(result)) {
-      if (key !== "PATH" && key !== "DISTRO" && value) {
+      if (key !== "PATH" && key !== "DISTRO" && key !== "HOME" && value) {
         resolvedPaths[key] = value;
       }
     }
@@ -173,5 +183,6 @@ export function getCachedDistro(): string | null {
  */
 export function clearWslCliCache(): void {
   cache = null;
+  useWslProjectLocation.setState(null);
   localStorage.removeItem(CACHE_KEY);
 }

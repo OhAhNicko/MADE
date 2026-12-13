@@ -15,14 +15,14 @@
  *
  *  Deliberately NOT `JiraCli` — that union is Atlassian-specific and the two
  *  features must be free to diverge. */
-export type KnowledgeCli = "claude" | "codex" | "gemini";
+export type KnowledgeCli = "claude" | "codex" | "agy";
 
-export const KNOWLEDGE_CLIS: readonly KnowledgeCli[] = ["claude", "codex", "gemini"];
+export const KNOWLEDGE_CLIS: readonly KnowledgeCli[] = ["claude", "codex", "agy"];
 
 export const KNOWLEDGE_CLI_LABEL: Record<KnowledgeCli, string> = {
   claude: "Claude",
   codex: "Codex",
-  gemini: "Gemini",
+  agy: "Antigravity",
 };
 
 /**
@@ -33,7 +33,7 @@ export const KNOWLEDGE_CLI_LABEL: Record<KnowledgeCli, string> = {
 export const AGENT_DOT_COLOR: Record<KnowledgeCli, string> = {
   claude: "#e87b35",
   codex: "#10b981",
-  gemini: "#a78bfa",
+  agy: "#a78bfa",
 };
 
 /**

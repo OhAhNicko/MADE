@@ -223,7 +223,7 @@ function executeOne(call: ToolCall): { ok: boolean; message: string } {
     case "add_terminal_pane": {
       if (!tab) return { ok: false, message: "No active tab." };
       const cli = (String(call.arguments.cli ?? "shell") as TerminalType);
-      const validCli: TerminalType[] = ["claude", "codex", "gemini", "shell"];
+      const validCli: TerminalType[] = ["claude", "codex", "agy", "shell"];
       const type = validCli.includes(cli) ? cli : "shell";
       const terminalId = generateTerminalId();
       store.addTerminal(terminalId, type, tab.workingDir, tab.serverId);
@@ -245,9 +245,9 @@ function executeOne(call: ToolCall): { ok: boolean; message: string } {
       let url = String(call.arguments.url ?? "").trim();
       if (!url) return { ok: false, message: "No URL given." };
       if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
-      // Reject single-label hosts ("gemini", "claude") — these crash the proxy
-      // and aren't real sites anyway. Whisper occasionally turns "gemini pane"
-      // into url=gemini; we want to fail cleanly, not open a broken iframe.
+      // Reject single-label hosts ("agy", "claude") — these crash the proxy
+      // and aren't real sites anyway. Whisper occasionally turns "agy pane"
+      // into url=agy; we want to fail cleanly, not open a broken iframe.
       try {
         const parsed = new URL(url);
         const host = parsed.hostname;

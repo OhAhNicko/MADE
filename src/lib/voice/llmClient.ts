@@ -54,8 +54,8 @@ Reply: {"calls":[{"name":"add_terminal_pane","arguments":{"cli":"claude"}},{"nam
 User: "spawn a cloud code pane"   (Whisper misheard "Claude" — still means Claude)
 Reply: {"calls":[{"name":"add_terminal_pane","arguments":{"cli":"claude"}},{"name":"say","arguments":{"message":"Opened a Claude pane."}}]}
 
-User: "open a Gemini pane"
-Reply: {"calls":[{"name":"add_terminal_pane","arguments":{"cli":"gemini"}},{"name":"say","arguments":{"message":"Opened a Gemini pane."}}]}
+User: "open an Antigravity pane"
+Reply: {"calls":[{"name":"add_terminal_pane","arguments":{"cli":"agy"}},{"name":"say","arguments":{"message":"Opened an Antigravity pane."}}]}
 
 User: "öppna en ny Claude-terminal"
 Reply: {"calls":[{"name":"add_terminal_pane","arguments":{"cli":"claude"}},{"name":"say","arguments":{"message":"Öppnade en ny Claude-terminal."}}]}
@@ -80,7 +80,7 @@ Rules:
 SPEECH-RECOGNITION DISAMBIGUATION (the user's audio was transcribed by Whisper, which mishears these often):
 - "cloud", "clod", "Claud", "claud", "klot", "klod", "kloud" → Claude (CLI). When the user says any of these in the context of code/terminal/pane/CLI, treat it as 'claude'.
 - "kodex", "codecs", "codeax" → Codex.
-- "Jeminai", "jemini", "jiminy" → Gemini.
+- "anti gravity", "antigravity CLI", "agy" → Antigravity (cli value "agy").
 - "izy dev", "easy dev", "easydev" → MADE (the app itself).
 - "pain", "pen" near "open"/"close"/"new" → pane.
 - "tab", "tabb", "flik" → tab.

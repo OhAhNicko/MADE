@@ -46,13 +46,13 @@ export function useClipboardImagePaste({
         // the text-paste path so the user isn't stuck.
         const filePath = await resolveImagePath(latestImage.winPath, "clipboard");
         if (filePath) {
-          // For CLI TUIs (Claude/Codex/Gemini) wrap in bracketed paste so the
+          // For CLI TUIs (Claude/Codex/Antigravity) wrap in bracketed paste so the
           // TUI renders [Image #N] cleanly without trailing whitespace where
           // the path would visually sit.
           const isCli =
             terminalType === "claude" ||
             terminalType === "codex" ||
-            terminalType === "gemini";
+            terminalType === "agy";
           if (isCli) {
             write("\x1b[200~" + filePath + "\x1b[201~");
           } else {
@@ -75,7 +75,7 @@ export function useClipboardImagePaste({
         // Delegate to xterm's paste() so multiline text is wrapped in
         // bracketed-paste escapes (\x1b[200~…\x1b[201~) when the underlying
         // app has enabled it. Prevents each \r in the paste from submitting
-        // as its own command in Claude/Codex/Gemini and modern bash/pwsh.
+        // as its own command in Claude/Codex/Antigravity and modern bash/pwsh.
         const term = terminalRef.current;
         if (term) term.paste(text);
         else write(text);

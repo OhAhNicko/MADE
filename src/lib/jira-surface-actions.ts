@@ -224,9 +224,7 @@ export function buildJiraTicketActions(
       // Forking replays the source transcript, so it needs the file to still
       // exist; an open pane always has one.
       const gone = !row.terminalId && missing.has(row.session.id);
-      // `--fork-session` is a Claude flag; Codex and Gemini have nothing
-      // equivalent, so the option is HIDDEN on their rows rather than shown
-      // greyed — it can never apply there, it isn't merely unavailable now.
+      // Only Claude supports MADE’s --fork-session launch flow.
       const cli = jiraCliOfSession(row.session.type);
       void chooseOption({
         title: "Create sub-ticket",

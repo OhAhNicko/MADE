@@ -2,9 +2,9 @@
  * Cap a CLI-supplied session title before it becomes a MADE session name.
  *
  * Claude's titles arrive pre-shortened — `resolveSessionName` runs a first
- * prompt through `slugify`, which keeps 4 words. Codex and Gemini have no such
+ * prompt through `slugify`, which keeps 4 words. Codex and Antigravity have no such
  * step: Codex hands back `threads.title` verbatim, which is the RAW first
- * message until the CLI gets around to summarising it, and Gemini's `summary`
+ * message until the CLI gets around to summarising it, and Antigravity's title
  * is whatever the model wrote. A pane that opened on a long prompt therefore
  * took a ~250-character name, which then ate the entire terminal header and was
  * written into the project-session registry that way.

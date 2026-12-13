@@ -1,8 +1,8 @@
 /**
  * Late-CLI guideline backfill.
  *
- * Guideline files are per-CLI (Claude reads CLAUDE.md, Codex AGENTS.md, Gemini
- * GEMINI.md). A project scaffolded for one CLI leaves the others blind when
+ * Claude reads CLAUDE.md. Codex and Antigravity read AGENTS.md.
+ * A project scaffolded for one CLI can leave the others blind when
  * they arrive later — so when a CLI pane spawns in a project that LACKS its
  * file but HAS another one, offer a one-click pointer file referencing the
  * existing canonical doc. Never writes silently (a surprise file in a repo is
@@ -18,17 +18,17 @@ import type { TerminalType } from "../types";
 const FILE_FOR_TYPE: Partial<Record<TerminalType, string>> = {
   claude: "CLAUDE.md",
   codex: "AGENTS.md",
-  gemini: "GEMINI.md",
+  agy: "AGENTS.md",
 };
 
 const CLI_LABEL: Partial<Record<TerminalType, string>> = {
   claude: "Claude Code",
   codex: "Codex",
-  gemini: "Gemini",
+  agy: "Antigravity",
 };
 
 /** Preferred reference target when several guideline files exist. */
-const CANONICAL_ORDER = ["AGENTS.md", "CLAUDE.md", "GEMINI.md"];
+const CANONICAL_ORDER = ["AGENTS.md", "CLAUDE.md"];
 
 /** `${serverId}|${dir}|${file}` already offered this app run (asked OR declined). */
 const offered = new Set<string>();

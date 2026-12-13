@@ -6,7 +6,7 @@
  * launch details are parked against the terminal id here, and the spawn picks
  * them up to build the claude args and name the session.
  *
- * Codex and Gemini panes park the same record but claim it later: neither CLI
+ * Codex and Antigravity panes park the same record but claim it later: neither CLI
  * accepts an id at launch, so their session is DETECTED by the pane and named
  * from `Workspace`'s `onSessionResumeId`. Either way the entry is consumed
  * exactly once, by whichever path learns the id first.
@@ -33,7 +33,7 @@ export interface ParkedTicket {
    *  launch flags the spawn is allowed to build. */
   cli?: JiraCli;
   /** Model for the pane, from the new-ticket dialog: a Claude `--model` alias,
-   *  or a literal `-m` slug for Codex/Gemini. */
+   *  or a model ID for Codex or Antigravity. */
   model?: string;
   /** Duplicate-as-fork: spawn with `--resume <source> --fork-session
    *  --session-id <new>` so the pane starts as an exact copy of the source

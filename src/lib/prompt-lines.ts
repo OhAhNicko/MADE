@@ -5,7 +5,7 @@
  * Both renderers need this and both used to carry their own copy. That is how
  * the native pane ended up with prompt navigation that could never fire: its
  * copy read OSC 133;A `promptLines`, which is permanently empty there (nothing
- * injects shell integration into a native pane, and Claude/Codex/Gemini emit no
+ * injects shell integration into a native pane, and Claude/Codex/Antigravity emit no
  * OSC 133 of their own), while the xterm copy had a working regex fallback. One
  * implementation, one behaviour.
  *
@@ -17,7 +17,7 @@ import type { TerminalType } from "../types";
 
 /** CLIs that render user messages with a chevron rather than a shell sigil. */
 function isAiCli(type: TerminalType | undefined): boolean {
-  return type === "claude" || type === "codex" || type === "gemini";
+  return type === "claude" || type === "codex" || type === "agy";
 }
 
 /**

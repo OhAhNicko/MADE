@@ -166,6 +166,7 @@ export default function KnowledgeAgentAccess({ rootDir, sequential }: Props) {
 
   const setUp = (cli: KnowledgeCli, fix: boolean) => {
     const status = statuses[cli];
+    if (status?.blockedReason) return;
     setBusyCli(cli);
     setSlow(false);
     setErrors((e) => ({ ...e, [cli]: undefined }));
@@ -235,7 +236,7 @@ export default function KnowledgeAgentAccess({ rootDir, sequential }: Props) {
             configured &&
             (status?.pathMatches === false ||
               (!!status?.name && status.name !== KNOWLEDGE_MCP_SERVER_NAME));
-          const actionable = !checking && (!configured || mismatch);
+          const actionable = !checking && !status?.blockedReason && (!configured || mismatch);
           const held = busyHeld.has(cli) || busyCli !== null;
           const isOwnOp = busyCli === cli;
           const error = errors[cli];
@@ -253,7 +254,7 @@ export default function KnowledgeAgentAccess({ rootDir, sequential }: Props) {
                   The 7px dot is an impossible hover target, so the tooltip
                   sits on a padded invisible wrapper. */}
               <span
-                data-tooltip={checking ? "Checking…" : label}
+                data-tooltip={checking ? "Checking…" : status?.blockedReason ?? label}
                 style={{
                   display: "inline-flex",
                   alignItems: "center",
@@ -317,6 +318,9 @@ export default function KnowledgeAgentAccess({ rootDir, sequential }: Props) {
                   {KNOWLEDGE_CLI_PRODUCT_NAME[cli]} is taking a while to answer — still running.
                   Don&apos;t start another.
                 </div>
+              )}
+              {mismatch && status?.blockedReason && (
+                <div style={subLineStyle}>{status.blockedReason}</div>
               )}
               {justChanged[cli] && configured && !mismatch && (
                 <div style={subLineStyle}>Takes effect in new panes.</div>

@@ -5,8 +5,8 @@ const RESUME_PATTERNS: Partial<Record<TerminalType, RegExp>> = {
   claude:
     /claude\s+--resume\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i,
   codex: /codex resume\s+(\S+)/i,
-  gemini:
-    /gemini\s+--resume\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i,
+  agy:
+    /agy\s+(?:--conversation|--resume|-r)\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i,
 };
 
 /** Whether a terminal type supports session resume. */
@@ -39,8 +39,9 @@ export function getResumeFlag(
   switch (type) {
     case "codex":
       return `resume ${id}`; // codex uses a subcommand: `codex resume <id>`
+    case "agy":
+      return "--conversation " + id;
     case "claude":
-    case "gemini":
     default:
       return `--resume ${id}`;
   }

@@ -133,6 +133,7 @@ export default function KnowledgeMcpRow({ cli, backend, projectPath, Row }: Prop
    * wrong thing to do.
    */
   const run = async (kind: "install" | "remove" | "update") => {
+    if (status?.blockedReason) return;
     setBusy(kind);
     setError(null);
     setSlow(false);
@@ -148,7 +149,7 @@ export default function KnowledgeMcpRow({ cli, backend, projectPath, Row }: Prop
         // install on top of a remove that was provably still running.
         //
         // The remove targets the entry DETECTION found, not the one MADE would
-        // have written: a Gemini entry added by hand sits at project scope, and a
+        // have written: a manual entry may sit at project scope, and a
         // path-mismatched entry may carry any name. Removing at the assumed
         // name/scope deleted nothing and reported success. The install that
         // follows on the update path deliberately does NOT take these — it
@@ -189,7 +190,7 @@ export default function KnowledgeMcpRow({ cli, backend, projectPath, Row }: Prop
   /** Held by an operation on EITHER surface — this row's or the sidebar's. */
   const held = !!busy || crossBusy;
 
-  const description = slow
+  const description = status?.blockedReason ?? (slow
     ? // Says what is happening and what NOT to do. Starting a second one is the
       // failure this row exists to prevent, so the copy has to head it off.
       `${KNOWLEDGE_CLI_PRODUCT_NAME[cli]} is taking a while to answer — still running, check back in a moment. Don't start another.`
@@ -201,7 +202,7 @@ export default function KnowledgeMcpRow({ cli, backend, projectPath, Row }: Prop
           }${adapter ? ` — this one is at ${adapter}` : ""}.`
         : justChanged && configured
           ? "Takes effect in new panes."
-          : undefined;
+          : undefined);
 
   const control = (
     <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
@@ -241,7 +242,7 @@ export default function KnowledgeMcpRow({ cli, backend, projectPath, Row }: Prop
         {status === null ? "Checking…" : label}
       </span>
 
-      {mismatch && (
+      {mismatch && !status?.blockedReason && (
         <button
           onClick={() => void run("update")}
           disabled={held}
@@ -269,7 +270,7 @@ export default function KnowledgeMcpRow({ cli, backend, projectPath, Row }: Prop
         </button>
       )}
 
-      {configured && !mismatch && (
+      {configured && !mismatch && !status?.blockedReason && (
         <button
           onClick={() => void run("remove")}
           disabled={held}

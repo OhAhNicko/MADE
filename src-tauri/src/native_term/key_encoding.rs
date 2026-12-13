@@ -122,7 +122,7 @@ pub fn vk_to_key_action(
         }
         // NOTE: Shift+Enter is deliberately NOT special-cased here. It sends a
         // bare CR like any other terminal, because this table is shared by
-        // EVERY native pane (shell, codex, gemini, Claude's non-fullscreen
+        // EVERY native pane (shell, codex, agy, Claude's non-fullscreen
         // mode) and those must keep stock behaviour. The Claude-fullscreen
         // "Shift+Enter inserts a newline" binding lives in win32.rs's
         // WM_KEYDOWN arm, gated on the pane opting in.
@@ -248,7 +248,7 @@ mod key_encoding_tests {
 
     /// Shift+Enter must stay a BARE CR in this shared table. The Claude
     /// fullscreen "insert a newline" behaviour (ESC CR) is applied in win32.rs
-    /// and gated per-pane, so shell / codex / gemini / Claude-normal panes keep
+    /// and gated per-pane, so shell / codex / agy / Claude-normal panes keep
     /// stock terminal behaviour.
     #[test]
     fn shift_enter_stays_bare_cr_here() {

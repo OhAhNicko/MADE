@@ -17,6 +17,9 @@ function canonicalPath(p: string): string {
 }
 
 export interface SessionSlice {
+  /** Migration-only metadata. These sessions cannot be launched. */
+  retiredSessions?: Record<string, unknown[]>;
+  antigravityProbed?: boolean;
   projectSessions: Record<string, ProjectSession[]>;
 
   registerProjectSession: (projectPath: string, session: ProjectSession) => void;
@@ -182,7 +185,7 @@ export const createSessionSlice: StateCreator<
    *
    * Deliberately conservative:
    *  - only `type === "claude"` — `liveIds` comes from Claude's transcript dir,
-   *    so codex/gemini rows are not evidence-of-absence, they are out of scope;
+   *    so codex/agy rows are not evidence-of-absence, they are out of scope;
    *  - only entries older than `minAgeMs`, because a session that was just
    *    created has no transcript yet and is not dead, merely young;
    *  - callers must pass a POSITIVE read (a non-empty `liveIds`). An empty list

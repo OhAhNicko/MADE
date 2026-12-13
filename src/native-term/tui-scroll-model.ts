@@ -155,7 +155,7 @@ export function encodeSgrWheel(notches: number, col: number, row: number): strin
 //
 // The bar was Claude-only because three of the four things it does were sourced
 // from Claude's UI: its Ctrl+End `scroll:bottom` binding, its "Jump to bottom"
-// affordance, and its sticky prompt row. Screenshots of Codex and Gemini
+// affordance, and its sticky prompt row. Other full-screen CLIs
 // scrolled up (2026-08-03) confirmed neither renders ANY of them — row 0 is
 // ordinary transcript, and nothing marks "you are scrolled up".
 //
@@ -196,7 +196,7 @@ export function tuiScrollProfile(type: TerminalType): TuiScrollProfile {
         scrollbar: true,
       };
     case "codex":
-    case "gemini":
+    case "agy":
       return { toBottom: null, atBottomMarker: null, position: null, scrollbar: true };
     default:
       // Shell TUIs (vim, htop, less) occupy the alternate screen too, but they

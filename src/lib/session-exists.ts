@@ -42,7 +42,7 @@ export async function sessionStillExists(
   if (!sessionId) return true;
   if (backend === "ssh" || serverId) return true; // no remote transcript check
 
-  // Codex and Gemini keep sessions outside `~/.claude/projects`, so they get
+  // Codex and Antigravity keep sessions outside `~/.claude/projects`, so they get
   // their own check rather than the transcript-file one below. This used to
   // return true for both unconditionally, which meant MADE happily spawned
   // `codex resume <id>` for a thread that had been deleted and the pane came up
@@ -55,7 +55,7 @@ export async function sessionStillExists(
   // stayed in the layout and was resumed on every launch. Failing that test is
   // treated as "gone" so the pane starts fresh, which is how already-poisoned
   // layouts heal themselves.
-  if (terminalType === "codex" || terminalType === "gemini") {
+  if (terminalType === "codex" || terminalType === "agy") {
     try {
       let check: SessionFileCheck;
       if (backend === "native") {

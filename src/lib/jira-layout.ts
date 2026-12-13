@@ -55,7 +55,7 @@ export function buildJiraTermLeaf(
   sessionResumeId?: string,
   /** Which CLI carries this ticket. Persisted in the layout, so a restored
    *  session respawns the same CLI rather than silently reverting to Claude. */
-  terminalType: "claude" | "codex" | "gemini" = "claude",
+  terminalType: "claude" | "codex" | "agy" = "claude",
   /** Real spawn folder (CLI group) when it differs from the tab's workingDir.
    *  Persisted so respawn resumes where the transcript actually lives. */
   cwd?: string,

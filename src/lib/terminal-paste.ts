@@ -20,7 +20,7 @@ export function pasteTextToTerminal(terminalId: string, text: string): boolean {
 
   const term = useAppStore.getState().terminals[terminalId];
   const isCli =
-    term?.type === "claude" || term?.type === "codex" || term?.type === "gemini";
+    term?.type === "claude" || term?.type === "codex" || term?.type === "agy";
 
   if (isCli) {
     writeFn("\x1b[200~" + text + "\x1b[201~");

@@ -15,7 +15,7 @@
 //! come back as `isError: false` results carrying the data needed to retry.
 //! `isError: true` is reserved for "this did not happen and cannot right now".
 //!
-//! **Tool names use underscores.** Codex and Gemini both reject dots in tool
+//! **Tool names use underscores.** Codex and Antigravity both reject dots in tool
 //! names, so `knowledge_search` rather than the spec's dotted spelling — a
 //! documented deviation, because a name two of the three CLIs refuse to load is
 //! not a name.
@@ -56,7 +56,7 @@ fn service_down() -> String {
 }
 
 const INSTRUCTIONS: &str = "Shared project memory for this workspace, kept by MADE and visible to \
-     Claude Code, Codex and Gemini alike. Read it before asking the user to re-explain the \
+     Claude Code, Codex and Antigravity alike. Read it before asking the user to re-explain the \
      project: knowledge_get_context and the knowledge://project/* resources carry the current \
      state, architecture, decisions, learnings and open tasks. Write back what a later session \
      would need — decisions, learnings, state changes, handoffs. Updates are revisioned: pass the \
@@ -1214,7 +1214,7 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for tool in TOOLS {
             assert!(seen.insert(tool.name), "duplicate tool {}", tool.name);
-            // Codex and Gemini both refuse dotted names — this is why the whole
+            // Codex and Antigravity both refuse dotted names — this is why the whole
             // surface uses underscores.
             assert!(!tool.name.contains('.'), "{} has a dot", tool.name);
             assert!(tool.name.starts_with("knowledge_"), "{}", tool.name);

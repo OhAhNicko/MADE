@@ -36,7 +36,7 @@
  * ABSOLUTE, so it cannot drift the way undoing our own notch count would, and it
  * re-zeroes the estimate as a side effect.
  *
- * CODEX AND GEMINI (2026-08-03) have none of Claude's affordances: no
+ * CODEX AND ANTIGRAVITY (2026-08-03) have none of Claude's affordances: no
  * `scroll:bottom` binding, no "Jump to bottom" marker, no sticky prompt row —
  * confirmed from screenshots of both scrolled up. They are still worth a bar,
  * because the two things that matter most are CLI-agnostic:
@@ -93,7 +93,7 @@ import { findPromptLines } from "../lib/prompt-lines";
  * predicate so extending it never turns the Claude-only scrollbar on elsewhere.
  */
 function promptJumpEnabledFor(type: TerminalType): boolean {
-  return type === "claude" || type === "codex" || type === "gemini";
+  return type === "claude" || type === "codex" || type === "agy";
 }
 
 interface TuiScrollbarProps {
@@ -146,7 +146,7 @@ export default function TuiScrollbar({
 }: TuiScrollbarProps) {
   // What this CLI can tell us about its own scroll position. Claude's entry
   // reproduces the constants this component used to reference directly, so
-  // enabling the bar for Codex/Gemini cannot change Claude's behaviour.
+  // enabling the bar for Codex/Antigravity cannot change Claude's behaviour.
   const profile = tuiScrollProfile(terminalType);
   const enabled = profile.scrollbar;
   const promptJump = promptJumpEnabledFor(terminalType);
@@ -239,7 +239,7 @@ export default function TuiScrollbar({
       const screen = lines.join("\n");
       const unchanged = lastScreenRef.current === screen;
       lastScreenRef.current = screen;
-      // Claude proves the bottom with a marker; Codex/Gemini prove it by having
+      // Claude proves the bottom with a marker; Codex/Antigravity prove it by having
       // been scrolled DOWN with nothing moving — see isAtBottom.
       const atBottomNow = isAtBottom({
         marker: profileRef.current.atBottomMarker,
@@ -388,7 +388,7 @@ export default function TuiScrollbar({
    * The "which message am I in" marker, read off the screen.
    *
    * Claude pins a sticky copy of the current message to row 0, so that row IS
-   * the marker and nothing beats it. Codex and Gemini have no such row — their
+   * the marker and nothing beats it. Codex and Antigravity have no such row — their
    * row 0 is ordinary transcript that changes on every notch, which would end a
    * jump after one step. For those, the marker is the topmost visible USER
    * PROMPT line instead: it survives scrolling within one message and changes
@@ -417,7 +417,7 @@ export default function TuiScrollbar({
    * Return to the live bottom.
    *
    * Claude has an ABSOLUTE binding (Ctrl+End = its own `scroll:bottom`), which
-   * cannot drift the way undoing our own notch count would. Codex and Gemini
+   * cannot drift the way undoing our own notch count would. Codex and Antigravity
    * have no such command, so the bottom is reached the only way that is proven
    * to move them at all: the same wheel bytes the bar already scrolls with,
    * repeated until the screen stops changing.

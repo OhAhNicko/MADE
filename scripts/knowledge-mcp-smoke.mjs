@@ -243,7 +243,7 @@ function respond(msg) {
  * ------------------------------------------------------------------------ */
 
 function startClient(adapter, endpointFile, projectDir) {
-  const child = spawn(adapter, ["--agent", "claude"], {
+  const child = spawn(adapter, ["--agent", "agy"], {
     // Deliberately a SUBDIRECTORY of the project: the adapter has to walk up to
     // the `.project-memory` marker, which is the real shape of a CLI started
     // somewhere inside a repo.
@@ -415,7 +415,7 @@ async function main() {
       name: "knowledge_search",
       arguments: {
         query: "state",
-        agentKind: "gemini",
+        agentKind: "claude",
         paneId: "term-somebody-else",
         sessionId: "borrowed",
       },
@@ -432,7 +432,7 @@ async function main() {
       );
     }
     check(
-      state.hello?.agent === "claude",
+      state.hello?.agent === "agy",
       "the handshake carries the --agent kind, not the model's claim",
       state.hello?.agent,
     );
@@ -595,7 +595,7 @@ async function main() {
       `all 3 in-flight calls recover across the restart (got ${recovered.length})`,
     );
     check(
-      restarted.state.hello?.agent === "claude" && restarted.state.hello?.paneId === "term-smoke-1",
+      restarted.state.hello?.agent === "agy" && restarted.state.hello?.paneId === "term-smoke-1",
       "the reconnect re-handshakes with the same trusted identity",
       restarted.state.hello,
     );

@@ -493,7 +493,7 @@ pub fn native_term_set_prompt_nav(id: u32, enabled: bool) -> Result<(), String> 
 }
 
 /// Opt a pane into MADE claiming the message-navigation keys. JS enables it for
-/// every CLI whose transcript can be walked (Claude, Codex, Gemini).
+/// every CLI whose transcript can be walked (Claude, Codex, Antigravity).
 #[tauri::command]
 pub fn native_term_set_prompt_jump(id: u32, enabled: bool) -> Result<(), String> {
     registry::with_window(id, |w| w.set_prompt_jump(enabled))

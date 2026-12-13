@@ -34,7 +34,7 @@ pub const PANE_ENV: &str = "MADE_PANE_ID";
 
 /// The CLI names `--agent` accepts. Anything else becomes `unknown`, which the
 /// service still serves — it just cannot colour the attribution dot.
-pub const AGENT_KINDS: &[&str] = &["claude", "codex", "gemini"];
+pub const AGENT_KINDS: &[&str] = &["claude", "codex", "agy"];
 pub const AGENT_UNKNOWN: &str = "unknown";
 
 /// Identity-shaped keys removed from every tool argument object.
@@ -114,7 +114,7 @@ mod tests {
     fn only_the_three_known_clis_are_agent_kinds() {
         assert_eq!(normalize_agent("claude"), "claude");
         assert_eq!(normalize_agent("  CODEX "), "codex");
-        assert_eq!(normalize_agent("Gemini"), "gemini");
+        assert_eq!(normalize_agent("AGY"), "agy");
         // An unrecognised value must not be echoed back as if it were real —
         // "unknown" is a state the service and the UI both handle.
         assert_eq!(normalize_agent("user"), AGENT_UNKNOWN);

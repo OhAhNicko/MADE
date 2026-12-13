@@ -39,9 +39,7 @@ const SKIP = "[MADE] keychain-unlock skipped";
  * "token" server with no stored token got the preamble but no watcher).
  *
  * Claude panes only: the keychain item being unlocked is Claude Code's login
- * credential. Codex and gemini keep theirs in plain files (~/.codex/auth.json,
- * ~/.gemini/oauth_creds.json) that read fine over SSH, and shell/dev-server
- * panes don't sign in to anything — prompting there is pure noise. The cost is
+ * credential. Other agents handle their own sign-in. This leaves
  * one edge case: `claude` typed manually into a remote shell pane no longer
  * gets a pre-unlocked keychain (the key icon on the server row still covers it).
  */

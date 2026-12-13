@@ -4,7 +4,7 @@ import { isoWeekKey } from "../lib/iso-week";
 export interface AiTimeBurst {
   week: string;           // ISO week key, e.g. "2026-W12"
   project: string;        // Normalized path (forward slashes)
-  cli: "claude" | "codex" | "gemini";
+  cli: "claude" | "codex" | "agy" | "retired";
   durationMs: number;
   endedAt: number;        // Timestamp
 }

@@ -37,7 +37,7 @@ export const VOICE_TOOLS: ToolDef[] = [
       properties: {
         cli: {
           type: "string",
-          enum: ["claude", "codex", "gemini", "shell"],
+          enum: ["claude", "codex", "agy", "shell"],
           description: "Which CLI to launch in the new pane. Defaults to 'shell' if unspecified.",
         },
       },

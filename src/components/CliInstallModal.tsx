@@ -10,14 +10,12 @@ import {
 import {
   AI_CLI_LABEL,
   backendLabel,
-  cliStatus,
-  invalidateCliStatus,
 } from "../lib/cli-availability";
 import {
   EXIT_CANCELLED,
   cancelCliInstall,
   installCommands,
-  refreshAfterInstall,
+  refreshCliStatus,
   startCliInstall,
 } from "../lib/cli-install";
 import { CliCommandRow } from "./CliMissingCard";
@@ -53,9 +51,7 @@ export default function CliInstallModal() {
   const [lines, setLines] = useState<string[]>([]);
   const [elapsed, setElapsed] = useState(0);
   const [exitCode, setExitCode] = useState<number | null>(null);
-  /** Set when the install worked but the CLI still is not resolvable — the
-   *  native-Windows PATH case, which needs a restart, not a retry. */
-  const [needsRestart, setNeedsRestart] = useState(false);
+  const [unverified, setUnverified] = useState(false);
 
   const installIdRef = useRef<number | null>(null);
   const logRef = useRef<HTMLDivElement>(null);
@@ -80,7 +76,7 @@ export default function CliInstallModal() {
     setLines([]);
     setElapsed(0);
     setExitCode(null);
-    setNeedsRestart(false);
+    setUnverified(false);
   }, []);
 
   useEffect(() => {
@@ -92,7 +88,7 @@ export default function CliInstallModal() {
       setLines([]);
       setElapsed(0);
       setExitCode(null);
-      setNeedsRestart(false);
+      setUnverified(false);
       setReq(detail);
     };
     window.addEventListener(CLI_INSTALL_EVENT, onRequest);
@@ -122,7 +118,7 @@ export default function CliInstallModal() {
     setPhase("running");
     setLines([]);
     setExitCode(null);
-    setNeedsRestart(false);
+    setUnverified(false);
     try {
       const { id } = await startCliInstall({
         cli: req.cli,
@@ -140,17 +136,12 @@ export default function CliInstallModal() {
             setPhase("failed");
             return;
           }
-          // Exit 0 is the installer's opinion. Whether the CLI can now be
-          // FOUND is a separate question, and on native Windows the honest
-          // answer is "not until MADE restarts": the installer updates the
-          // user's PATH in the registry, but this process inherited its
-          // environment at launch.
+          // A successful installer can still leave the CLI unavailable.
           void (async () => {
-            await refreshAfterInstall(req.cli, req.backend, server);
-            invalidateCliStatus(req.cli, req.backend, server);
-            const status = await cliStatus(req.cli, req.backend, server);
+            const status = await refreshCliStatus(req.cli, req.backend, server);
             if (runRef.current !== run) return;
-            setNeedsRestart(status !== "present");
+            req.onChecked?.(status);
+            setUnverified(status !== "present");
             setPhase("done");
           })();
         },
@@ -218,7 +209,7 @@ export default function CliInstallModal() {
           <div style={{ display: "flex", alignItems: "baseline", gap: 10 }}>
             <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 14px)", fontWeight: 600, flex: 1 }}>
               {phase === "done"
-                ? `${label} installed`
+                ? unverified ? "Installation unverified" : `${label} installed`
                 : phase === "failed"
                   ? cancelled
                     ? "Install stopped"
@@ -247,14 +238,14 @@ export default function CliInstallModal() {
             }}
           >
             {phase === "done"
-              ? needsRestart
-                ? `Installed on ${where}. Restart MADE so it picks up the new PATH.`
+              ? unverified
+                ? `Couldn’t verify ${label} on ${where}. Check the installer output and try again.`
                 : `Ready on ${where}.`
               : phase === "failed"
                 ? cancelled
                   ? `Nothing was changed on ${where} by MADE after the stop.`
                   : `The installer exited ${exitCode}. Run the command yourself to see more.`
-                : `Runs on ${where}. Nothing else on that machine is touched.`}
+                : `Runs the official installer on ${where}. It may update your shell profile.`}
           </div>
 
           <div style={{ marginTop: 12 }}>
@@ -324,7 +315,7 @@ export default function CliInstallModal() {
               Try again
             </button>
           )}
-          {phase === "done" && req.onLaunch && !needsRestart && (
+          {phase === "done" && req.onLaunch && !unverified && (
             <button onClick={launch} style={primaryButton}>
               {req.launchLabel ?? "Launch"}
             </button>

@@ -381,7 +381,7 @@ struct ChildState {
     /// Pane opts into Claude's readline key translations (Ctrl+Backspace,
     /// Ctrl+Left/Right, Ctrl+Z) and Shift+Enter-as-newline. Pushed from JS,
     /// which enables it only for Claude — its input layer carries readline
-    /// tokens, and shell / Codex / Gemini must keep stock behaviour.
+    /// tokens, and shell / Codex / Antigravity must keep stock behaviour.
     prompt_nav: bool,
     /// Pane opts into MADE claiming the message-navigation keys: Ctrl+Up /
     /// Ctrl+Down, and PgUp / PgDn while a fullscreen TUI is up. Pushed from JS,
@@ -2680,14 +2680,14 @@ unsafe extern "system" fn wnd_proc(
             if modes.clicks_enabled && !shift {
                 // Velocity ramp for a TUI that owns the wheel. Previously this
                 // path forwarded one event per physical notch, so a fullscreen
-                // pane — Claude's alt mode, Codex, Gemini — crawled while
+                // pane — Claude's alt mode, Codex, Antigravity — crawled while
                 // MADE's own scrollback flew. The ramp was skipped here to
                 // avoid stacking with Claude's `wheelScrollAcceleration`.
                 //
                 // GENTLER constants than the scrollback curve for exactly that
                 // reason (user decision 2026-08-03): where Claude also ramps,
                 // the product of the two still has to land somewhere usable,
-                // and Codex/Gemini — which ramp not at all — get a real speed-up
+                // and Codex/Antigravity — which ramp not at all — get a real speed-up
                 // regardless. Slow scrolling is untouched: one notch after a
                 // pause forwards exactly one notch.
                 //
@@ -3009,7 +3009,7 @@ unsafe extern "system" fn wnd_proc(
             // plain backspace).
             //
             // Gated on the same per-pane opt-in as Shift+Enter, so shell,
-            // Codex, Gemini and Claude's non-fullscreen mode keep stock
+            // Codex, Antigravity and Claude's non-fullscreen mode keep stock
             // behaviour.
             if ctrl
                 && !shift
@@ -3051,7 +3051,7 @@ unsafe extern "system" fn wnd_proc(
             // Shift+Enter inserts a newline instead of submitting, but ONLY in
             // an opted-in fullscreen pane. Claude's `/terminal-setup` binds
             // Shift+Enter to ESC CR for the terminals it can configure; every
-            // other pane here (shell, codex, gemini, Claude's non-fullscreen
+            // other pane here (shell, codex, agy, Claude's non-fullscreen
             // mode) keeps stock behaviour, where Shift+Enter is a bare CR.
             if shift
                 && !ctrl
@@ -3922,7 +3922,7 @@ fn vk_to_ui_shortcut(
             0xDD => return Some(("]", "BracketRight")),// Ctrl+Shift+] → focus next pane
             0x31 => return Some(("!", "Digit1")),      // Ctrl+Shift+1 → Claude pane (h-split)
             0x32 => return Some(("@", "Digit2")),      // Ctrl+Shift+2 → Codex pane (h-split)
-            0x33 => return Some(("#", "Digit3")),      // Ctrl+Shift+3 → Gemini pane (h-split)
+            0x33 => return Some(("#", "Digit3")),      // Ctrl+Shift+3 → Antigravity pane (h-split)
             0x09 => return Some(("Tab", "Tab")),       // Ctrl+Shift+Tab → prev tab
             _ => {}
         }
@@ -3940,7 +3940,7 @@ fn vk_to_ui_shortcut(
             0xBC => return Some((",", "Comma")),  // Ctrl+, → settings panel
             0x31 => return Some(("1", "Digit1")), // Ctrl+1 → new Claude pane
             0x32 => return Some(("2", "Digit2")), // Ctrl+2 → new Codex pane
-            0x33 => return Some(("3", "Digit3")), // Ctrl+3 → new Gemini pane
+            0x33 => return Some(("3", "Digit3")), // Ctrl+3 → new Antigravity pane
             0x09 => return Some(("Tab", "Tab")),  // Ctrl+Tab → next tab
             // S6 font-zoom: App.tsx turns Ctrl+= / Ctrl+- into made:font-zoom.
             0xBB => return Some(("=", "Equal")),  // Ctrl+= → zoom in

@@ -1,5 +1,5 @@
 /**
- * Terminal activity tracker for AI terminals (claude, codex, gemini).
+ * Terminal activity tracker for AI terminals (claude, codex, agy).
  *
  * Detection strategy: **sustained output with high data rate**, plus a
  * mode-dependent extension that keeps the badge lit through the quiet
@@ -24,7 +24,7 @@
 import type { TerminalType } from "../types";
 import { cleanOutput } from "./pty-text";
 
-const AI_TYPES: ReadonlySet<TerminalType> = new Set(["claude", "codex", "gemini"]);
+const AI_TYPES: ReadonlySet<TerminalType> = new Set(["claude", "codex", "agy"]);
 
 export type AiActivityDetectionMode = "hysteresis" | "markers";
 
@@ -139,7 +139,7 @@ const WORKING_MARKERS: Partial<Record<TerminalType, RegExp[]>> = {
     /·\s*[↓↑]\s*[\d.,]+k?\s*tokens/i,
   ],
   codex: [/esc to interrupt/i],
-  gemini: [/esc to cancel/i],
+  agy: [/esc to cancel/i],
 };
 
 export function recordTerminalWrite(terminalId: string): void {

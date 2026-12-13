@@ -27,29 +27,16 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { useAppStore } from "../store";
-import type { RemoteServer, TerminalBackend, TerminalType } from "../types";
+import type { RemoteServer, TerminalBackend } from "../types";
 import { getCachedCliPath, getCachedDistro, wslReady } from "./wsl-cache";
 import { getCachedWindowsCliPath, windowsReady } from "./windows-cli-cache";
 import { getCachedNativeCliPath, nativeReady } from "./macos-cli-cache";
 import { ensureRemoteCliShells, pickExecShell } from "./remote-cli-shells";
+import type { AiCli } from "./cli-catalog";
 
-/** The CLIs MADE can launch a pane with — and therefore install. */
-export type AiCli = "claude" | "codex" | "gemini";
-
-export const AI_CLIS: readonly AiCli[] = ["claude", "codex", "gemini"];
-
-export const AI_CLI_LABEL: Record<AiCli, string> = {
-  claude: "Claude Code",
-  codex: "Codex CLI",
-  gemini: "Gemini CLI",
-};
+export { AI_CLIS, AI_CLI_LABEL, isAiCli, type AiCli } from "./cli-catalog";
 
 export type CliStatus = "present" | "missing" | "unknown";
-
-/** Narrow a pane's type. Shell and dev-server panes are never gated. */
-export function isAiCli(type: TerminalType | string | undefined): type is AiCli {
-  return type === "claude" || type === "codex" || type === "gemini";
-}
 
 /**
  * The arguments identifying "which machine" — shared by the probe and the
@@ -158,7 +145,9 @@ export function peekCliStatusSync(
   const known = resolved.get(keyOf(cli, backend, server));
   if (known) return known;
   if (backend === "ssh") {
-    const info = server?.detectedCliShells;
+    // The install dialog can still hold the server from before a re-probe.
+    // Prefer the latest probe so a successful SSH install enables Launch.
+    const info = (serverById(server?.id) ?? server)?.detectedCliShells;
     if (!info) return null;
     return pickExecShell(info, cli) ? "present" : "missing";
   }
@@ -225,11 +214,11 @@ export function cliStatus(
       // "unknown" is deliberately NOT cached: it means we failed to ask, and
       // the next caller deserves a fresh attempt rather than an inherited
       // shrug.
-      if (status !== "unknown") resolved.set(key, status);
+      if (status !== "unknown" && inflight.get(key) === p) resolved.set(key, status);
       return status;
     })
     .finally(() => {
-      inflight.delete(key);
+      if (inflight.get(key) === p) inflight.delete(key);
     });
   inflight.set(key, p);
   return p;
@@ -255,8 +244,11 @@ export function invalidateCliStatus(
   server?: RemoteServer | null,
 ): void {
   if (!cli || !backend) {
+    inflight.clear();
     resolved.clear();
     return;
   }
-  resolved.delete(keyOf(cli, backend, server));
+  const key = keyOf(cli, backend, server);
+  inflight.delete(key);
+  resolved.delete(key);
 }

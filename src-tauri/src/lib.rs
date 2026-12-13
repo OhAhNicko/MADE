@@ -1,3 +1,4 @@
+mod agy_sessions;
 mod browser_view;
 mod cli_install;
 mod composer_chat;
@@ -1821,6 +1822,7 @@ async fn ssh_write_file(
     path: String,
     content: String,
     identity_file: Option<String>,
+    preserve_existing: Option<bool>,
 ) -> Result<(), String> {
     use std::io::Write;
     use std::process::Stdio;
@@ -1834,7 +1836,10 @@ async fn ssh_write_file(
     cmd.arg(&user_host);
     // cat > <path> reads raw bytes from stdin until EOF — the remote shell never
     // interprets the content itself, only the path is shell-escaped.
-    cmd.arg(format!("cat > {}", shell_escape(&path)));
+    // Redirecting empty input in append mode creates a missing AGENTS.md
+    // without truncating instructions already present in an existing folder.
+    let redirect = if preserve_existing == Some(true) && content.is_empty() { ">>" } else { ">" };
+    cmd.arg(format!("cat {redirect} {}", shell_escape(&path)));
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::piped());
@@ -2059,7 +2064,6 @@ fn image_mime_for(path: &str) -> Option<&'static str> {
 enum ScaffoldRole {
     Claude,
     Agents,
-    Gemini,
     Custom,
 }
 
@@ -2103,9 +2107,8 @@ async fn create_project(
 
     let project_path = std::path::Path::new(&project_dir);
 
-    let has_agents_with_source = scaffolds
-        .iter()
-        .any(|s| matches!(s.role, ScaffoldRole::Agents) && s.source.as_deref().map(|p| !p.is_empty()).unwrap_or(false));
+    let use_pointers = single_source_pointers
+        && scaffolds.iter().any(|s| matches!(s.role, ScaffoldRole::Agents));
 
     for scaffold in &scaffolds {
         if !is_safe_filename(&scaffold.filename) {
@@ -2113,17 +2116,7 @@ async fn create_project(
         }
         let dest = project_path.join(&scaffold.filename);
 
-        let is_agent = matches!(
-            scaffold.role,
-            ScaffoldRole::Claude | ScaffoldRole::Agents | ScaffoldRole::Gemini
-        );
-
-        // Pointer mode: write a stub for non-AGENTS agent files when AGENTS.md is canonical.
-        if single_source_pointers
-            && is_agent
-            && !matches!(scaffold.role, ScaffoldRole::Agents)
-            && has_agents_with_source
-        {
+        if use_pointers && matches!(scaffold.role, ScaffoldRole::Claude) {
             std::fs::write(&dest, pointer_stub(&scaffold.filename))
                 .map_err(|e| format!("Failed to write pointer file {}: {}", scaffold.filename, e))?;
             continue;
@@ -2135,6 +2128,10 @@ async fn create_project(
                 std::fs::copy(src, &dest)
                     .map_err(|e| format!("Failed to copy {}: {}", scaffold.filename, e))?;
             }
+            _ if use_pointers && matches!(scaffold.role, ScaffoldRole::Agents) => {
+                std::fs::OpenOptions::new().create(true).append(true).open(&dest)
+                    .map_err(|e| format!("Failed to create {}: {}", scaffold.filename, e))?;
+            }
             _ => {
                 std::fs::write(&dest, "")
                     .map_err(|e| format!("Failed to create {}: {}", scaffold.filename, e))?;
@@ -2142,6 +2139,29 @@ async fn create_project(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn pointer_project_without_agents_template() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("made-scaffold-{}", uuid::Uuid::new_v4()));
+    let agents = dir.join("AGENTS.md");
+    let specs = || vec![
+        ScaffoldSpec { filename: "CLAUDE.md".into(), role: ScaffoldRole::Claude, source: Some("unused.md".into()) },
+        ScaffoldSpec { filename: "AGENTS.md".into(), role: ScaffoldRole::Agents, source: None },
+    ];
+    let path = dir.to_string_lossy().into_owned();
+    create_project(path.clone(), specs(), true).await.unwrap();
+    assert_eq!(fs::read_to_string(&agents).unwrap(), "");
+    assert_eq!(fs::read_to_string(dir.join("CLAUDE.md")).unwrap(), pointer_stub("CLAUDE.md"));
+    fs::write(&agents, "Keep these instructions").unwrap();
+    create_project(path, specs(), true).await.unwrap();
+    assert_eq!(fs::read_to_string(&agents).unwrap(), "Keep these instructions");
+    for spec in specs() {
+        fs::remove_file(dir.join(spec.filename)).unwrap();
+    }
+    fs::remove_dir(dir).unwrap();
 }
 
 #[derive(Serialize)]
@@ -5031,11 +5051,16 @@ async fn wsl_resolve_cli_env(cli_names: Vec<String>, distro: Option<String>) -> 
     // Using sed directly in pipeline avoids the subshell PATH problem.
     script_parts.push("env | sed -n 's/^PATH=/PATH=/p'".to_string());
     script_parts.push("echo \"DISTRO=$WSL_DISTRO_NAME\"".to_string());
+    script_parts.push("echo \"HOME=$HOME\"".to_string());
 
     // Run each `which` as a direct command, separated by delimiters
     for name in &cli_names {
         script_parts.push(format!("echo \"{delim}{name}\""));
-        script_parts.push(format!("which {} 2>/dev/null || true", name));
+        if name == "agy" {
+            script_parts.push(cli_install::AGY_UNIX_PROBE.to_owned());
+        } else {
+            script_parts.push(format!("which {} 2>/dev/null || true", name));
+        }
     }
 
     let script = script_parts.join("; ");
@@ -5056,7 +5081,7 @@ async fn wsl_resolve_cli_env(cli_names: Vec<String>, distro: Option<String>) -> 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut result = std::collections::BTreeMap::new();
 
-    // Parse key=value lines (PATH, DISTRO)
+    // Parse key=value lines (PATH, DISTRO, HOME)
     // Then parse delimited which output
     let mut current_cli: Option<String> = None;
     let mut resolved_any_cli = false;
@@ -5675,155 +5700,6 @@ fn rollout_line_has_cwd(first_line: &str, project_path: &str) -> bool {
     line.contains(&format!("\"cwd\":\"{}\"", p)) || line.contains(&format!("\"cwd\": \"{}\"", p))
 }
 
-// ── Gemini session files ──────────────────────────────────────────────────
-//
-// Gemini keeps chats at `~/.gemini/tmp/<project-dir>/chats/*.json`, where
-// `<project-dir>` is derived from the project's BASENAME — so `~/a/web` and
-// `~/b/web` land in the same or adjacent directories and cannot be told apart
-// by path alone.
-//
-// The answer is to stop asking the directory. For a pane that has locked a
-// session, the session ID is the authority: find the file that CONTAINS it and
-// the directory layout stops mattering. Only the two cwd-scoped questions —
-// "which sessions belong to this project" and "which is newest here" — still
-// consult directory names, and those prefer an exact match before the
-// `<basename>-…` prefix form.
-
-/// Candidate `~/.gemini/tmp/<dir>` directories for a project, EXACT basename
-/// match first, then the `<basename>-…` suffixed forms.
-fn gemini_project_dirs(home: &str, project_path: &str) -> Vec<std::path::PathBuf> {
-    let tmp_dir = std::path::Path::new(home).join(".gemini").join("tmp");
-    let basename = project_path
-        .replace('\\', "/")
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .to_lowercase();
-    let mut exact = Vec::new();
-    let mut prefixed = Vec::new();
-    let Ok(entries) = std::fs::read_dir(&tmp_dir) else { return exact };
-    for e in entries.filter_map(|e| e.ok()) {
-        let name = e.file_name().to_string_lossy().to_lowercase();
-        if basename.is_empty() {
-            prefixed.push(e.path());
-        } else if name == basename {
-            exact.push(e.path());
-        } else if name.starts_with(&format!("{}-", basename)) {
-            prefixed.push(e.path());
-        }
-    }
-    exact.extend(prefixed);
-    exact
-}
-
-/// `<dir>/chats/*.json` under each of `dirs`, newest first.
-fn gemini_chat_files(dirs: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
-    let mut files: Vec<(std::path::PathBuf, std::time::SystemTime)> = Vec::new();
-    for d in dirs {
-        let chats = d.join("chats");
-        let Ok(entries) = std::fs::read_dir(&chats) else { continue };
-        for entry in entries.filter_map(|e| e.ok()) {
-            let path = entry.path();
-            if path.extension().map_or(false, |ext| ext == "json") {
-                if let Ok(m) = entry.metadata() {
-                    if let Ok(t) = m.modified() { files.push((path, t)); }
-                }
-            }
-        }
-    }
-    files.sort_by(|a, b| b.1.cmp(&a.1));
-    files.into_iter().map(|(p, _)| p).collect()
-}
-
-/// The chat file whose `sessionId` is `session_id`, searched across EVERY
-/// project directory.
-///
-/// Deliberately not scoped to the project: the id is unique and is the thing we
-/// are sure of, whereas the directory is exactly what we cannot trust. This is
-/// what the WSL backend has always done (`grep -rl "$SID"`); the native and
-/// Windows ports dropped it and read whichever chat file was touched last on
-/// the machine, so every Gemini pane on those backends showed the same — often
-/// wrong — session.
-fn find_gemini_chat_by_id(home: &str, session_id: &str) -> Option<std::path::PathBuf> {
-    // Resolved paths are cached: the context poll asks every 5 seconds per
-    // Gemini pane, and the search below reads whole conversation files until it
-    // finds a match. The WSL script has always cached this for the same reason
-    // (`/tmp/made-sessionpath-$SID`); this is the in-process equivalent.
-    //
-    // A session id names one file forever, so the only staleness worth handling
-    // is deletion — hence the `exists()` re-check before trusting a hit.
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, std::path::PathBuf>>,
-    > = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
-    if let Ok(map) = cache.lock() {
-        if let Some(hit) = map.get(session_id) {
-            if hit.exists() { return Some(hit.clone()); }
-        }
-    }
-
-    let tmp_dir = std::path::Path::new(home).join(".gemini").join("tmp");
-    let all: Vec<std::path::PathBuf> = std::fs::read_dir(&tmp_dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .collect();
-    for path in gemini_chat_files(&all) {
-        let Ok(content) = std::fs::read_to_string(&path) else { continue };
-        // Cheap reject before parsing — these files hold whole conversations.
-        if !content.contains(session_id) { continue; }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) else { continue };
-        if v.get("sessionId").and_then(|s| s.as_str()) == Some(session_id) {
-            if let Ok(mut map) = cache.lock() {
-                map.insert(session_id.to_string(), path.clone());
-            }
-            return Some(path);
-        }
-    }
-    // Deliberately NOT cached as a miss: a pane locks its session id moments
-    // before Gemini writes the file, so "not found" is routinely temporary.
-    None
-}
-
-/// This project's Gemini chats as a `SessionIndexEntry[]` JSON array.
-///
-/// `firstPrompt` is left empty on purpose. The only fields this codebase has
-/// ever confirmed in a Gemini chat file are `sessionId`, `summary`, and
-/// `messages[].{model,tokens}` — there is no verified user-text field, and
-/// guessing one would put fabricated names in the picker. `summary` plus the
-/// modified time is what can be stated truthfully.
-fn gemini_sessions_list(home: &str, project_path: &str) -> Result<String, String> {
-    let dirs = gemini_project_dirs(home, project_path);
-    let mut items: Vec<serde_json::Value> = Vec::new();
-    for path in gemini_chat_files(&dirs).into_iter().take(30) {
-        let Ok(content) = std::fs::read_to_string(&path) else { continue };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) else { continue };
-        let Some(sid) = v.get("sessionId").and_then(|s| s.as_str()) else { continue };
-        let mtime = iso8601_utc(file_mtime_ms(&path));
-        let summary: String = v
-            .get("summary")
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .chars()
-            .take(100)
-            .collect();
-        items.push(serde_json::json!({
-            "sessionId": sid,
-            "summary": summary,
-            "customTitle": "",
-            "firstPrompt": "",
-            "messageCount": 0,
-            "created": mtime,
-            "modified": mtime,
-            "gitBranch": "",
-            "isSidechain": false,
-        }));
-    }
-    serde_json::to_string(&items).map_err(|e| e.to_string())
-}
-
 /// Find the most recent Codex session ID for a given project.
 /// Codex ≥0.113 stores sessions in ~/.codex/state_5.sqlite `threads` table.
 /// Falls back to JSONL file scanning for older versions.
@@ -5906,57 +5782,6 @@ async fn get_codex_session_id(
     Ok(None)
 }
 
-/// Find the most recent Gemini session ID for a given project.
-/// Gemini stores sessions at ~/.gemini/tmp/<project_name>/chats/session-<ts>-<partial_uuid>.json
-/// where <project_name> is the lowercased directory basename (with optional -N suffix for collisions).
-/// The JSON is pretty-printed; "sessionId" is on line 2.
-#[tauri::command]
-async fn get_gemini_session_id(project_path: String, exclude_ids: Vec<String>, distro: Option<String>) -> Result<Option<String>, String> {
-    // Extract the basename of the project path and lowercase it to match Gemini's folder naming.
-    let basename = project_path
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .to_lowercase();
-
-    // Search matching project folders (exact + suffixed variants like "project-1", "project-2").
-    // Falls back to all projects if basename is empty.
-    let script = if basename.is_empty() {
-        "ls -1t ~/.gemini/tmp/*/chats/*.json 2>/dev/null | head -20 | xargs grep -h sessionId 2>/dev/null | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'".to_string()
-    } else {
-        format!(
-            "ls -1t ~/.gemini/tmp/{{{},{}-[0-9]*}}/chats/*.json 2>/dev/null | head -20 | xargs grep -h sessionId 2>/dev/null | grep -oE '[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}'",
-            basename, basename
-        )
-    };
-
-    let output = wsl_command_in(distro.as_deref())
-        .args(["--", "bash", "-lic", &script])
-        .output()
-        .map_err(|e| format!("Failed to query Gemini sessions: {}", e))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if stdout.is_empty() {
-        return Ok(None);
-    }
-
-    let is_valid_uuid = |s: &str| -> bool {
-        s.len() == 36
-            && s.split('-').count() == 5
-            && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
-    };
-
-    for line in stdout.lines() {
-        let id = line.trim();
-        if is_valid_uuid(id) && !exclude_ids.iter().any(|ex| ex == id) {
-            return Ok(Some(id.to_string()));
-        }
-    }
-
-    Ok(None)
-}
-
 /// Resolve CLI paths on native Windows using `where.exe`.
 /// Returns a BTreeMap<String, String> with cli_name → resolved_path entries.
 #[tauri::command]
@@ -5965,7 +5790,11 @@ async fn windows_resolve_cli_env(cli_names: Vec<String>) -> Result<std::collecti
 
     for name in &cli_names {
         // where.exe finds executables on the Windows PATH
-        let output = Command::new("where.exe")
+        let mut probe = hidden_command("where.exe");
+        if name == "agy" {
+            cli_install::include_agy_dir(&mut probe, true);
+        }
+        let output = probe
             .arg(name)
             .output()
             .map_err(|e| format!("Failed to run where.exe for {}: {}", name, e))?;
@@ -6148,97 +5977,100 @@ async fn get_codex_session_id_windows(
     Ok(None)
 }
 
-/// Find the most recent Gemini session ID on native Windows.
-/// Gemini stores sessions at %USERPROFILE%\.gemini\tmp\<project>\chats\session-*.json
-#[tauri::command]
-async fn get_gemini_session_id_windows(project_path: String, exclude_ids: Vec<String>) -> Result<Option<String>, String> {
-    let home = std::env::var("USERPROFILE").map_err(|_| "USERPROFILE not set".to_string())?;
-    let tmp_dir = std::path::Path::new(&home).join(".gemini").join("tmp");
-
-    if !tmp_dir.exists() {
-        return Ok(None);
+// Quota data is account-level. Never infer a five-hour window from its
+// position: a weekly-only account can use the first slot.
+fn quota_used(window: &serde_json::Value, field: &str, now: u64) -> Option<f64> {
+    if window["resets_at"].as_u64().is_some_and(|reset| reset <= now) {
+        return None;
     }
+    window[field].as_f64().filter(|n| n.is_finite()).map(|n| n.clamp(0.0, 100.0))
+}
 
-    // Extract the basename and lowercase it to match Gemini's folder naming
-    let basename = project_path
-        .trim_end_matches('\\')
-        .trim_end_matches('/')
-        .rsplit(|c| c == '/' || c == '\\')
-        .next()
-        .unwrap_or("")
-        .to_lowercase();
+fn quota_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
 
-    let is_valid_uuid = |s: &str| -> bool {
-        s.len() == 36
-            && s.split('-').count() == 5
-            && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
-    };
+// Pack optional account percentages in the existing statusline field so
+// the pipe-delimited cost, effort and free-form title fields keep their indices.
+fn claude_usage_field(status: &serde_json::Value, now: u64) -> String {
+    let limits = &status["rate_limits"];
+    [
+        status["context_window"]["used_percentage"].as_f64(),
+        quota_used(&limits["five_hour"], "used_percentage", now),
+        quota_used(&limits["seven_day"], "used_percentage", now),
+    ].map(|value| value.map(|v| v.to_string()).unwrap_or_default()).join(":")
+}
 
-    // Find session JSON files only in matching project subdirs (exact + suffixed)
-    let mut files: Vec<(std::path::PathBuf, std::time::SystemTime)> = Vec::new();
-    if let Ok(projects) = std::fs::read_dir(&tmp_dir) {
-        for proj in projects.filter_map(|e| e.ok()) {
-            // Filter by project name — match exact basename or basename-N variants
-            if !basename.is_empty() {
-                let dir_name = proj.file_name().to_string_lossy().to_lowercase();
-                if dir_name != basename && !dir_name.starts_with(&format!("{}-", basename)) {
-                    continue;
-                }
-            }
-            let chats_dir = proj.path().join("chats");
-            if chats_dir.is_dir() {
-                if let Ok(entries) = std::fs::read_dir(&chats_dir) {
-                    for entry in entries.filter_map(|e| e.ok()) {
-                        let path = entry.path();
-                        if path.extension().map_or(false, |ext| ext == "json") {
-                            if let Ok(meta) = entry.metadata() {
-                                if let Ok(mtime) = meta.modified() {
-                                    files.push((path, mtime));
-                                }
-                            }
-                        }
-                    }
-                }
+fn codex_quota_snapshot(line: &str, now: u64) -> Option<(String, String)> {
+    if !line.contains("\"rate_limits\"") || !line.contains("\"used_percent\"") {
+        return None;
+    }
+    let event: serde_json::Value = serde_json::from_str(line).ok()?;
+    let payload = &event["payload"];
+    let limits = &payload["rate_limits"];
+    if event["type"] != "event_msg" || payload["type"] != "token_count"
+        || limits["limit_id"].as_str().unwrap_or("codex") != "codex" {
+        return None;
+    }
+    let mut result = (String::new(), String::new());
+    let mut recognized = false;
+    for window in [&limits["primary"], &limits["secondary"]] {
+        let target = match window["window_minutes"].as_u64() {
+            Some(285..=315) => &mut result.0,
+            Some(9576..=10584) => &mut result.1,
+            _ => continue,
+        };
+        recognized = true;
+        if let Some(value) = quota_used(window, "used_percent", now) {
+            *target = format!("{value:.2}");
+        }
+    }
+    recognized.then_some(result)
+}
+
+fn codex_account_usage(dir: &std::path::Path) -> (String, String) {
+    let now = quota_now();
+    let mut files = Vec::new();
+    walk_jsonl(dir, &mut files);
+    files.sort_by_key(|(_, time)| std::cmp::Reverse(*time));
+    for (path, _) in files.iter().take(15) {
+        if let Ok(data) = std::fs::read_to_string(path) {
+            if let Some(snapshot) = data.lines().rev().find_map(|line| codex_quota_snapshot(line, now)) {
+                return snapshot;
             }
         }
     }
-    files.sort_by(|a, b| b.1.cmp(&a.1));
+    Default::default()
+}
 
-    // Read sessionId from each file (line 2 in pretty-printed JSON)
-    for (path, _) in files.iter().take(20) {
-        if let Ok(content) = std::fs::read_to_string(path) {
-            // Search for sessionId in the content
-            if let Some(idx) = content.find("\"sessionId\"") {
-                let after = &content[idx..];
-                // Extract UUID after the colon
-                let uuid_re_like = |s: &str| -> Option<String> {
-                    // Find first UUID-like pattern
-                    let chars: Vec<char> = s.chars().collect();
-                    let mut i = 0;
-                    while i < chars.len() {
-                        if chars[i] == '"' {
-                            let start = i + 1;
-                            if let Some(end_pos) = s[start..].find('"') {
-                                let candidate = &s[start..start + end_pos];
-                                if is_valid_uuid(candidate) {
-                                    return Some(candidate.to_string());
-                                }
-                            }
-                        }
-                        i += 1;
-                    }
-                    None
-                };
-                if let Some(id) = uuid_re_like(after) {
-                    if !exclude_ids.iter().any(|ex| *ex == id) {
-                        return Ok(Some(id));
-                    }
-                }
-            }
-        }
+#[cfg(test)]
+mod quota_tests {
+    use super::*;
+
+    #[test]
+    fn codex_supports_a_single_weekly_limit_and_reordered_windows() {
+        let event = |limits: serde_json::Value| serde_json::json!({
+            "type":"event_msg", "payload":{"type":"token_count", "rate_limits":limits}
+        }).to_string();
+        let weekly = serde_json::json!({"used_percent":13.6, "window_minutes":10080});
+        let short = serde_json::json!({"used_percent":0, "window_minutes":300, "resets_at":120});
+        assert_eq!(codex_quota_snapshot(&event(serde_json::json!({"primary":weekly})), 100),
+            Some(("".into(), "13.60".into())));
+        let both = event(serde_json::json!({"primary":weekly, "secondary":short}));
+        assert_eq!(codex_quota_snapshot(&both, 100), Some(("0.00".into(), "13.60".into())));
+        assert_eq!(codex_quota_snapshot(&both, 120), Some(("".into(), "13.60".into())));
+        assert_eq!(codex_quota_snapshot(&event(serde_json::json!({"limit_id":"other","primary":short})), 100), None);
     }
 
-    Ok(None)
+    #[test]
+    fn claude_windows_are_optional_and_expire_independently() {
+        let status = serde_json::json!({"context_window":{"used_percentage":42}, "rate_limits":{
+            "five_hour":{"used_percentage":17.4,"resets_at":100},
+            "seven_day":{"used_percentage":95}}});
+        assert_eq!(claude_usage_field(&status, 99), "42:17.4:95");
+        assert_eq!(claude_usage_field(&status, 100), "42::95");
+        assert_eq!(claude_usage_field(&serde_json::json!({}), 100), "::");
+    }
 }
 
 /// Read context info from CLI session files on native Windows.
@@ -6261,7 +6093,7 @@ async fn read_session_context_windows(
             let sl_path = std::path::Path::new(&home).join(".made").join("claude-statusline.json");
             let mut sl_window: Option<u64> = None;
             let mut sl_model: Option<String> = None;
-            let mut sl_used_pct: Option<u64> = None;
+            let mut used_pct_str = String::new();
             let mut sl_cost: Option<f64> = None;
             let mut sl_duration: Option<u64> = None;
             let mut sl_version: Option<String> = None;
@@ -6270,7 +6102,7 @@ async fn read_session_context_windows(
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
                     sl_window = v.pointer("/context_window/context_window_size").and_then(|v| v.as_u64());
                     sl_model = v.pointer("/model/display_name").and_then(|v| v.as_str()).map(|s| s.to_string());
-                    sl_used_pct = v.pointer("/context_window/used_percentage").and_then(|v| v.as_u64());
+                    used_pct_str = claude_usage_field(&v, quota_now());
                     sl_cost = v.pointer("/cost/total_cost_usd").and_then(|v| v.as_f64());
                     sl_duration = v.pointer("/cost/total_duration_ms").and_then(|v| v.as_u64());
                     sl_version = v.pointer("/version").and_then(|v| v.as_str()).map(|s| s.to_string());
@@ -6284,7 +6116,6 @@ async fn read_session_context_windows(
                 }
             }
 
-            let used_pct_str = sl_used_pct.map(|v| v.to_string()).unwrap_or_default();
             let ver_str = sl_version.unwrap_or_default();
 
             // Read effortLevel from ~/.claude/settings.json
@@ -6528,43 +6359,7 @@ async fn read_session_context_windows(
             };
 
             // Rate limits: account-level — search all sessions (newest first)
-            let mut rl5h: Option<f64> = None;
-            let mut rlweek: Option<f64> = None;
-            {
-                // Collect all session files sorted by mtime (newest first)
-                let mut all_files: Vec<(std::path::PathBuf, std::time::SystemTime)> = Vec::new();
-                fn walk_rl(dir: &std::path::Path, files: &mut Vec<(std::path::PathBuf, std::time::SystemTime)>) {
-                    if let Ok(entries) = std::fs::read_dir(dir) {
-                        for entry in entries.filter_map(|e| e.ok()) {
-                            let path = entry.path();
-                            if path.is_dir() { walk_rl(&path, files); }
-                            else if path.extension().map_or(false, |ext| ext == "jsonl") {
-                                if let Ok(m) = entry.metadata() {
-                                    if let Ok(t) = m.modified() { files.push((path, t)); }
-                                }
-                            }
-                        }
-                    }
-                }
-                walk_rl(&sessions_dir, &mut all_files);
-                all_files.sort_by(|a, b| b.1.cmp(&a.1));
-                for (rf, _) in all_files.iter().take(15) {
-                    if let Ok(rc) = std::fs::read_to_string(rf) {
-                        for line in rc.lines().rev() {
-                            if !line.contains("\"rate_limits\"") || line.contains("\"rate_limits\":null") { continue; }
-                            if !line.contains("\"used_percent\"") { continue; }
-                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                                rl5h = v.pointer("/payload/rate_limits/primary/used_percent").and_then(|v| v.as_f64());
-                                rlweek = v.pointer("/payload/rate_limits/secondary/used_percent").and_then(|v| v.as_f64());
-                                break;
-                            }
-                        }
-                    }
-                    if rl5h.is_some() { break; }
-                }
-            }
-            let rl5h_str = rl5h.map(|v| format!("{:.2}", v)).unwrap_or_default();
-            let rlweek_str = rlweek.map(|v| format!("{:.2}", v)).unwrap_or_default();
+            let (rl5h_str, rlweek_str) = codex_account_usage(&sessions_dir);
 
             // Read session title from SQLite
             let mut title = String::new();
@@ -6582,57 +6377,6 @@ async fn read_session_context_windows(
             }
 
             Ok(format!("{}|{}|{}|{}|{}|{}|{}|{}", used_val, window_val, model, rl5h_str, rlweek_str, effort, collab_mode, title))
-        },
-        "gemini" => {
-            let tmp_dir = std::path::Path::new(&home).join(".gemini").join("tmp");
-            if !tmp_dir.exists() {
-                return Ok(String::new());
-            }
-
-            // The session ID is the authority when the pane has one: find the
-            // chat file that CONTAINS it, wherever Gemini filed it. This branch
-            // used to ignore `session_id` outright and read whichever chat file
-            // on the machine was touched last, so every Gemini pane displayed
-            // the same — usually wrong — session. Only `__latest__` still asks
-            // the directory, and then only THIS project's.
-            let f = if is_latest {
-                match gemini_chat_files(&gemini_project_dirs(&home, &project_path)).into_iter().next() {
-                    Some(p) => p,
-                    None => return Ok(String::new()),
-                }
-            } else {
-                match find_gemini_chat_by_id(&home, &session_id) {
-                    Some(p) => p,
-                    None => return Ok(String::new()),
-                }
-            };
-
-            let content = std::fs::read_to_string(&f).map_err(|e| e.to_string())?;
-            let v: serde_json::Value = serde_json::from_str(&content).map_err(|e| e.to_string())?;
-
-            // Last message input tokens
-            let inp = v.pointer("/messages")
-                .and_then(|m| m.as_array())
-                .map(|msgs| msgs.iter().rev().find_map(|m| m.pointer("/tokens/input").and_then(|v| v.as_u64())).unwrap_or(0))
-                .unwrap_or(0);
-            if inp == 0 { return Ok(String::new()); }
-
-            // Last model
-            let model = v.pointer("/messages")
-                .and_then(|m| m.as_array())
-                .map(|msgs| msgs.iter().rev().find_map(|m| m.get("model").and_then(|v| v.as_str())).unwrap_or(""))
-                .unwrap_or("");
-
-            // Summary
-            let summary = v.get("summary").and_then(|v| v.as_str()).unwrap_or("");
-
-            // Last thinking tokens
-            let thoughts = v.pointer("/messages")
-                .and_then(|m| m.as_array())
-                .map(|msgs| msgs.iter().rev().find_map(|m| m.pointer("/tokens/thoughts").and_then(|v| v.as_u64())).unwrap_or(0))
-                .unwrap_or(0);
-
-            Ok(format!("{}|1000000|{}||{}|{}|", inp, model, summary, thoughts))
         },
         _ => Ok(String::new()),
     }
@@ -7193,7 +6937,10 @@ sl_session_id=""
 if [ -f "$SL" ]; then
   sl_window=$(jq -r '.context_window.context_window_size // empty' "$SL" 2>/dev/null)
   sl_model=$(jq -r '.model.display_name // empty' "$SL" 2>/dev/null)
-  sl_used_pct=$(jq -r '.context_window.used_percentage // empty' "$SL" 2>/dev/null)
+  sl_used_pct=$(jq -r '
+    def used: if (.resets_at // (now+1)) > now then (.used_percentage // "") else "" end;
+    [.context_window.used_percentage // "", (.rate_limits.five_hour | used),
+     (.rate_limits.seven_day | used)] | join(":")' "$SL" 2>/dev/null)
   sl_cost=$(jq -r '.cost.total_cost_usd // empty' "$SL" 2>/dev/null)
   sl_duration=$(jq -r '.cost.total_duration_ms // empty' "$SL" 2>/dev/null)
   sl_version=$(jq -r '.version // empty' "$SL" 2>/dev/null)
@@ -7361,147 +7108,28 @@ fi
 [ -z "$used" ] && used=0
 [ -z "$window" ] && exit 0
 
-# Rate limits: account-level — always search all sessions (newest file first)
-rl_line=""
+# Read the newest matching account bucket. A weekly-only account may
+# report that window as primary. Keep both windows from a single snapshot.
+rl_pair=""
 for rf in $(find ~/.codex/sessions/ -name '*.jsonl' -type f 2>/dev/null | xargs ls -1t 2>/dev/null | head -15); do
-  rl_line=$(_rev "$rf" 2>/dev/null | grep '"rate_limits"' | grep -v '"rate_limits":null' | grep -m1 '"used_percent"')
-  [ -n "$rl_line" ] && break
+  rl_pair=$(_rev "$rf" 2>/dev/null | grep '"rate_limits"' | grep '"used_percent"' | jq -Rr --unbuffered '
+    fromjson? | select(.type == "event_msg" and .payload.type == "token_count")
+    | .payload.rate_limits | select((.limit_id // "codex") == "codex")
+    | [.primary, .secondary] | map(select(.window_minutes | type == "number"))
+    | def window($lo; $hi): map(select(.window_minutes >= $lo and .window_minutes <= $hi)) | first;
+      def used: if (.resets_at // (now+1)) > now then (.used_percent // "") else "" end;
+      [window(285;315), window(9576;10584)]
+    | select(any(. != null)) | map(used) | join("|")' 2>/dev/null | head -n1)
+  [ -n "$rl_pair" ] && break
 done
-rl5h=""
-rlweek=""
-if [ -n "$rl_line" ]; then
-  rl5h=$(echo "$rl_line" | jq -r '.payload.rate_limits.primary.used_percent // empty' 2>/dev/null)
-  rlweek=$(echo "$rl_line" | jq -r '.payload.rate_limits.secondary.used_percent // empty' 2>/dev/null)
-fi
+[ -n "$rl_pair" ] || rl_pair="|"
 # Read session title from SQLite
 title=""
 if [ "$SID" != "__latest__" ]; then
   db="$HOME/.codex/state_5.sqlite"
   [ -f "$db" ] && title=$(python3 -c "import sqlite3,sys;c=sqlite3.connect(sys.argv[1]);r=c.execute('SELECT title FROM threads WHERE id=?',(sys.argv[2],)).fetchone();print(r[0] if r else '')" "$db" "$SID" 2>/dev/null)
 fi
-echo "$used|$window|$model|$rl5h|$rlweek|$effort|$collab_mode|$title"
-"#,
-            session_id = session_id,
-            project_dir = shell_escape(project_path)
-        ),
-        "gemini" => format!(
-            r#"
-command -v jq >/dev/null 2>&1 || exit 0
-
-# --- Gemini quota (requests per day) via cached API call ---
-gemini_quota_used() {{
-  local model_name="$1"
-  local QC="/tmp/made-gemini-quota.json"
-  command -v curl >/dev/null 2>&1 || return
-  # Refresh cache if stale (> 60 seconds)
-  local now=$(date +%s)
-  # GNU spells this `stat -c %Y`, macOS/BSD `stat -f %m` — try both, or the
-  # cache always reads as stale on a Mac and re-curls on every render.
-  local mtime=$(stat -c %Y "$QC" 2>/dev/null || stat -f %m "$QC" 2>/dev/null || echo 0)
-  if [ ! -f "$QC" ] || [ $(( now - mtime )) -gt 60 ]; then
-    local CREDS="$HOME/.gemini/oauth_creds.json"
-    [ ! -f "$CREDS" ] && return
-    local TOKEN=$(jq -r '.access_token // empty' "$CREDS" 2>/dev/null)
-    [ -z "$TOKEN" ] && return
-    local resp
-    resp=$(curl -s -m 5 -X POST \
-      'https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota' \
-      -H "Authorization: Bearer $TOKEN" \
-      -H "Content-Type: application/json" \
-      -d '{{}}' 2>/dev/null)
-    # If token expired (401), refresh it
-    if echo "$resp" | jq -e '.error.code == 401' >/dev/null 2>&1; then
-      local REFRESH=$(jq -r '.refresh_token // empty' "$CREDS" 2>/dev/null)
-      if [ -n "$REFRESH" ]; then
-        TOKEN=$(curl -s -m 5 -X POST 'https://oauth2.googleapis.com/token' \
-          -d "client_id=681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com" \
-          -d "client_secret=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" \
-          -d "refresh_token=$REFRESH" \
-          -d "grant_type=refresh_token" 2>/dev/null | jq -r '.access_token // empty')
-        [ -z "$TOKEN" ] && return
-        resp=$(curl -s -m 5 -X POST \
-          'https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota' \
-          -H "Authorization: Bearer $TOKEN" \
-          -H "Content-Type: application/json" \
-          -d '{{}}' 2>/dev/null)
-      fi
-    fi
-    if echo "$resp" | jq -e '.buckets' >/dev/null 2>&1; then
-      echo "$resp" > "$QC"
-    fi
-  fi
-  # Read cached quota — match model by prefix (strip -preview, -001)
-  [ ! -f "$QC" ] && return
-  local base=$(echo "$model_name" | sed 's/-preview$//' | sed 's/-[0-9]*$//')
-  # Try exact prefix match, then progressively shorter prefixes
-  local frac=""
-  frac=$(jq -r --arg m "$base" '[.buckets[] | select(.modelId == $m) | .remainingFraction] | first // empty' "$QC" 2>/dev/null)
-  if [ -z "$frac" ]; then
-    frac=$(jq -r --arg m "$base" '[.buckets[] | select(.modelId | startswith($m)) | .remainingFraction] | first // empty' "$QC" 2>/dev/null)
-  fi
-  if [ -n "$frac" ] && [ "$frac" != "null" ]; then
-    echo "$frac" | awk '{{printf "%.2f", (1-$1)*100}}'
-  fi
-}}
-
-SID='{session_id}'
-PROJDIR={project_dir}
-if [ "$SID" = "__latest__" ]; then
-  # New pane — get model from most recent session, used=0 (100% remaining).
-  # Scoped to THIS project's chat directories. Gemini keys them by the
-  # project BASENAME, either exactly or as "<basename>-…", so both forms are
-  # searched; an unscoped `ls -1t ~/.gemini/tmp/*/chats/*.json` reported
-  # whatever Gemini chat was touched last anywhere on the machine.
-  BASE=$(basename "$PROJDIR" | tr '[:upper:]' '[:lower:]')
-  f=$(ls -1t ~/.gemini/tmp/"$BASE"/chats/*.json ~/.gemini/tmp/"$BASE"-*/chats/*.json 2>/dev/null | head -1)
-  model=""
-  if [ -n "$f" ]; then
-    model=$(jq -r '[.messages[] | select(.model) | .model] | last // empty' "$f" 2>/dev/null)
-  fi
-  rpd=""
-  reset_time=""
-  [ -n "$model" ] && rpd=$(gemini_quota_used "$model")
-  QC="/tmp/made-gemini-quota.json"
-  if [ -f "$QC" ] && [ -n "$model" ]; then
-    base=$(echo "$model" | sed 's/-preview$//' | sed 's/-[0-9]*$//')
-    reset_time=$(jq -r --arg m "$base" '[.buckets[] | select(.modelId == $m or (.modelId | startswith($m))) | .resetTime] | first // empty' "$QC" 2>/dev/null)
-  fi
-  echo "0|1000000|$model|$rpd|||$reset_time"
-  exit 0
-fi
-CACHE="/tmp/made-sessionpath-$SID"
-if [ -f "$CACHE" ]; then
-  f=$(cat "$CACHE")
-  [ ! -f "$f" ] && rm -f "$CACHE" && f=""
-fi
-if [ -z "$f" ]; then
-  f=$(grep -rl "$SID" ~/.gemini/tmp/*/chats/*.json 2>/dev/null | head -1)
-  [ -n "$f" ] && echo "$f" > "$CACHE"
-fi
-[ -z "$f" ] && exit 0
-inp=$(jq '[.messages[] | select(.tokens) | .tokens.input] | last // 0' "$f" 2>/dev/null)
-[ -z "$inp" ] || [ "$inp" = "null" ] || [ "$inp" = "0" ] && exit 0
-model=$(jq -r '[.messages[] | select(.model) | .model] | last // empty' "$f" 2>/dev/null)
-case "$model" in
-  gemini-2.5-pro*)   window=1000000 ;;
-  gemini-2.5-flash*) window=1000000 ;;
-  gemini-3-pro*)     window=1000000 ;;
-  gemini-3-flash*)   window=1000000 ;;
-  *)                 window=1000000 ;;
-esac
-rpd=""
-[ -n "$model" ] && rpd=$(gemini_quota_used "$model")
-# Extract summary, last thinking tokens, and quota reset time
-summary=$(jq -r '.summary // empty' "$f" 2>/dev/null)
-thoughts=$(jq '[.messages[] | select(.tokens.thoughts) | .tokens.thoughts] | last // 0' "$f" 2>/dev/null)
-[ "$thoughts" = "null" ] && thoughts=0
-QC="/tmp/made-gemini-quota.json"
-reset_time=""
-if [ -f "$QC" ] && [ -n "$model" ]; then
-  base=$(echo "$model" | sed 's/-preview$//' | sed 's/-[0-9]*$//')
-  reset_time=$(jq -r --arg m "$base" '[.buckets[] | select(.modelId == $m or (.modelId | startswith($m))) | .resetTime] | first // empty' "$QC" 2>/dev/null)
-fi
-echo "$inp|$window|$model|$rpd|$summary|$thoughts|$reset_time"
+echo "$used|$window|$model|$rl_pair|$effort|$collab_mode|$title"
 "#,
             session_id = session_id,
             project_dir = shell_escape(project_path)
@@ -7569,9 +7197,11 @@ async fn native_resolve_cli_env(cli_names: Vec<String>) -> Result<std::collectio
     let mut result = std::collections::BTreeMap::new();
 
     for name in &cli_names {
-        let output = Command::new("which")
-            .arg(name)
-            .output();
+        let mut probe = Command::new("which");
+        if name == "agy" {
+            cli_install::include_agy_dir(&mut probe, false);
+        }
+        let output = probe.arg(name).output();
 
         if let Ok(o) = output {
             if o.status.success() {
@@ -7762,70 +7392,6 @@ async fn get_codex_session_id_native(
     Ok(None)
 }
 
-/// Find the most recent Gemini session ID on macOS/Linux (native filesystem).
-#[tauri::command]
-async fn get_gemini_session_id_native(project_path: String, exclude_ids: Vec<String>) -> Result<Option<String>, String> {
-    let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
-    let tmp_dir = std::path::Path::new(&home).join(".gemini").join("tmp");
-
-    if !tmp_dir.exists() {
-        return Ok(None);
-    }
-
-    let basename = project_path
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .to_lowercase();
-
-    let is_valid_uuid = |s: &str| -> bool {
-        s.len() == 36
-            && s.split('-').count() == 5
-            && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
-    };
-
-    // Collect matching project dirs
-    let mut session_files: Vec<(std::path::PathBuf, std::time::SystemTime)> = Vec::new();
-    if let Ok(projects) = std::fs::read_dir(&tmp_dir) {
-        for proj in projects.filter_map(|e| e.ok()) {
-            let name = proj.file_name().to_string_lossy().to_lowercase();
-            if !basename.is_empty() && name != basename && !name.starts_with(&format!("{}-", basename)) {
-                continue;
-            }
-            let chats = proj.path().join("chats");
-            if chats.is_dir() {
-                if let Ok(entries) = std::fs::read_dir(&chats) {
-                    for entry in entries.filter_map(|e| e.ok()) {
-                        let path = entry.path();
-                        if path.extension().map_or(false, |ext| ext == "json") {
-                            if let Ok(m) = entry.metadata() {
-                                if let Ok(t) = m.modified() { session_files.push((path, t)); }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    session_files.sort_by(|a, b| b.1.cmp(&a.1));
-
-    for (path, _) in session_files.iter().take(20) {
-        if let Ok(content) = std::fs::read_to_string(path) {
-            // Look for "sessionId" in JSON
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
-                if let Some(sid) = v.get("sessionId").and_then(|v| v.as_str()) {
-                    if is_valid_uuid(sid) && !exclude_ids.iter().any(|ex| ex == sid) {
-                        return Ok(Some(sid.to_string()));
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(None)
-}
-
 /// Read session context on macOS/Linux (native filesystem).
 /// Same logic as read_session_context_windows but uses $HOME instead of %USERPROFILE%.
 #[tauri::command]
@@ -7851,7 +7417,7 @@ async fn read_session_context_native(
             let sl_path = std::path::Path::new(&home).join(".made").join("claude-statusline.json");
             let mut sl_window: Option<u64> = None;
             let mut sl_model: Option<String> = None;
-            let mut sl_used_pct: Option<u64> = None;
+            let mut used_pct_str = String::new();
             let mut sl_cost: Option<f64> = None;
             let mut sl_duration: Option<u64> = None;
             let mut sl_version: Option<String> = None;
@@ -7860,7 +7426,7 @@ async fn read_session_context_native(
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
                     sl_window = v.pointer("/context_window/context_window_size").and_then(|v| v.as_u64());
                     sl_model = v.pointer("/model/display_name").and_then(|v| v.as_str()).map(|s| s.to_string());
-                    sl_used_pct = v.pointer("/context_window/used_percentage").and_then(|v| v.as_u64());
+                    used_pct_str = claude_usage_field(&v, quota_now());
                     sl_cost = v.pointer("/cost/total_cost_usd").and_then(|v| v.as_f64());
                     sl_duration = v.pointer("/cost/total_duration_ms").and_then(|v| v.as_u64());
                     sl_version = v.pointer("/version").and_then(|v| v.as_str()).map(|s| s.to_string());
@@ -7873,7 +7439,6 @@ async fn read_session_context_native(
                 }
             }
 
-            let used_pct_str = sl_used_pct.map(|v| v.to_string()).unwrap_or_default();
             let ver_str = sl_version.unwrap_or_default();
 
             // Read effortLevel from ~/.claude/settings.json
@@ -8112,42 +7677,7 @@ async fn read_session_context_native(
                 None => return Ok(String::new()),
             };
 
-            let mut rl5h: Option<f64> = None;
-            let mut rlweek: Option<f64> = None;
-            {
-                let mut all_files: Vec<(std::path::PathBuf, std::time::SystemTime)> = Vec::new();
-                fn walk_nrl(dir: &std::path::Path, files: &mut Vec<(std::path::PathBuf, std::time::SystemTime)>) {
-                    if let Ok(entries) = std::fs::read_dir(dir) {
-                        for entry in entries.filter_map(|e| e.ok()) {
-                            let path = entry.path();
-                            if path.is_dir() { walk_nrl(&path, files); }
-                            else if path.extension().map_or(false, |ext| ext == "jsonl") {
-                                if let Ok(m) = entry.metadata() {
-                                    if let Ok(t) = m.modified() { files.push((path, t)); }
-                                }
-                            }
-                        }
-                    }
-                }
-                walk_nrl(&sessions_dir, &mut all_files);
-                all_files.sort_by(|a, b| b.1.cmp(&a.1));
-                for (rf, _) in all_files.iter().take(15) {
-                    if let Ok(rc) = std::fs::read_to_string(rf) {
-                        for line in rc.lines().rev() {
-                            if !line.contains("\"rate_limits\"") || line.contains("\"rate_limits\":null") { continue; }
-                            if !line.contains("\"used_percent\"") { continue; }
-                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                                rl5h = v.pointer("/payload/rate_limits/primary/used_percent").and_then(|v| v.as_f64());
-                                rlweek = v.pointer("/payload/rate_limits/secondary/used_percent").and_then(|v| v.as_f64());
-                                break;
-                            }
-                        }
-                    }
-                    if rl5h.is_some() { break; }
-                }
-            }
-            let rl5h_str = rl5h.map(|v| format!("{:.2}", v)).unwrap_or_default();
-            let rlweek_str = rlweek.map(|v| format!("{:.2}", v)).unwrap_or_default();
+            let (rl5h_str, rlweek_str) = codex_account_usage(&sessions_dir);
 
             // Read session title from SQLite
             let mut title = String::new();
@@ -8165,53 +7695,6 @@ async fn read_session_context_native(
             }
 
             Ok(format!("{}|{}|{}|{}|{}|{}|{}|{}", used_val, window_val, model, rl5h_str, rlweek_str, effort, collab_mode, title))
-        },
-        "gemini" => {
-            let tmp_dir = std::path::Path::new(&home).join(".gemini").join("tmp");
-            if !tmp_dir.exists() {
-                return Ok(String::new());
-            }
-
-            // The session ID is the authority when the pane has one: find the
-            // chat file that CONTAINS it, wherever Gemini filed it. This branch
-            // used to ignore `session_id` outright and read whichever chat file
-            // on the machine was touched last, so every Gemini pane displayed
-            // the same — usually wrong — session. Only `__latest__` still asks
-            // the directory, and then only THIS project's.
-            let f = if is_latest {
-                match gemini_chat_files(&gemini_project_dirs(&home, &project_path)).into_iter().next() {
-                    Some(p) => p,
-                    None => return Ok(String::new()),
-                }
-            } else {
-                match find_gemini_chat_by_id(&home, &session_id) {
-                    Some(p) => p,
-                    None => return Ok(String::new()),
-                }
-            };
-
-            let content = std::fs::read_to_string(&f).map_err(|e| e.to_string())?;
-            let v: serde_json::Value = serde_json::from_str(&content).map_err(|e| e.to_string())?;
-
-            let inp = v.pointer("/messages")
-                .and_then(|m| m.as_array())
-                .map(|msgs| msgs.iter().rev().find_map(|m| m.pointer("/tokens/input").and_then(|v| v.as_u64())).unwrap_or(0))
-                .unwrap_or(0);
-            if inp == 0 { return Ok(String::new()); }
-
-            let model = v.pointer("/messages")
-                .and_then(|m| m.as_array())
-                .map(|msgs| msgs.iter().rev().find_map(|m| m.get("model").and_then(|v| v.as_str())).unwrap_or(""))
-                .unwrap_or("");
-
-            let summary = v.get("summary").and_then(|v| v.as_str()).unwrap_or("");
-
-            let thoughts = v.pointer("/messages")
-                .and_then(|m| m.as_array())
-                .map(|msgs| msgs.iter().rev().find_map(|m| m.pointer("/tokens/thoughts").and_then(|v| v.as_u64())).unwrap_or(0))
-                .unwrap_or(0);
-
-            Ok(format!("{}|1000000|{}||{}|{}|", inp, model, summary, thoughts))
         },
         _ => Ok(String::new()),
     }
@@ -8771,47 +8254,10 @@ fn resolve_wsl_project_dir(project_path: &str, distro: Option<&str>) -> Option<s
     found
 }
 
-/// The guest's home directory as a Windows UNC path, e.g.
-/// `\\wsl.localhost\Ubuntu-24.04\home\nicko`.
-///
-/// Same distro probing order as `resolve_wsl_project_dir` — the caller-supplied
-/// distro first, then the common images. Returns every home found rather than
-/// the first, because a distro can have several users and only one of them owns
-/// the CLI's dot-directory.
-///
-/// Lets the Gemini helpers run unchanged against WSL: they take a home path and
-/// do plain file reads, which work fine over the UNC share. NOT used for Codex —
-/// its state lives in a SQLite database with a WAL, and opening that across SMB
-/// is a good way to get a spurious "database is locked". Codex runs its query
-/// inside the guest instead.
-fn wsl_home_dirs(distro: Option<&str>) -> Vec<std::path::PathBuf> {
-    let mut homes = Vec::new();
-    let mut probe = |d: &str, homes: &mut Vec<std::path::PathBuf>| {
-        if d.is_empty() { return; }
-        for prefix in ["\\\\wsl.localhost", "\\\\wsl$"] {
-            let base = std::path::PathBuf::from(format!("{}\\{}\\home", prefix, d));
-            if !base.is_dir() { continue; }
-            let Ok(users) = std::fs::read_dir(&base) else { continue };
-            for u in users.filter_map(|e| e.ok()) {
-                if u.path().is_dir() { homes.push(u.path()); }
-            }
-            if !homes.is_empty() { return; }
-        }
-    };
-    probe(distro.unwrap_or("").trim(), &mut homes);
-    if homes.is_empty() {
-        for d in ["Ubuntu-24.04", "Ubuntu-22.04", "Ubuntu", "Debian"] {
-            probe(d, &mut homes);
-            if !homes.is_empty() { break; }
-        }
-    }
-    homes
-}
-
 /// A project's sessions for a NON-Claude CLI, as the same
 /// `SessionIndexEntry[]` JSON the Claude path returns (macOS/Linux).
 ///
-/// Claude's list has always come from disk; Codex and Gemini had no equivalent,
+/// Claude's list has always come from disk; Codex and Antigravity had no equivalent,
 /// so their session picker could only show what MADE itself had registered — a
 /// session started in a terminal outside MADE was invisible and unresumable.
 #[tauri::command]
@@ -8826,9 +8272,9 @@ async fn read_cli_sessions_index_native(
             if !db.exists() { return Ok("[]".to_string()); }
             let py = codex_sessions_index_py(&format!("r'{}'", db.display()));
             let out = Command::new("python3").args(["-c", &py, &project_path]).output();
-            Ok(codex_index_stdout(out))
+            Ok(session_index_stdout(out))
         }
-        "gemini" => gemini_sessions_list(&home, &project_path),
+        "agy" => agy_sessions::list(&home, &project_path),
         _ => Ok("[]".to_string()),
     }
 }
@@ -8850,9 +8296,9 @@ async fn read_cli_sessions_index_windows(
                 .args(["-c", &py, &project_path])
                 .output()
                 .or_else(|_| Command::new("python").args(["-c", &py, &project_path]).output());
-            Ok(codex_index_stdout(out))
+            Ok(session_index_stdout(out))
         }
-        "gemini" => gemini_sessions_list(&home, &project_path),
+        "agy" => agy_sessions::list(&home, &project_path),
         _ => Ok("[]".to_string()),
     }
 }
@@ -8877,14 +8323,13 @@ async fn read_cli_sessions_index(
             let out = wsl_command_in(distro.as_deref())
                 .args(["--", "bash", "-lic", &script])
                 .output();
-            Ok(codex_index_stdout(out))
+            Ok(session_index_stdout(out))
         }
-        "gemini" => {
-            for home in wsl_home_dirs(distro.as_deref()) {
-                let list = gemini_sessions_list(&home.to_string_lossy(), &project_path)?;
-                if list != "[]" { return Ok(list); }
-            }
-            Ok("[]".to_string())
+        "agy" => {
+            let out = wsl_command_in(distro.as_deref())
+                .args(["--", "bash", "-c", &agy_sessions::guest_script(&project_path)])
+                .output();
+            Ok(session_index_stdout(out))
         }
         _ => Ok("[]".to_string()),
     }
@@ -8958,7 +8403,7 @@ print(0 if looked else '')
     )
 }
 
-/// Is a Codex/Gemini session still resumable? (macOS/Linux)
+/// Is a Codex/Antigravity session still resumable? (macOS/Linux)
 ///
 /// `checked: false` means "could not look", which the caller treats as "keep
 /// the id" — the same fail-open contract as `claude_session_file_exists`.
@@ -8986,8 +8431,7 @@ async fn cli_session_exists_windows(
     Ok(cli_session_exists_local(&home, &terminal_type, &session_id, project_path.as_deref().unwrap_or(""), true))
 }
 
-/// WSL variant. Codex asks inside the guest (SQLite over SMB is not worth the
-/// risk); Gemini reads the guest's files over the UNC share.
+/// Run probes inside the selected guest so SQLite sees its own filesystem.
 #[tauri::command]
 async fn cli_session_exists(
     terminal_type: String,
@@ -9020,15 +8464,16 @@ async fn cli_session_exists(
                 _ => Ok(SessionFileCheck { exists: false, checked: false }),
             }
         }
-        "gemini" => {
-            for home in wsl_home_dirs(distro.as_deref()) {
-                let h = home.to_string_lossy().to_string();
-                if !std::path::Path::new(&h).join(".gemini").join("tmp").is_dir() { continue; }
-                let exists = find_gemini_chat_by_id(&h, &session_id).is_some();
-                if exists { return Ok(SessionFileCheck { exists: true, checked: true }); }
-                return Ok(SessionFileCheck { exists: false, checked: true });
-            }
-            Ok(SessionFileCheck { exists: false, checked: false })
+        "agy" => {
+            let result = wsl_command_in(distro.as_deref())
+                .args(["--", "bash", "-c", &agy_sessions::guest_exists_script(&session_id)])
+                .output().ok().filter(|o| o.status.success())
+                .and_then(|o| match String::from_utf8_lossy(&o.stdout).trim() {
+                    "1" => Some(true),
+                    "0" => Some(false),
+                    _ => None,
+                });
+            Ok(SessionFileCheck { exists: result.unwrap_or(false), checked: result.is_some() })
         }
         _ => Ok(SessionFileCheck { exists: false, checked: false }),
     }
@@ -9075,14 +8520,9 @@ fn cli_session_exists_local(
             }
             SessionFileCheck { exists: codex_rollout_exists(&codex_dir, session_id), checked: true }
         }
-        "gemini" => {
-            if !std::path::Path::new(home).join(".gemini").join("tmp").is_dir() {
-                return SessionFileCheck { exists: false, checked: false };
-            }
-            SessionFileCheck {
-                exists: find_gemini_chat_by_id(home, session_id).is_some(),
-                checked: true,
-            }
+        "agy" => {
+            let result = agy_sessions::exists(home, session_id);
+            SessionFileCheck { exists: result.unwrap_or(false), checked: result.is_some() }
         }
         _ => SessionFileCheck { exists: false, checked: false },
     }
@@ -9102,7 +8542,7 @@ fn codex_rollout_exists(codex_dir: &std::path::Path, session_id: &str) -> bool {
 /// traceback, a `bash -lic` login-shell banner — becomes an empty list, so a
 /// broken environment shows no sessions rather than propagating a parse error
 /// into the picker.
-fn codex_index_stdout(out: std::io::Result<std::process::Output>) -> String {
+fn session_index_stdout(out: std::io::Result<std::process::Output>) -> String {
     let Ok(o) = out else { return "[]".to_string() };
     let text = String::from_utf8_lossy(&o.stdout);
     text.lines()
@@ -9237,50 +8677,6 @@ fn resolve_wsl_claude_settings(distro: Option<&str>) -> Option<std::path::PathBu
     resolve_wsl_home_settings(distro, ".claude")
 }
 
-/// Read `general.enableNotifications` from Gemini's `settings.json`.
-/// `Ok(None)` = file or key absent — Gemini's default, notifications OFF.
-/// `Err` only on unparseable JSON (same contract as `merge_claude_setting`).
-fn read_gemini_notifications(path: &std::path::Path) -> Result<Option<bool>, String> {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(r) if !r.trim().is_empty() => r,
-        _ => return Ok(None),
-    };
-    let root: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|e| format!("settings.json is not valid JSON: {e}"))?;
-    Ok(root
-        .get("general")
-        .and_then(|g| g.get("enableNotifications"))
-        .and_then(|v| v.as_bool()))
-}
-
-/// Set `general.enableNotifications` in Gemini's `settings.json`, preserving
-/// everything else. Same conservative contract as `merge_claude_setting`:
-/// unparseable or non-object JSON is left completely alone.
-fn merge_gemini_notifications(path: &std::path::Path, enabled: bool) -> Result<(), String> {
-    let mut root: serde_json::Value = match std::fs::read_to_string(path) {
-        Ok(raw) if !raw.trim().is_empty() => match serde_json::from_str(&raw) {
-            Ok(v) => v,
-            Err(e) => return Err(format!("settings.json is not valid JSON, leaving it untouched: {e}")),
-        },
-        _ => serde_json::json!({}),
-    };
-    let Some(obj) = root.as_object_mut() else {
-        return Err("settings.json is not a JSON object, leaving it untouched".to_string());
-    };
-    let general = obj
-        .entry("general".to_string())
-        .or_insert_with(|| serde_json::json!({}));
-    let Some(gobj) = general.as_object_mut() else {
-        return Err("settings.json 'general' is not an object, leaving it untouched".to_string());
-    };
-    gobj.insert("enableNotifications".to_string(), serde_json::Value::Bool(enabled));
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let pretty = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-    std::fs::write(path, pretty).map_err(|e| format!("write {}: {e}", path.display()))
-}
-
 /* ------------------------------------------------------------------ */
 /*  Jira (Atlassian) MCP server                                        */
 /* ------------------------------------------------------------------ */
@@ -9322,7 +8718,7 @@ pub(crate) fn claude_json_at(home: &std::path::Path) -> std::path::PathBuf {
 pub(crate) enum JiraCli {
     Claude,
     Codex,
-    Gemini,
+    Agy,
 }
 
 impl JiraCli {
@@ -9331,7 +8727,7 @@ impl JiraCli {
     pub(crate) fn parse(raw: Option<&str>) -> Self {
         match raw.unwrap_or("claude").trim().to_ascii_lowercase().as_str() {
             "codex" => JiraCli::Codex,
-            "gemini" => JiraCli::Gemini,
+            "agy" => JiraCli::Agy,
             _ => JiraCli::Claude,
         }
     }
@@ -9340,7 +8736,16 @@ impl JiraCli {
         match self {
             JiraCli::Claude => "claude",
             JiraCli::Codex => "codex",
-            JiraCli::Gemini => "gemini",
+            JiraCli::Agy => "agy",
+        }
+    }
+
+    /// A fresh install can precede the next shell profile reload. Match the
+    /// pane launcher's search path for both SSH and WSL registration commands.
+    pub(crate) fn shell_binary(self) -> &'static str {
+        match self {
+            JiraCli::Agy => r#"env PATH="$HOME/.local/bin:$PATH" agy"#,
+            _ => self.binary(),
         }
     }
 }
@@ -9547,34 +8952,44 @@ pub(crate) fn toml_command_in(body: &str) -> Option<String> {
     None
 }
 
-/// Find a matching entry under ANY `mcpServers` object in a Gemini settings
-/// document. Gemini has reshuffled its settings schema more than once (0.49
-/// nests `security`/`general`/`model`); `mcpServers` is top-level today, and
-/// walking the tree means a future move reports the truth instead of silently
-/// claiming "not set up".
-pub(crate) fn find_mcp_in_gemini_settings(
-    doc: &serde_json::Value,
+/// Antigravity reads the same top-level mcpServers map in both scopes.
+/// The CLI writes only the global file. A project may supply its own config.
+/// An unreadable or malformed file leaves status unknown, never "not set up".
+pub(crate) fn find_agy_mcp(
+    home: Option<&std::path::Path>,
+    project_path: Option<&str>,
     matches: McpMatcher,
-) -> Option<McpEntry> {
-    let map = doc.as_object()?;
-    if let Some(servers) = map.get("mcpServers").and_then(|v| v.as_object()) {
-        for (name, value) in servers {
-            if matches(name, value) {
-                return Some(McpEntry {
-                    name: name.clone(),
-                    command: json_entry_command(value),
-                });
+) -> Result<Option<(McpEntry, &'static str)>, ()> {
+    let read = |path: std::path::PathBuf, missing_ok: bool| {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(e) if missing_ok && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(()),
+        };
+        let doc = serde_json::from_str(&raw).map_err(|_| ())?;
+        Ok(find_mcp_in_mcp_servers(&doc, matches))
+    };
+    if let Some(dir) = project_path.filter(|s| !s.is_empty()) {
+        let project = std::path::PathBuf::from(dir);
+        // A WSL home is \\wsl.localhost\<distro>\home\<user>. Resolve Linux
+        // project paths under that same share, never on the current drive.
+        #[cfg(target_os = "windows")]
+        let project = match (home.and_then(|h| h.ancestors().nth(2)), dir.strip_prefix('/')) {
+            (Some(root), Some(relative)) if root.to_string_lossy().starts_with(r"\\wsl") => {
+                root.join(relative)
             }
+            _ => project,
+        };
+        if let Some(entry) = read(project.join(".agents/mcp_config.json"), true)? {
+            return Ok(Some((entry, "project")));
         }
     }
-    map.values()
-        .find_map(|child| find_mcp_in_gemini_settings(child, matches))
-}
-
-/// Kept as a plain `fn(&Value) -> Option<String>` because the Jira call sites
-/// pass it by name to `and_then` and `find_map`.
-fn find_atlassian_in_gemini_settings(doc: &serde_json::Value) -> Option<String> {
-    find_mcp_in_gemini_settings(doc, &is_atlassian_entry).map(|e| e.name)
+    let home = home.ok_or(())?;
+    let global = read(
+        home.join(".gemini/config/mcp_config.json"),
+        home.join(".gemini/antigravity-cli").is_dir(),
+    )?;
+    Ok(global.map(|entry| (entry, "user")))
 }
 
 fn jira_mcp_status_for_home(
@@ -9629,32 +9044,11 @@ fn jira_mcp_status_for_home(
                 None => absent,
             }
         }
-        JiraCli::Gemini => {
-            // Project scope first — `gemini mcp add -s project` writes here and
-            // it wins for panes opened in that folder.
-            if let Some(dir) = project_path.as_deref() {
-                let path = std::path::Path::new(dir).join(".gemini").join("settings.json");
-                if let Ok(raw) = std::fs::read_to_string(&path) {
-                    if let Some(name) = serde_json::from_str::<serde_json::Value>(&raw)
-                        .ok()
-                        .as_ref()
-                        .and_then(find_atlassian_in_gemini_settings)
-                    {
-                        return found(name, "project");
-                    }
-                }
-            }
-            let Some(home) = home else { return not_checked };
-            let path = home.join(".gemini").join("settings.json");
-            let Ok(raw) = std::fs::read_to_string(&path) else {
-                return if home.join(".gemini").is_dir() { absent } else { not_checked };
-            };
-            let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else { return not_checked };
-            match find_atlassian_in_gemini_settings(&doc) {
-                Some(name) => found(name, "user"),
-                None => absent,
-            }
-        }
+        JiraCli::Agy => match find_agy_mcp(home.as_deref(), project_path.as_deref(), &is_atlassian_entry) {
+            Ok(Some((entry, scope))) => found(entry.name, scope),
+            Ok(None) => absent,
+            Err(()) => not_checked,
+        },
     }
 }
 
@@ -9669,12 +9063,12 @@ pub(crate) fn resolve_wsl_home_for(cli: JiraCli, distro: Option<&str>) -> Option
     let own = match cli {
         JiraCli::Claude => ".claude",
         JiraCli::Codex => ".codex",
-        JiraCli::Gemini => ".gemini",
+        JiraCli::Agy => ".gemini/antigravity-cli",
     };
     let markers: [&str; 3] = match cli {
-        JiraCli::Claude => [own, ".codex", ".gemini"],
-        JiraCli::Codex => [own, ".claude", ".gemini"],
-        JiraCli::Gemini => [own, ".claude", ".codex"],
+        JiraCli::Claude => [own, ".codex", ".gemini/antigravity-cli"],
+        JiraCli::Codex => [own, ".claude", ".gemini/antigravity-cli"],
+        JiraCli::Agy => [own, ".claude", ".codex"],
     };
 
     let mut distros: Vec<&str> = Vec::new();
@@ -9725,7 +9119,7 @@ fn jira_cli_remote_paths(cli: JiraCli) -> (&'static str, &'static str) {
     match cli {
         JiraCli::Claude => ("$HOME/.claude.json", "$HOME/.claude.json"),
         JiraCli::Codex => ("$HOME/.codex/config.toml", "$HOME/.codex"),
-        JiraCli::Gemini => ("$HOME/.gemini/settings.json", "$HOME/.gemini"),
+        JiraCli::Agy => ("$HOME/.gemini/config/mcp_config.json", "$HOME/.gemini/antigravity-cli"),
     }
 }
 
@@ -9740,7 +9134,7 @@ fn jira_mcp_probe_script(cli: JiraCli, project_path: Option<&str>) -> String {
         .filter(|p| !p.is_empty())
         .and_then(|p| match cli {
             JiraCli::Claude => Some(format!("{p}/.mcp.json")),
-            JiraCli::Gemini => Some(format!("{p}/.gemini/settings.json")),
+            JiraCli::Agy => Some(format!("{p}/.agents/mcp_config.json")),
             JiraCli::Codex => None,
         });
     let mut script = format!(
@@ -9818,11 +9212,7 @@ async fn jira_mcp_status_ssh(
     // Project scope first — it wins for panes opened in that folder.
     if !project_blob.trim().is_empty() {
         if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&project_blob) {
-            let hit = match kind {
-                JiraCli::Gemini => find_atlassian_in_gemini_settings(&doc),
-                _ => find_atlassian_in_mcp_servers(&doc),
-            };
-            if let Some(name) = hit {
+            if let Some(name) = find_atlassian_in_mcp_servers(&doc) {
                 return Ok(JiraMcpStatus {
                     configured: true,
                     scope: "project".into(),
@@ -9848,9 +9238,9 @@ async fn jira_mcp_status_ssh(
             .ok()
             .and_then(|doc| find_atlassian_in_claude_json(&doc, project_path.as_deref())),
         JiraCli::Codex => find_atlassian_in_codex_toml(&user_blob).map(|n| (n, "user".to_string())),
-        JiraCli::Gemini => serde_json::from_str::<serde_json::Value>(&user_blob)
+        JiraCli::Agy => serde_json::from_str::<serde_json::Value>(&user_blob)
             .ok()
-            .and_then(|doc| find_atlassian_in_gemini_settings(&doc))
+            .and_then(|doc| find_atlassian_in_mcp_servers(&doc))
             .map(|n| (n, "user".to_string())),
     };
     Ok(match found {
@@ -9978,8 +9368,7 @@ async fn jira_mcp_status_native(
 /// Every CLI writes its own config rather than MADE editing the file: the shape
 /// is theirs to own, and each ships the documented, version-correct writer.
 /// Scope is `user`/global everywhere it exists, because a support ticket can
-/// concern any repo — note Gemini defaults to PROJECT scope, so `-s user` is
-/// load-bearing, and Codex has no scope flag at all (one global config.toml).
+/// concern any repo. Codex and Antigravity always write to global config.
 ///
 /// Returns argv, joined for the WSL shell path and split for the direct path.
 fn jira_mcp_add_args(cli: JiraCli) -> Vec<String> {
@@ -9990,8 +9379,8 @@ fn jira_mcp_add_args(cli: JiraCli) -> Vec<String> {
             ATLASSIAN_MCP_NAME, ATLASSIAN_MCP_URL, "--scope", "user",
         ]),
         JiraCli::Codex => owned(&["mcp", "add", ATLASSIAN_MCP_NAME, "--url", ATLASSIAN_MCP_URL]),
-        JiraCli::Gemini => owned(&[
-            "mcp", "add", "--transport", "http", "--scope", "user",
+        JiraCli::Agy => owned(&[
+            "mcp", "add", "--type", "http",
             ATLASSIAN_MCP_NAME, ATLASSIAN_MCP_URL,
         ]),
     }
@@ -10007,8 +9396,7 @@ fn jira_mcp_add_args(cli: JiraCli) -> Vec<String> {
 /// read and acted on; "Setting up…" forever cannot.
 ///
 /// Codex's is short and expected (see `jira_mcp_add_command`); the other two
-/// are generous — Gemini's add measures ~2s — so hitting them means something
-/// is genuinely stuck, and that is reported as the error it is.
+/// allow for a slow WSL startup before reporting an error.
 const fn mcp_add_deadline_secs(cli: JiraCli) -> u64 {
     match cli {
         JiraCli::Codex => 8,
@@ -10020,7 +9408,7 @@ const fn mcp_add_deadline_secs(cli: JiraCli) -> u64 {
 const CODEX_MCP_ADD_PENDING_AUTH: &str =
     "Added. Run `codex mcp login atlassian` in a Codex pane to sign in.";
 
-/// What a killed Claude/Gemini add reports. Their adds do not block on purpose,
+/// What a killed Claude/Antigravity add reports. Their adds do not block on purpose,
 /// so this IS an error — and it names the usual culprit rather than the CLI,
 /// because a stuck `wsl.exe` is far likelier than a stuck `mcp add`.
 fn mcp_add_timeout_error(cli: JiraCli) -> String {
@@ -10039,7 +9427,7 @@ fn mcp_add_timeout_error(cli: JiraCli) -> String {
 /// which can never arrive from a headless spawn — so `.output()` waits forever
 /// and the Settings button spins for the rest of the session. There is no flag
 /// to skip it (`codex mcp add --help` offers only --oauth-client-id and
-/// --oauth-resource). Claude and Gemini both write and exit.
+/// --oauth-resource). Claude and Antigravity both write and exit.
 ///
 /// Killing it loses nothing, because the write happens BEFORE the flow starts,
 /// and the frontend follows a successful add with `jira_mcp_login` — the same
@@ -10051,7 +9439,7 @@ fn mcp_add_timeout_error(cli: JiraCli) -> String {
 fn jira_mcp_add_call(cli: JiraCli) -> String {
     // Every argument here is a compile-time constant (binary name, flags, the
     // Atlassian URL) — nothing user-supplied reaches this string.
-    format!("{} {}", cli.binary(), jira_mcp_add_args(cli).join(" "))
+    format!("{} {}", cli.shell_binary(), jira_mcp_add_args(cli).join(" "))
 }
 
 fn jira_mcp_add_command(cli: JiraCli) -> String {
@@ -10082,8 +9470,8 @@ fn mcp_login_timeout_error(cli: JiraCli) -> String {
 
 /// Argv that starts a CLI's own OAuth flow for an already-registered server.
 /// Claude and Codex both ship `mcp login <name>`, which opens the system
-/// browser and blocks until the callback. Gemini has no such subcommand — its
-/// auth lives inside the TUI (`/mcp auth`), so it gets `None` and the frontend
+/// browser and blocks until the callback. Antigravity has no such subcommand — its
+/// auth lives inside the TUI (`/mcp` → Authenticate), so it gets `None` and the frontend
 /// opens a pane instead.
 ///
 /// `name` is the server as it appears in that CLI's config (the status read
@@ -10093,7 +9481,7 @@ fn jira_mcp_login_args(cli: JiraCli, name: &str) -> Option<Vec<String>> {
         JiraCli::Claude | JiraCli::Codex => {
             Some(vec!["mcp".to_string(), "login".to_string(), name.to_string()])
         }
-        JiraCli::Gemini => None,
+        JiraCli::Agy => None,
     }
 }
 
@@ -10109,18 +9497,18 @@ fn jira_mcp_login_command(cli: JiraCli, name: &str) -> Option<String> {
             cli.binary(),
             shell_escape(name),
         )),
-        JiraCli::Gemini => None,
+        JiraCli::Agy => None,
     }
 }
 
 /// Argv that asks a CLI whether the server is signed in. Claude health-checks a
 /// single server (`mcp get <name>`); Codex only reports auth in its full table
-/// (`mcp list` — `codex mcp get` has no auth column). Gemini reports nothing.
+/// (`mcp list` — `codex mcp get` has no auth column). Antigravity shows OAuth state in its TUI.
 fn jira_mcp_auth_probe_args(cli: JiraCli, name: &str) -> Option<Vec<String>> {
     match cli {
         JiraCli::Claude => Some(vec!["mcp".to_string(), "get".to_string(), name.to_string()]),
         JiraCli::Codex => Some(vec!["mcp".to_string(), "list".to_string()]),
-        JiraCli::Gemini => None,
+        JiraCli::Agy => None,
     }
 }
 
@@ -10133,7 +9521,7 @@ fn jira_mcp_auth_probe_command(cli: JiraCli, name: &str) -> Option<String> {
             shell_escape(name),
         )),
         JiraCli::Codex => Some(format!("timeout {MCP_AUTH_PROBE_DEADLINE_SECS} codex mcp list")),
-        JiraCli::Gemini => None,
+        JiraCli::Agy => None,
     }
 }
 
@@ -10179,7 +9567,7 @@ fn parse_mcp_auth(cli: JiraCli, output: &str, name: &str) -> Option<bool> {
     match cli {
         JiraCli::Claude => parse_claude_mcp_auth(output),
         JiraCli::Codex => parse_codex_mcp_list_auth(output, name),
-        JiraCli::Gemini => None,
+        JiraCli::Agy => None,
     }
 }
 
@@ -10219,7 +9607,7 @@ pub(crate) fn wait_for_mcp_add(
 ///
 /// This does NOT authenticate by itself — but the frontend chains a successful
 /// add straight into `jira_mcp_login` (Claude/Codex, local backends), which
-/// runs the CLI's own browser OAuth. On SSH, and for Gemini (whose auth is
+/// runs the CLI's own browser OAuth. On SSH, and for Antigravity (whose auth is
 /// TUI-only), the handoff stays visible to the user instead.
 #[cfg(target_os = "windows")]
 #[tauri::command]
@@ -10516,60 +9904,6 @@ async fn set_claude_notif_channel_native(channel: String) -> Result<String, Stri
     Ok(path.display().to_string())
 }
 
-/// Gemini desktop notifications (`general.enableNotifications`) — read, WSL.
-/// `None` = key absent, which Gemini treats as OFF.
-#[tauri::command]
-async fn get_gemini_notifications(distro: Option<String>) -> Result<Option<bool>, String> {
-    let Some(path) = resolve_wsl_home_settings(distro.as_deref(), ".gemini") else {
-        return Err("could not locate ~/.gemini in WSL".to_string());
-    };
-    read_gemini_notifications(&path)
-}
-
-/// Gemini desktop notifications — read, Windows native.
-#[tauri::command]
-async fn get_gemini_notifications_windows() -> Result<Option<bool>, String> {
-    let home = std::env::var("USERPROFILE").map_err(|_| "USERPROFILE not set".to_string())?;
-    let path = std::path::PathBuf::from(home).join(".gemini").join("settings.json");
-    read_gemini_notifications(&path)
-}
-
-/// Gemini desktop notifications — read, macOS/Linux native.
-#[tauri::command]
-async fn get_gemini_notifications_native() -> Result<Option<bool>, String> {
-    let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
-    let path = std::path::PathBuf::from(home).join(".gemini").join("settings.json");
-    read_gemini_notifications(&path)
-}
-
-/// Gemini desktop notifications — write, WSL.
-#[tauri::command]
-async fn set_gemini_notifications(enabled: bool, distro: Option<String>) -> Result<String, String> {
-    let Some(path) = resolve_wsl_home_settings(distro.as_deref(), ".gemini") else {
-        return Err("could not locate ~/.gemini in WSL".to_string());
-    };
-    merge_gemini_notifications(&path, enabled)?;
-    Ok(path.display().to_string())
-}
-
-/// Gemini desktop notifications — write, Windows native.
-#[tauri::command]
-async fn set_gemini_notifications_windows(enabled: bool) -> Result<String, String> {
-    let home = std::env::var("USERPROFILE").map_err(|_| "USERPROFILE not set".to_string())?;
-    let path = std::path::PathBuf::from(home).join(".gemini").join("settings.json");
-    merge_gemini_notifications(&path, enabled)?;
-    Ok(path.display().to_string())
-}
-
-/// Gemini desktop notifications — write, macOS/Linux native.
-#[tauri::command]
-async fn set_gemini_notifications_native(enabled: bool) -> Result<String, String> {
-    let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
-    let path = std::path::PathBuf::from(home).join(".gemini").join("settings.json");
-    merge_gemini_notifications(&path, enabled)?;
-    Ok(path.display().to_string())
-}
-
 /// All user prompts for a session (Windows native).
 #[tauri::command]
 async fn read_session_prompts_windows(project_path: String, session_id: String) -> Result<Vec<String>, String> {
@@ -10727,7 +10061,8 @@ async fn ssh_detect_cli_shells(
         "echo \"SHELL:$SHELL\"; ",
         "for s in zsh bash fish; do command -v \"$s\" >/dev/null 2>&1 && echo \"HAVE:$s\"; done; ",
         "for s in zsh bash; do command -v \"$s\" >/dev/null 2>&1 || continue; ",
-        "for c in claude codex gemini; do ",
+        "for c in claude codex agy; do ",
+        "if [ \"$c\" = agy ] && [ -x \"$HOME/.local/bin/agy\" ]; then echo \"CLI:$s:$c\"; continue; fi; ",
         "\"$s\" -lic \"command -v $c >/dev/null 2>&1\" 2>/dev/null && echo \"CLI:$s:$c\"; ",
         "done; done; true",
     );
@@ -10822,7 +10157,7 @@ fn extract_uuid_from_path(path: &str) -> Option<String> {
     None
 }
 
-/// Read context info for a Claude/Codex/Gemini session over SSH.
+/// Read context info for a Claude/Codex session over SSH.
 ///
 /// Runs the SAME script as every other backend (`context_script`), so the
 /// remote header shows the same fields as a local one and cannot silently fall
@@ -10844,7 +10179,7 @@ async fn read_session_context_ssh(
     // not need it — the shared script locates the transcript by session id
     // (`find ~/.claude/projects -name "$SID.jsonl"`), which also sidesteps the
     // encoded-project-key case-sensitivity problem the old bespoke reader had.
-    // Codex and Gemini DO need it: it scopes their `__latest__` read to this
+    // Codex needs it to scope the `__latest__` read to this
     // project instead of the newest session anywhere on that host.
     if session_id.is_empty() {
         return Ok(String::new());
@@ -11000,49 +10335,18 @@ async fn get_codex_session_id_ssh(
     Ok(None)
 }
 
-/// Find the newest Gemini session ID on a remote host for a given project.
+/// Query on the remote host. Only the workspace-scoped index crosses SSH.
 #[tauri::command]
-async fn get_gemini_session_id_ssh(
+async fn read_agy_sessions_index_ssh(
     host: String,
     username: String,
     identity_file: Option<String>,
     remote_project_path: String,
-    exclude_ids: Vec<String>,
-    max_age_secs: Option<u64>,
-) -> Result<Option<String>, String> {
-    let basename = std::path::Path::new(&remote_project_path)
-        .file_name()
-        .map(|s| s.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    if basename.is_empty() {
-        return Ok(None);
-    }
-    if !is_safe_shell_identifier(&basename) {
-        return Err("invalid remote_project_path basename (unsafe characters)".to_string());
-    }
-    // `basename` is pre-validated against an allowlist.
-    let cmd = format!(
-        r#"for d in "$HOME/.gemini/tmp/{base}"*/chats; do [ -d "$d" ] || continue; ls -t "$d"/*.json 2>/dev/null | head -20 | while read -r f; do mt=$({mt}); printf '%s %s\n' "${{mt:-0}}" "$f"; done; done"#,
-        base = basename,
-        mt = remote_mtime("\"$f\"")
-    );
-    let raw = ssh_exec_internal(&host, &username, identity_file.as_deref(), &cmd).await.unwrap_or_default();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs()).unwrap_or(0);
-    for line in raw.lines() {
-        let mut parts = line.splitn(2, ' ');
-        let mtime = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        let path = parts.next().unwrap_or("");
-        if let Some(max) = max_age_secs {
-            if now.saturating_sub(mtime) > max { continue; }
-        }
-        if let Some(id) = extract_uuid_from_path(path) {
-            if exclude_ids.contains(&id) { continue; }
-            return Ok(Some(id));
-        }
-    }
-    Ok(None)
+) -> Result<String, String> {
+    let script = agy_sessions::guest_script(&remote_project_path);
+    let list = ssh_exec_internal(&host, &username, identity_file.as_deref(), &script).await?;
+    Ok(list.lines().map(str::trim).find(|line| line.starts_with('[') && line.ends_with(']'))
+        .unwrap_or("[]").to_string())
 }
 
 /// Install the MADE statusline wrapper on a remote SSH host.
@@ -11140,7 +10444,7 @@ pub fn run() {
         )
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
-        .invoke_handler(tauri::generate_handler![ssh_ls, ssh_mkdir, ssh_forward_port_start, ssh_forward_port_stop, ssh_test_connection, ssh_unlock_keychain, ssh_ensure_key, ssh_forget_host, ssh_detect_cli_shells, ssh_list_keys, ssh_read_file, ssh_read_image_data_uri, ssh_write_file, ssh_upload_file_bytes, ssh_grep, read_file, write_file, read_image_data_uri, create_project, list_dir, search_in_files, git_is_repo, git_status, git_diff, git_branches, git_diff_stats, git_switch_branch, git_create_branch, git_revert_hunk, git_discard_file, git_add, git_reset_files, git_commit, git_push, git_pull, git_fetch, git_ahead_behind, git_overview, git_is_repo_ssh, git_status_ssh, git_branches_ssh, git_diff_ssh, git_diff_stats_ssh, git_ahead_behind_ssh, git_run_typecheck, git_run_lint, git_run_tests, gh_status, gh_create_repo, gh_release_create, gh_pr_status, gh_pr_create, git_commits_between, git_remote_info, detect_manifests, is_tauri_project, release_bump, updater_install_version, wsl_resolve_cli_env, wsl_list_distros, wsl_default_distro, windows_resolve_cli_env, native_resolve_cli_env, composer_chat::composer_chat_read, composer_chat::composer_codex_models, cli_install::cli_probe, cli_install::cli_install_start, cli_install::cli_install_cancel, get_claude_session_id, get_codex_session_id, get_gemini_session_id, get_claude_session_id_windows, get_codex_session_id_windows, get_gemini_session_id_windows, get_claude_session_id_native, get_codex_session_id_native, get_gemini_session_id_native, get_claude_session_id_by_spawn, get_claude_session_id_by_spawn_windows, get_claude_session_id_by_spawn_native, read_session_context_windows, read_session_context_native, save_clipboard_image, save_annotated_image, cleanup_clipboard_images, poll_clipboard_image, launch_snipping_tool, reveal_in_explorer, open_folder, copy_image_to_clipboard, set_window_corners, set_app_icon_variant, install_statusline_wrapper, read_session_context, read_sessions_index, read_sessions_index_windows, read_sessions_index_native, read_cli_sessions_index, read_cli_sessions_index_windows, read_cli_sessions_index_native, cli_session_exists, cli_session_exists_windows, cli_session_exists_native, read_session_first_prompt, read_session_first_prompt_windows, read_session_first_prompt_native, claude_session_file_exists, claude_session_file_exists_windows, claude_session_file_exists_native, claude_session_ids, claude_session_ids_windows, claude_session_ids_native, read_session_prompts, read_session_prompts_windows, read_session_prompts_native, read_session_last_assistant_text, read_session_last_assistant_text_windows, read_session_last_assistant_text_native, set_claude_notif_channel, set_claude_notif_channel_windows, set_claude_notif_channel_native, get_gemini_notifications, get_gemini_notifications_windows, get_gemini_notifications_native, set_gemini_notifications, set_gemini_notifications_windows, set_gemini_notifications_native, jira_mcp_status, jira_mcp_status_windows, jira_mcp_status_native, jira_mcp_status_ssh, jira_mcp_install, jira_mcp_install_direct, jira_mcp_install_ssh, jira_mcp_login, jira_mcp_login_direct, jira_mcp_auth_probe, jira_mcp_auth_probe_direct, jira_poll::jira_poll, jira_poll::jira_test_auth, jira_poll::jira_search_queue, jira_poll::jira_assign_issue, jira_poll::jira_site_meta, jira_poll::jira_list_projects, jira_poll::jira_list_request_types, read_session_context_ssh, read_sessions_index_ssh, read_session_first_prompt_ssh, get_claude_session_id_ssh, get_codex_session_id_ssh, get_gemini_session_id_ssh, install_statusline_wrapper_ssh, minimize_from_maximized, toast_window_place, toast_window_hide, main_window_restore_focus, port_check, preview_proxy_port, preview_proxy_set_target, open_devtools, debug_log_line, pty::pty_spawn, pty::pty_spawn_pooled, pty::pty_pool_warm, pty::pty_write, pty::pty_resize, pty::pty_kill, native_term::native_term_create, native_term::native_term_destroy, native_term::native_term_reap_all, native_term::native_term_gpu_info, native_term::native_term_show, native_term::native_term_hide, native_term::native_term_resize, native_term::native_term_set_region, native_term::native_term_frame_sync, native_term::native_term_attach_pty, native_term::native_term_detach_pty, native_term::native_term_propose_dimensions, native_term::native_term_set_theme, native_term::native_term_set_font, native_term::native_term_set_render_opts, native_term::native_term_list_mono_fonts, native_term::native_term_set_cursor_style, native_term::native_term_set_focused, native_term::native_term_set_hover_link, native_term::native_term_get_metrics, native_term::native_term_set_composer_enabled, native_term::native_term_set_copy_on_select, native_term::native_term_copy_selection, native_term::native_term_paste_clipboard, native_term::native_term_focus_keyboard, native_term::native_term_debug_inject_bytes, native_term::native_term_debug_stats, native_term::native_term_get_buffer_lines, native_term::native_term_get_viewport_state, native_term::native_term_get_selection, native_term::native_term_scroll_to_bottom, native_term::native_term_scroll_to_line, native_term::native_term_clear, native_term::native_term_reset, native_term::native_term_search, native_term::native_term_search_clear, native_term::native_term_set_search_highlights, native_term::native_term_tui_scroll, native_term::native_term_set_wheel_acceleration, native_term::native_term_set_prompt_nav, native_term::native_term_set_prompt_jump, browser_view::browser_view_create, browser_view::browser_view_destroy, browser_view::browser_view_reap_all, browser_view::browser_view_show, browser_view::browser_view_hide, browser_view::browser_view_set_bounds, browser_view::browser_view_navigate, browser_view::browser_view_back, browser_view::browser_view_forward, browser_view::browser_view_reload, browser_view::browser_view_hard_reload, browser_view::browser_view_focus, browser_view::browser_view_url, browser_view::browser_view_eval, browser_view::browser_view_enable_devtools, browser_view::browser_view_allow_download, browser_view::browser_view_deny_download, browser_view::browser_view_set_prompt_downloads, overlay::overlay_set_region, overlay::overlay_set_focusable, file_watch::watch_file, file_watch::unwatch_file, screenshots::screenshots_resolve_folder, screenshots::screenshots_list_recent, screenshots::screenshots_find_original, screenshots::screenshots_delete, screenshots::screenshots_watch_start, screenshots::screenshots_watch_stop, screenshots::screenshots_overwrite, fs_ops::fs_rename, fs_ops::fs_delete_to_trash, fs_ops::fs_create_file, fs_ops::fs_create_dir, wsl_health::wsl_ensure_memory_reclaim, wsl_health::wsl_pane_activity, wsl_health::claude_session_activity_mtime, wsl_health::wsl_shutdown, knowledge::knowledge_status, knowledge::knowledge_open, knowledge::knowledge_close, knowledge::knowledge_remove, knowledge::knowledge_world, knowledge::knowledge_set_timezone, knowledge::knowledge_rescan, knowledge::knowledge_list_notes, knowledge::knowledge_get_note, knowledge::knowledge_create_note, knowledge::knowledge_update_note, knowledge::knowledge_archive_note, knowledge::knowledge_restore_note, knowledge::knowledge_rename_note, knowledge::knowledge_search, knowledge::knowledge_resolve_refs, knowledge::knowledge_history, knowledge::knowledge_get_revision, knowledge::knowledge_restore_revision, knowledge::knowledge_list_conflicts, knowledge::knowledge_get_conflict, knowledge::knowledge_resolve_conflict, knowledge::knowledge_update_state, knowledge::knowledge_add_decision, knowledge::knowledge_add_learning, knowledge::knowledge_create_handoff, knowledge::knowledge_list_handoffs, knowledge::knowledge_latest_handoff, knowledge::knowledge_consume_handoff, knowledge::knowledge_list_tasks, knowledge::knowledge_create_task, knowledge::knowledge_update_task, knowledge::knowledge_backlinks, knowledge::knowledge_link_entities, knowledge::knowledge_recent_changes, knowledge::knowledge_set_policy, knowledge::knowledge_append_gitignore, knowledge::knowledge_agent_instructions_status, knowledge::knowledge_append_agent_instructions, knowledge::knowledge_mark_own_edit, knowledge::knowledge_pane_update, knowledge::knowledge_mcp_connections, knowledge::knowledge_respond_approval, knowledge::knowledge_adapter_path, knowledge::knowledge_record_context, knowledge::knowledge_mcp_status, knowledge::knowledge_mcp_status_windows, knowledge::knowledge_mcp_status_native, knowledge::knowledge_mcp_install, knowledge::knowledge_mcp_install_direct, knowledge::knowledge_mcp_remove, knowledge::knowledge_mcp_remove_direct])
+        .invoke_handler(tauri::generate_handler![ssh_ls, ssh_mkdir, ssh_forward_port_start, ssh_forward_port_stop, ssh_test_connection, ssh_unlock_keychain, ssh_ensure_key, ssh_forget_host, ssh_detect_cli_shells, ssh_list_keys, ssh_read_file, ssh_read_image_data_uri, ssh_write_file, ssh_upload_file_bytes, ssh_grep, read_file, write_file, read_image_data_uri, create_project, list_dir, search_in_files, git_is_repo, git_status, git_diff, git_branches, git_diff_stats, git_switch_branch, git_create_branch, git_revert_hunk, git_discard_file, git_add, git_reset_files, git_commit, git_push, git_pull, git_fetch, git_ahead_behind, git_overview, git_is_repo_ssh, git_status_ssh, git_branches_ssh, git_diff_ssh, git_diff_stats_ssh, git_ahead_behind_ssh, git_run_typecheck, git_run_lint, git_run_tests, gh_status, gh_create_repo, gh_release_create, gh_pr_status, gh_pr_create, git_commits_between, git_remote_info, detect_manifests, is_tauri_project, release_bump, updater_install_version, wsl_resolve_cli_env, wsl_list_distros, wsl_default_distro, windows_resolve_cli_env, native_resolve_cli_env, composer_chat::composer_chat_read, composer_chat::composer_codex_models, cli_install::cli_probe, cli_install::cli_install_start, cli_install::cli_install_cancel, get_claude_session_id, get_codex_session_id, get_claude_session_id_windows, get_codex_session_id_windows, get_claude_session_id_native, get_codex_session_id_native, get_claude_session_id_by_spawn, get_claude_session_id_by_spawn_windows, get_claude_session_id_by_spawn_native, read_session_context_windows, read_session_context_native, save_clipboard_image, save_annotated_image, cleanup_clipboard_images, poll_clipboard_image, launch_snipping_tool, reveal_in_explorer, open_folder, copy_image_to_clipboard, set_window_corners, set_app_icon_variant, install_statusline_wrapper, read_session_context, read_sessions_index, read_sessions_index_windows, read_sessions_index_native, read_cli_sessions_index, read_cli_sessions_index_windows, read_cli_sessions_index_native, cli_session_exists, cli_session_exists_windows, cli_session_exists_native, read_session_first_prompt, read_session_first_prompt_windows, read_session_first_prompt_native, claude_session_file_exists, claude_session_file_exists_windows, claude_session_file_exists_native, claude_session_ids, claude_session_ids_windows, claude_session_ids_native, read_session_prompts, read_session_prompts_windows, read_session_prompts_native, read_session_last_assistant_text, read_session_last_assistant_text_windows, read_session_last_assistant_text_native, set_claude_notif_channel, set_claude_notif_channel_windows, set_claude_notif_channel_native, jira_mcp_status, jira_mcp_status_windows, jira_mcp_status_native, jira_mcp_status_ssh, jira_mcp_install, jira_mcp_install_direct, jira_mcp_install_ssh, jira_mcp_login, jira_mcp_login_direct, jira_mcp_auth_probe, jira_mcp_auth_probe_direct, jira_poll::jira_poll, jira_poll::jira_test_auth, jira_poll::jira_search_queue, jira_poll::jira_assign_issue, jira_poll::jira_site_meta, jira_poll::jira_list_projects, jira_poll::jira_list_request_types, read_session_context_ssh, read_sessions_index_ssh, read_session_first_prompt_ssh, get_claude_session_id_ssh, get_codex_session_id_ssh, read_agy_sessions_index_ssh, install_statusline_wrapper_ssh, minimize_from_maximized, toast_window_place, toast_window_hide, main_window_restore_focus, port_check, preview_proxy_port, preview_proxy_set_target, open_devtools, debug_log_line, pty::pty_spawn, pty::pty_spawn_pooled, pty::pty_pool_warm, pty::pty_write, pty::pty_resize, pty::pty_kill, native_term::native_term_create, native_term::native_term_destroy, native_term::native_term_reap_all, native_term::native_term_gpu_info, native_term::native_term_show, native_term::native_term_hide, native_term::native_term_resize, native_term::native_term_set_region, native_term::native_term_frame_sync, native_term::native_term_attach_pty, native_term::native_term_detach_pty, native_term::native_term_propose_dimensions, native_term::native_term_set_theme, native_term::native_term_set_font, native_term::native_term_set_render_opts, native_term::native_term_list_mono_fonts, native_term::native_term_set_cursor_style, native_term::native_term_set_focused, native_term::native_term_set_hover_link, native_term::native_term_get_metrics, native_term::native_term_set_composer_enabled, native_term::native_term_set_copy_on_select, native_term::native_term_copy_selection, native_term::native_term_paste_clipboard, native_term::native_term_focus_keyboard, native_term::native_term_debug_inject_bytes, native_term::native_term_debug_stats, native_term::native_term_get_buffer_lines, native_term::native_term_get_viewport_state, native_term::native_term_get_selection, native_term::native_term_scroll_to_bottom, native_term::native_term_scroll_to_line, native_term::native_term_clear, native_term::native_term_reset, native_term::native_term_search, native_term::native_term_search_clear, native_term::native_term_set_search_highlights, native_term::native_term_tui_scroll, native_term::native_term_set_wheel_acceleration, native_term::native_term_set_prompt_nav, native_term::native_term_set_prompt_jump, browser_view::browser_view_create, browser_view::browser_view_destroy, browser_view::browser_view_reap_all, browser_view::browser_view_show, browser_view::browser_view_hide, browser_view::browser_view_set_bounds, browser_view::browser_view_navigate, browser_view::browser_view_back, browser_view::browser_view_forward, browser_view::browser_view_reload, browser_view::browser_view_hard_reload, browser_view::browser_view_focus, browser_view::browser_view_url, browser_view::browser_view_eval, browser_view::browser_view_enable_devtools, browser_view::browser_view_allow_download, browser_view::browser_view_deny_download, browser_view::browser_view_set_prompt_downloads, overlay::overlay_set_region, overlay::overlay_set_focusable, file_watch::watch_file, file_watch::unwatch_file, screenshots::screenshots_resolve_folder, screenshots::screenshots_list_recent, screenshots::screenshots_find_original, screenshots::screenshots_delete, screenshots::screenshots_watch_start, screenshots::screenshots_watch_stop, screenshots::screenshots_overwrite, fs_ops::fs_rename, fs_ops::fs_delete_to_trash, fs_ops::fs_create_file, fs_ops::fs_create_dir, wsl_health::wsl_ensure_memory_reclaim, wsl_health::wsl_pane_activity, wsl_health::claude_session_activity_mtime, wsl_health::wsl_shutdown, knowledge::knowledge_status, knowledge::knowledge_open, knowledge::knowledge_close, knowledge::knowledge_remove, knowledge::knowledge_world, knowledge::knowledge_set_timezone, knowledge::knowledge_rescan, knowledge::knowledge_list_notes, knowledge::knowledge_get_note, knowledge::knowledge_create_note, knowledge::knowledge_update_note, knowledge::knowledge_archive_note, knowledge::knowledge_restore_note, knowledge::knowledge_rename_note, knowledge::knowledge_search, knowledge::knowledge_resolve_refs, knowledge::knowledge_history, knowledge::knowledge_get_revision, knowledge::knowledge_restore_revision, knowledge::knowledge_list_conflicts, knowledge::knowledge_get_conflict, knowledge::knowledge_resolve_conflict, knowledge::knowledge_update_state, knowledge::knowledge_add_decision, knowledge::knowledge_add_learning, knowledge::knowledge_create_handoff, knowledge::knowledge_list_handoffs, knowledge::knowledge_latest_handoff, knowledge::knowledge_consume_handoff, knowledge::knowledge_list_tasks, knowledge::knowledge_create_task, knowledge::knowledge_update_task, knowledge::knowledge_backlinks, knowledge::knowledge_link_entities, knowledge::knowledge_recent_changes, knowledge::knowledge_set_policy, knowledge::knowledge_append_gitignore, knowledge::knowledge_agent_instructions_status, knowledge::knowledge_append_agent_instructions, knowledge::knowledge_mark_own_edit, knowledge::knowledge_pane_update, knowledge::knowledge_mcp_connections, knowledge::knowledge_respond_approval, knowledge::knowledge_adapter_path, knowledge::knowledge_record_context, knowledge::knowledge_mcp_status, knowledge::knowledge_mcp_status_windows, knowledge::knowledge_mcp_status_native, knowledge::knowledge_mcp_install, knowledge::knowledge_mcp_install_direct, knowledge::knowledge_mcp_remove, knowledge::knowledge_mcp_remove_direct])
         .setup(|app| {
             // A3: build the shared wgpu Instance+Adapter on a background thread
             // NOW, so the one-time driver/DXGI enumeration (~534ms measured on
@@ -11665,29 +10969,34 @@ url = "https://mcp.atlassian.com/v1/mcp/authv2"
     }
 
     #[test]
-    fn gemini_finds_atlassian_at_any_depth() {
-        // Today's shape: top-level `mcpServers`.
-        let top: serde_json::Value = serde_json::from_str(
-            r#"{"model":{"name":"x"},"mcpServers":{"atlassian":{"url":"https://mcp.atlassian.com/v1/mcp/authv2","type":"http"}}}"#,
-        )
-        .unwrap();
-        assert_eq!(find_atlassian_in_gemini_settings(&top).as_deref(), Some("atlassian"));
+    fn agy_reads_project_then_user_mcp_and_ignores_old_cli_settings() {
+        let root = crate::knowledge::testutil::TestDir::new();
+        let home = root.path();
+        let project = home.join("example");
+        std::fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+        std::fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        std::fs::create_dir_all(project.join(".agents")).unwrap();
+        let read = || jira_mcp_status_for_home(
+            JiraCli::parse(Some("agy")), Some(home.to_path_buf()), Some(project.display().to_string()),
+        );
+        let config = r#"{"mcpServers":{"tickets":{"serverUrl":"https://mcp.atlassian.com/v1/mcp/authv2","disabled":false}}}"#;
+        std::fs::write(home.join(".gemini/settings.json"), config).unwrap();
+        assert!(read().checked && !read().configured);
+        std::fs::write(home.join(".gemini/config/mcp_config.json"), config).unwrap();
+        let global = read();
+        assert_eq!((global.name.as_str(), global.scope.as_str()), ("tickets", "user"));
 
-        // Nested, in case the settings schema moves again — the whole reason
-        // this walks the tree instead of reading one fixed key.
-        let nested: serde_json::Value =
-            serde_json::from_str(r#"{"mcp":{"mcpServers":{"jira-things":{"httpUrl":"https://example.test"}}}}"#)
-                .unwrap();
-        assert_eq!(find_atlassian_in_gemini_settings(&nested).as_deref(), Some("jira-things"));
-
-        let empty: serde_json::Value = serde_json::from_str(r#"{"mcpServers":{}}"#).unwrap();
-        assert!(find_atlassian_in_gemini_settings(&empty).is_none());
+        let local = project.join(".agents/mcp_config.json");
+        std::fs::write(&local, config.replace("tickets", "support")).unwrap();
+        let hit = read();
+        assert_eq!((hit.name.as_str(), hit.scope.as_str()), ("support", "project"));
+        std::fs::write(&local, "{").unwrap();
+        assert!(!read().checked);
     }
 
     /// EVERY add is wrapped in a deadline — an unbounded one leaves the
     /// Settings button spinning with no way back. Codex's is the short,
-    /// expected one; Gemini's `--scope user` must survive edits, because its
-    /// own default is project scope.
+    /// expected one. Antigravity uses --type and always writes globally.
     #[test]
     fn every_add_command_is_bounded_and_shaped_per_cli() {
         assert_eq!(
@@ -11695,10 +11004,10 @@ url = "https://mcp.atlassian.com/v1/mcp/authv2"
             format!("timeout 8 codex mcp add atlassian --url {ATLASSIAN_MCP_URL}"),
         );
         assert_eq!(
-            jira_mcp_add_command(JiraCli::Gemini),
-            format!("timeout 45 gemini mcp add --transport http --scope user atlassian {ATLASSIAN_MCP_URL}"),
+            jira_mcp_add_command(JiraCli::Agy),
+            format!(r#"timeout 45 env PATH="$HOME/.local/bin:$PATH" agy mcp add --type http atlassian {ATLASSIAN_MCP_URL}"#),
         );
-        for cli in [JiraCli::Claude, JiraCli::Codex, JiraCli::Gemini] {
+        for cli in [JiraCli::Claude, JiraCli::Codex, JiraCli::Agy] {
             assert!(jira_mcp_add_command(cli).starts_with("timeout "), "{} unbounded", cli.binary());
         }
         assert!(jira_mcp_add_command(JiraCli::Claude).contains("--scope user"));
@@ -11720,7 +11029,7 @@ url = "https://mcp.atlassian.com/v1/mcp/authv2"
 
     /// EVERY login is wrapped in a deadline for the same reason as the adds —
     /// and only the CLIs that HAVE a headless login get a command at all;
-    /// Gemini's `None` is what routes it to the spawn-a-pane path instead.
+    /// Antigravity's `None` is what routes it to the spawn-a-pane path instead.
     #[test]
     fn login_commands_are_bounded_and_exist_only_where_supported() {
         assert_eq!(
@@ -11731,8 +11040,8 @@ url = "https://mcp.atlassian.com/v1/mcp/authv2"
             jira_mcp_login_command(JiraCli::Codex, "atlassian").as_deref(),
             Some("timeout 300 codex mcp login 'atlassian'"),
         );
-        assert!(jira_mcp_login_command(JiraCli::Gemini, "atlassian").is_none());
-        assert!(jira_mcp_login_args(JiraCli::Gemini, "atlassian").is_none());
+        assert!(jira_mcp_login_command(JiraCli::Agy, "atlassian").is_none());
+        assert!(jira_mcp_login_args(JiraCli::Agy, "atlassian").is_none());
         // A renamed server signs in under ITS name, not the canonical one.
         assert_eq!(
             jira_mcp_login_args(JiraCli::Claude, "support"),
@@ -11752,8 +11061,8 @@ url = "https://mcp.atlassian.com/v1/mcp/authv2"
         assert_eq!(parse_claude_mcp_auth("atlassian:\n  Status: ✘ Failed to connect"), None);
         assert_eq!(parse_claude_mcp_auth(""), None);
         assert_eq!(parse_claude_mcp_auth("No MCP server found with name: atlassian"), None);
-        // Gemini never probes.
-        assert_eq!(parse_mcp_auth(JiraCli::Gemini, CLAUDE_MCP_GET_CONNECTED, "atlassian"), None);
+        // Antigravity never probes.
+        assert_eq!(parse_mcp_auth(JiraCli::Agy, CLAUDE_MCP_GET_CONNECTED, "atlassian"), None);
     }
 
     /// Only the row that starts with the server's own name may answer —
@@ -11809,7 +11118,9 @@ url = "https://mcp.atlassian.com/v1/mcp/authv2"
         assert!(script.contains(r#"'/srv/it'\''s here; rm -rf ~/.mcp.json'"#), "{script}");
         // Codex has no project scope, so it never cats a project file at all.
         assert!(!jira_mcp_probe_script(JiraCli::Codex, Some(nasty)).contains("rm -rf"));
-        assert!(jira_mcp_probe_script(JiraCli::Gemini, Some("/p")).contains("/p/.gemini/settings.json"));
+        let agy = jira_mcp_probe_script(JiraCli::Agy, Some("/p"));
+        assert!(agy.contains("/p/.agents/mcp_config.json"));
+        assert!(agy.contains("$HOME/.gemini/config/mcp_config.json"));
         // No project → no second cat, and still a well-formed script.
         assert!(jira_mcp_probe_script(JiraCli::Claude, None).ends_with("exit 0"));
     }

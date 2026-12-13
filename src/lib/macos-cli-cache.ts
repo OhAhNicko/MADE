@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { AI_CLIS } from "./cli-catalog";
 
 interface NativeCliCache {
   resolvedPaths: Record<string, string>;
@@ -43,7 +44,7 @@ export async function resolveNativeCliPaths(): Promise<void> {
   resolving = true;
   try {
     const result = await invoke<Record<string, string>>("native_resolve_cli_env", {
-      cliNames: ["claude", "codex", "gemini"],
+      cliNames: AI_CLIS,
     });
     const resolvedPaths: Record<string, string> = {};
     for (const [key, value] of Object.entries(result)) {

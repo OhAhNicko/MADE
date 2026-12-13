@@ -23,8 +23,7 @@ export interface JiraTicketResult {
   /** Which CLI the ticket pane runs. */
   cli: JiraCli;
   /** Model for the ticket pane, or null for the CLI's own default. Claude takes
-   *  a tier alias (resolved to that tier's latest release); Codex and Gemini
-   *  have no aliases, so theirs is a literal slug. */
+   *  a tier alias. Codex and Antigravity use their own model IDs. */
   model: string | null;
   /** CLI group folder the pane spawns in, or null for the project's fallback.
    *  Only ever non-null when the request asked for the group picker. */
@@ -59,9 +58,7 @@ const ACRONYM_RE = /^[A-Z][A-Z0-9_]*$/;
 
 /** Claude `--model` aliases — the CLI maps each to the latest model of that
  *  tier, so these never go stale on a release. null = don't pass the flag.
- *  Codex and Gemini have no equivalent (their `-m` takes versioned slugs like
- *  `gpt-5.6-sol` / `gemini-3.1-pro-preview`), which is why only Claude gets
- *  tiles and the other two get a text field. */
+ *  Codex and Antigravity use a text field for their model IDs. */
 const MODEL_OPTIONS: { label: string; value: string | null }[] = [
   { label: "Default", value: null },
   { label: "Fable", value: "fable" },
@@ -73,7 +70,7 @@ const MODEL_OPTIONS: { label: string; value: string | null }[] = [
 const CLI_OPTIONS: { label: string; value: JiraCli }[] = [
   { label: "Claude", value: "claude" },
   { label: "Codex", value: "codex" },
-  { label: "Gemini", value: "gemini" },
+  { label: "Antigravity CLI", value: "agy" },
 ];
 
 /** One height for every control in the CLI/model rows — see `tileStyle`. */
@@ -82,7 +79,7 @@ const MODEL_ROW_HEIGHT = 28;
 const MODEL_PLACEHOLDER: Record<JiraCli, string> = {
   claude: "",
   codex: "gpt-5.6-sol — blank for Codex's default",
-  gemini: "gemini-3.1-pro-preview — blank for Gemini's default",
+  agy: "Model from agy models (optional)",
 };
 
 export default function NewJiraTicketModal() {
@@ -97,7 +94,7 @@ export default function NewJiraTicketModal() {
   const [modelByCli, setModelByCli] = useState<Record<JiraCli, string | null>>({
     claude: null,
     codex: null,
-    gemini: null,
+    agy: null,
   });
   const [baseUrlValue, setBaseUrlValue] = useState("");
   const [acronymOpen, setAcronymOpen] = useState(false);
@@ -147,7 +144,7 @@ export default function NewJiraTicketModal() {
       setModelByCli({
         claude: store.jiraClaudeModel ?? null,
         codex: store.jiraCodexModel ?? null,
-        gemini: store.jiraGeminiModel ?? null,
+        agy: store.jiraAgyModel ?? null,
       });
       setBaseUrlValue("");
       setAcronymOpen(false);
@@ -200,7 +197,7 @@ export default function NewJiraTicketModal() {
       if (cli !== store.jiraCli) store.setJiraCli(cli);
       if (modelByCli.claude !== store.jiraClaudeModel) store.setJiraClaudeModel(modelByCli.claude);
       if (modelByCli.codex !== store.jiraCodexModel) store.setJiraCodexModel(modelByCli.codex);
-      if (modelByCli.gemini !== store.jiraGeminiModel) store.setJiraGeminiModel(modelByCli.gemini);
+      if (modelByCli.agy !== store.jiraAgyModel) store.setJiraAgyModel(modelByCli.agy);
       const group = showGroups ? cliGroups.find((g) => g.id === groupId) : undefined;
       if (showGroups && projectDir) {
         store.setJiraLastGroup(projectDir, group?.id);
@@ -527,9 +524,7 @@ export default function NewJiraTicketModal() {
                   ))}
                 </div>
               ) : (
-                // Codex and Gemini take versioned slugs with no alias layer, so a
-                // fixed tile list would rot on every vendor release. Blank = no
-                // flag at all, which leaves the CLI on its own default.
+                // Leave the field blank for the CLI’s default model.
                 <input
                   value={modelByCli[cli] ?? ""}
                   onChange={(e) => {

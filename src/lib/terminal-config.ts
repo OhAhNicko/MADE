@@ -38,16 +38,6 @@ function stripTrailingSep(p: string): string {
   return p.replace(/[\\/]+$/, "");
 }
 
-/** Returns the YOLO/skip-permissions flag for a given CLI, or null if not applicable. */
-export function getYoloFlag(type: TerminalType): string | null {
-  switch (type) {
-    case "claude": return "--dangerously-skip-permissions";
-    case "codex": return "--yolo";
-    case "gemini": return "--yolo";
-    default: return null;
-  }
-}
-
 // Base configs for each terminal type.
 const TERMINAL_CONFIGS_BASE: Record<TerminalType, TerminalConfig> = {
   claude: {
@@ -62,10 +52,10 @@ const TERMINAL_CONFIGS_BASE: Record<TerminalType, TerminalConfig> = {
     label: "Codex CLI",
     description: "OpenAI's coding CLI",
   },
-  gemini: {
+  agy: {
     command: "wsl.exe",
-    args: ["--", "bash", "-lic", "export TERM=xterm-256color COLORTERM=truecolor; exec gemini"],
-    label: "Gemini CLI",
+    args: ["--", "bash", "-lic", "export TERM=xterm-256color COLORTERM=truecolor; exec agy"],
+    label: "Antigravity CLI",
     description: "Google's AI coding CLI",
   },
   shell: {
@@ -96,10 +86,10 @@ const TERMINAL_CONFIGS_WINDOWS: Record<TerminalType, TerminalConfig> = {
     label: "Codex CLI",
     description: "OpenAI's coding CLI",
   },
-  gemini: {
-    command: "gemini",
+  agy: {
+    command: "agy",
     args: [],
-    label: "Gemini CLI",
+    label: "Antigravity CLI",
     description: "Google's AI coding CLI",
   },
   shell: {
@@ -130,10 +120,10 @@ const TERMINAL_CONFIGS_NATIVE: Record<TerminalType, TerminalConfig> = {
     label: "Codex CLI",
     description: "OpenAI's coding CLI",
   },
-  gemini: {
-    command: "gemini",
+  agy: {
+    command: "agy",
     args: [],
-    label: "Gemini CLI",
+    label: "Antigravity CLI",
     description: "Google's AI coding CLI",
   },
   shell: {
@@ -354,17 +344,11 @@ const WSLENV_PANE_EXPORT = 'export WSLENV="${WSLENV:+$WSLENV:}MADE_PANE_ID/w"';
 /**
  * How a CLI takes its FIRST prompt at launch and still stays interactive.
  *
- * Claude and Codex read it as a positional and drop into their TUI with the
- * work already running. Gemini does NOT: its `isHeadlessMode` returns true the
- * moment a positional query exists, so `gemini "…"` answers once and exits —
- * a Jira pane spawned that way would vanish as soon as it replied. `-i` is the
- * flag that runs a prompt AND stays interactive.
- *
- * Claude's positional must stay last in the arg list (see the call sites);
- * Gemini's flag pair is order-independent.
+ * Antigravity takes its initial interactive prompt via -i. Claude and Codex
+ * take a positional argument, which must be last for Claude.
  */
 export function firstPromptArgs(type: TerminalType, prompt: string): string[] {
-  return type === "gemini" ? ["-i", prompt] : [prompt];
+  return type === "agy" ? ["-i", prompt] : [prompt];
 }
 
 export function claudeSessionIdArgs(
@@ -435,7 +419,7 @@ export function getTerminalConfig(type: TerminalType, sessionResumeId?: string, 
   }
 
   // WSL backend (default). Shell type still spawns powershell.exe on Windows
-  // (we're not in a WSL pane — that's claude/codex/gemini). Apply the same
+  // (we're not in a WSL pane — that's claude/codex/agy). Apply the same
   // cwd-injection so PS drops the user straight into WSL bash at the project.
   const base = TERMINAL_CONFIGS_BASE[type];
   if (type === "shell" || type === "devserver") {
@@ -496,8 +480,9 @@ export function getTerminalConfig(type: TerminalType, sessionResumeId?: string, 
   // This matches the manual `cd /path && claude --resume <uuid>` that works.
   // When wslCwd is provided, cd is inside bash (no wsl.exe --cd flag needed).
   const suffixParts = [...extra, ...resumeArgs];
-  if (suffixParts.length > 0 || (cachedPath && cliPath)) {
-    const execCmd = cliPath ?? base.args[base.args.length - 1];
+  if (type === "agy" || suffixParts.length > 0 || (cachedPath && cliPath)) {
+    const execCmd = cliPath ?? type;
+    const pathExport = type === "agy" && !cliPath ? 'export PATH="$HOME/.local/bin:$PATH"; ' : "";
     // Quote the exec path and every arg so paths with `(`, spaces, or quotes
     // (e.g. `/mnt/c/Program Files (x86)/...`) don't blow up bash.
     const fullCmd = [sh(execCmd), ...suffixParts.map(sh)].join(" ");
@@ -510,7 +495,7 @@ export function getTerminalConfig(type: TerminalType, sessionResumeId?: string, 
       : "";
     return {
       ...base,
-      args: [...distroArgs, "--", "bash", "-lic", `export TERM=xterm-256color COLORTERM=truecolor${paneExport}; ${idExport}${cdPart}exec ${fullCmd}`],
+      args: [...distroArgs, "--", "bash", "-lic", `export TERM=xterm-256color COLORTERM=truecolor${paneExport}; ${idExport}${pathExport}${cdPart}exec ${fullCmd}`],
     };
   }
 
@@ -596,11 +581,12 @@ export function getPooledInitCommand(type: TerminalType, wslCwd?: string, sessio
     parts.push(`cd ${sh(wslCwd)}`);
   }
 
-  // Clear the screen before exec so startup noise from Codex/Gemini is never visible.
+  // Clear the screen before exec so startup noise from Codex/Antigravity is never visible.
   parts.push("printf '\\033[2J\\033[H'");
   if (loginFallback) {
     // Exported vars (TERM, MADE_PANE_ID) and the cd survive the exec into the
     // login shell. Double sh(): the inner command is one -c argument.
+    if (type === "agy") parts.push('export PATH="$HOME/.local/bin:$PATH"');
     parts.push(`exec bash -lic ${sh(`exec ${sh(type)}${extraSuffix}${resumeSuffix}`)}`);
   } else {
     parts.push(`exec ${sh(cliPath!)}${extraSuffix}${resumeSuffix}`);
@@ -668,6 +654,7 @@ function getRemoteExecCommand(
    */
   const execLine = (bin: string): string => {
     const inner = [bin, ...resumeArgs, ...extraArgs].map(sh).join(" ");
+    if (type === "agy") return `export PATH="$HOME/.local/bin:$PATH"; exec ` + inner;
     if (type !== "claude" || !sessionResumeId || !remoteCwd) return `exec ${inner}`;
     // The id lands inside a double-quoted path — accept only uuid-shaped ids.
     if (!/^[0-9a-fA-F-]{8,64}$/.test(sessionResumeId)) return `exec ${inner}`;
@@ -726,8 +713,8 @@ function getRemoteExecCommand(
       return cliExec("claude");
     case "codex":
       return cliExec("codex");
-    case "gemini":
-      return cliExec("gemini");
+    case "agy":
+      return cliExec("agy");
     case "shell":
       // Land the user in their actual login shell when known, not blindly bash.
       return `exec ${execShell ?? "bash"} -l`;
@@ -790,7 +777,7 @@ export function getSshCommand(
   // preamble below — the keychain watcher in the PTY hooks answers its password sentinel.
   // The preamble is gated by needsKeychainUnlock — the SAME condition that attaches the
   // watcher, and it must stay that way: a preamble without a watcher parks the pane at
-  // the remote `read` with nothing to answer it. Claude panes only; codex/gemini keep
+  // the remote `read` with nothing to answer it. Claude panes only; codex/agy keep
   // their logins in plain files that read fine over SSH, and shell/dev-server panes
   // sign in to nothing.
   // Optional fallback (claudeAuth "token"): inject the long-lived OAuth token

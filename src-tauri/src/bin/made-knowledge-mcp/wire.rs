@@ -41,7 +41,7 @@ pub struct Hello {
     pub kind: String,
     pub v: u32,
     pub token: String,
-    /// `claude` | `codex` | `gemini` | `unknown` — from `--agent`, which each
+    /// `claude` | `codex` | `agy` | `unknown` — from `--agent`, which each
     /// CLI's own MCP registration bakes in. A model cannot reach it.
     pub agent: String,
     pub pid: u32,

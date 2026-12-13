@@ -27,8 +27,8 @@ export function useAiTimeTracker(): void {
       if (!terminalId || !durationMs || durationMs < 0) return;
 
       // Only track AI CLI types
-      const cli = terminalType as "claude" | "codex" | "gemini";
-      if (cli !== "claude" && cli !== "codex" && cli !== "gemini") return;
+      const cli = terminalType as "claude" | "codex" | "agy";
+      if (cli !== "claude" && cli !== "codex" && cli !== "agy") return;
 
       // Look up working dir from terminal store
       const terminals = useAppStore.getState().terminals;

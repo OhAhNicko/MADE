@@ -1,3 +1,4 @@
+import { AntigravityIcon } from "./AntigravityIcon";
 import { useState, useRef, useEffect, useCallback } from "react";
 import type { TerminalBackend, TerminalType } from "../types";
 import { TERMINAL_CONFIGS } from "../lib/terminal-config";
@@ -35,16 +36,8 @@ function ToolIcon({ type, size = 18 }: { type: TerminalType; size?: number }) {
           />
         </svg>
       );
-    case "gemini":
-      return (
-        <svg width={size} height={size} viewBox="0 0 16 16" fill="none">
-          <circle cx="8" cy="8" r="6" fill="#8e75f0" />
-          <path
-            d="M8 3C8 3 11 6 11 8C11 10 8 13 8 13C8 13 5 10 5 8C5 6 8 3 8 3Z"
-            fill="#0d1117"
-          />
-        </svg>
-      );
+    case "agy":
+      return <AntigravityIcon size={size} />;
     case "shell":
       return (
         <svg width={size} height={size} viewBox="0 0 16 16" fill="none">
@@ -79,7 +72,7 @@ function ToolIcon({ type, size = 18 }: { type: TerminalType; size?: number }) {
   }
 }
 
-const TOOL_ORDER: TerminalType[] = ["claude", "codex", "gemini", "shell"];
+const TOOL_ORDER: TerminalType[] = ["claude", "codex", "agy", "shell"];
 
 interface MenuItem {
   type: TerminalType;

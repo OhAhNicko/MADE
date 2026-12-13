@@ -58,7 +58,7 @@ function agentTargetOrReason(): { terminalId: string } | { reason: string } {
   const terminalId = resolveCaretTerminalId();
   if (!terminalId) return { reason: "No active agent pane" };
   const term = useAppStore.getState().terminals[terminalId];
-  const isAgent = term?.type === "claude" || term?.type === "codex" || term?.type === "gemini";
+  const isAgent = term?.type === "claude" || term?.type === "codex" || term?.type === "agy";
   if (!isAgent) return { reason: "No active agent pane" };
   return { terminalId };
 }
@@ -511,8 +511,8 @@ export default function KnowledgeSidebar({ tabDir, serverId, isJiraProject, onOp
       choices: [
         {
           id: "add",
-          label: "Add it to CLAUDE.md, AGENTS.md, GEMINI.md",
-          detail: "Existing files get the section; CLAUDE.md is created if none exist.",
+          label: "Add it to existing instruction files",
+          detail: "Updates CLAUDE.md and AGENTS.md. Creates AGENTS.md if neither exists.",
         },
         {
           id: "skip",

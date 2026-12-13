@@ -24,7 +24,7 @@ export async function readSessionsIndex(
   serverId?: string,
   /**
    * Which CLI's sessions to list. Defaults to Claude, which is all this
-   * returned for its first year — Codex and Gemini sessions existed on disk but
+   * returned for its first year — Codex and Antigravity sessions existed on disk but
    * had no reader, so their picker could only show what MADE had itself
    * registered and a session started outside MADE was unresumable.
    */
@@ -32,12 +32,17 @@ export async function readSessionsIndex(
 ): Promise<SessionIndexEntry[]> {
   try {
     let raw: string;
-    if (terminalType === "codex" || terminalType === "gemini") {
-      // No SSH reader for these two: the remote commands are Claude-shaped
-      // (they fetch `~/.claude/projects/<key>/sessions-index.json`), and Codex
-      // needs a SQLite query on the far end rather than a file read. A remote
-      // Codex/Gemini pane keeps the registry-only list it has always had.
-      if (backend === "ssh") return [];
+    if (terminalType === "codex" || terminalType === "agy") {
+      if (backend === "ssh") {
+        if (terminalType !== "agy") return [];
+        const server = useAppStore.getState().servers.find(s => s.id === serverId);
+        if (!server?.sshKeyPath || server.authMethod !== "ssh-key") return [];
+        raw = await invoke<string>("read_agy_sessions_index_ssh", {
+          host: server.host, username: server.username, identityFile: server.sshKeyPath,
+          remoteProjectPath: projectPath,
+        });
+        return JSON.parse(raw) as SessionIndexEntry[];
+      }
       if (backend === "native") {
         raw = await invoke<string>("read_cli_sessions_index_native", { terminalType, projectPath });
       } else if (backend === "windows") {
@@ -185,42 +190,6 @@ export async function setClaudeNotifChannel(
   }
   const distro = getCachedDistro();
   return await invoke<string>("set_claude_notif_channel", { channel, distro: distro || null });
-}
-
-/**
- * Gemini desktop notifications — `general.enableNotifications` in
- * `~/.gemini/settings.json`. Unlike Claude's channel (setter-only), Gemini has
- * a read-back so the Settings row can show the LIVE state, including a
- * Gemini-side `/settings` change MADE never made.
- *
- * `null` = key (or file) absent — Gemini's default, notifications OFF.
- * SSH is unsupported (no remote config edit); callers skip that backend.
- */
-export async function getGeminiNotifications(
-  backend: TerminalBackend,
-): Promise<boolean | null> {
-  if (backend === "native") {
-    return await invoke<boolean | null>("get_gemini_notifications_native");
-  } else if (backend === "windows") {
-    return await invoke<boolean | null>("get_gemini_notifications_windows");
-  }
-  const distro = getCachedDistro();
-  return await invoke<boolean | null>("get_gemini_notifications", { distro: distro || null });
-}
-
-/** Same conservative write contract as setClaudeNotifChannel: resolves to the
- * path written; unparseable JSON throws and nothing is modified. */
-export async function setGeminiNotifications(
-  enabled: boolean,
-  backend: TerminalBackend,
-): Promise<string> {
-  if (backend === "native") {
-    return await invoke<string>("set_gemini_notifications_native", { enabled });
-  } else if (backend === "windows") {
-    return await invoke<string>("set_gemini_notifications_windows", { enabled });
-  }
-  const distro = getCachedDistro();
-  return await invoke<string>("set_gemini_notifications", { enabled, distro: distro || null });
 }
 
 /**

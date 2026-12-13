@@ -14,6 +14,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useAppStore } from "../store";
 import type { RemoteServer, RemoteCliShells, TerminalType } from "../types";
+import { AI_CLIS, isAiCli } from "./cli-catalog";
 
 const inflight = new Map<string, Promise<RemoteCliShells | null>>();
 
@@ -41,7 +42,7 @@ export function parseCliShellProbe(raw: string): RemoteCliShells {
   // Per CLI, prefer the login shell's env; else the first shell that resolves
   // it (probe order zsh, bash).
   const cli: RemoteCliShells["cli"] = {};
-  for (const name of ["claude", "codex", "gemini"] as const) {
+  for (const name of AI_CLIS) {
     const hits = found.filter((f) => f.cli === name);
     if (hits.length === 0) continue;
     const preferred = hits.find((h) => h.shell === defaultShell) ?? hits[0];
@@ -104,7 +105,7 @@ export function pickExecShell(
   type: TerminalType,
 ): string | undefined {
   if (!info) return undefined;
-  if (type === "claude" || type === "codex" || type === "gemini") return info.cli[type];
+  if (isAiCli(type)) return info.cli[type];
   // shell / devserver panes: land the user in their actual login shell.
   return info.defaultShell && SHELL_NAME_RE.test(info.defaultShell) ? info.defaultShell : undefined;
 }

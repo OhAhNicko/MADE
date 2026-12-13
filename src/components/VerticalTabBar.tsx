@@ -73,7 +73,7 @@ export default function VerticalTabBar() {
   }, []);
 
   // Poll terminal-activity state once per second so the per-tab WIP badge
-  // updates while AI CLIs (Claude/Codex/Gemini) are streaming output.
+  // updates while AI CLIs (Claude/Codex/Antigravity) are streaming output.
   // Mirrors horizontal TabBar's activityTick — without it, isTerminalActive()
   // values are read once at mount and never refreshed.
   const [, setActivityTick] = useState(0);

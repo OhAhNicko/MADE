@@ -477,7 +477,7 @@ export function appendGitignore(projectPath: string): Promise<void> {
   return write<void>("knowledge_append_gitignore", { projectPath });
 }
 
-/** One of CLAUDE.md / AGENTS.md / GEMINI.md, as the service sees it. */
+/** One of CLAUDE.md / AGENTS.md, as the service sees it. */
 export interface AgentInstructionsFile {
   name: string;
   exists: boolean;

@@ -296,7 +296,7 @@ pub trait NativeTermWindow: Send {
 
     /// Opt this pane into the readline key translations (Ctrl+Backspace,
     /// Ctrl+Left/Right, Ctrl+Z) and Shift+Enter-as-newline. Off by default so
-    /// shell, Codex, Gemini and Claude's non-fullscreen mode keep stock
+    /// shell, Codex, Antigravity and Claude's non-fullscreen mode keep stock
     /// behaviour — those bindings are specific to Claude's fullscreen input
     /// layer, which reads readline tokens.
     fn set_prompt_nav(&mut self, _on: bool) -> Result<(), String> {
@@ -307,7 +307,7 @@ pub trait NativeTermWindow: Send {
     /// alternate screen) for message navigation.
     ///
     /// SEPARATE from `set_prompt_nav` on purpose. That flag used to gate both,
-    /// so extending message navigation to Codex and Gemini would have dragged
+    /// so extending message navigation to Codex and Antigravity would have dragged
     /// Claude's readline translations along with it and changed what those CLIs
     /// receive for Ctrl+Backspace and Shift+Enter.
     fn set_prompt_jump(&mut self, _on: bool) -> Result<(), String> {

@@ -21,7 +21,7 @@ export interface TranscribeOpts {
  * Mixed English/Swedish on purpose, since the user toggles between languages.
  */
 export const EZYDEV_VOCABULARY =
-  "MADE, Claude, Claude Code, Codex, Gemini, " +
+  "MADE, Claude, Claude Code, Codex, Antigravity, " +
   "pane, browser, terminal, tab, kanban, " +
   "öppna, stäng, byt flik, terminal, fönster, ny pane, sidopanelen.";
 

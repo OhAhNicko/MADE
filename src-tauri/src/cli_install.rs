@@ -1,4 +1,4 @@
-//! Install a missing AI CLI (claude / codex / gemini) on the backend a pane is
+//! Install a missing AI CLI (claude / codex / agy) on the backend a pane is
 //! actually going to run on, streaming the installer's output back live.
 //!
 //! Opening a Codex pane on a machine without Codex used to produce a dead
@@ -31,8 +31,8 @@
 //! - **Claude gets ONE fallback.** Its native installer needs `curl`; when that
 //!   fails (no curl, a 403, a musl box with no bash) the ladder drops to
 //!   `npm install -g @anthropic-ai/claude-code` in the same streamed session and
-//!   says so in the log. Codex and Gemini ship only on npm, so they have no
-//!   second rung.
+//!   says so in the log. Codex uses npm. Antigravity uses Google's standalone
+//!   installer and requires no Node runtime.
 //!
 //! Cancelling kills the local child (`wsl.exe` / `ssh` / `npm`). A remote
 //! installer already past the handshake may still finish on the server — the
@@ -73,7 +73,7 @@ const EXIT_NOT_SPAWNED: i32 = 127;
 pub enum AiCli {
     Claude,
     Codex,
-    Gemini,
+    Antigravity,
 }
 
 impl AiCli {
@@ -81,7 +81,7 @@ impl AiCli {
         match s {
             "claude" => Ok(Self::Claude),
             "codex" => Ok(Self::Codex),
-            "gemini" => Ok(Self::Gemini),
+            "agy" => Ok(Self::Antigravity),
             other => Err(format!("unknown CLI: {other}")),
         }
     }
@@ -91,43 +91,45 @@ impl AiCli {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
-            Self::Gemini => "gemini",
-        }
-    }
-
-    fn npm_package(self) -> &'static str {
-        match self {
-            Self::Claude => "@anthropic-ai/claude-code",
-            Self::Codex => "@openai/codex",
-            Self::Gemini => "@google/gemini-cli",
+            Self::Antigravity => "agy",
         }
     }
 }
 
+const CLAUDE_NPM: &str = "npm install -g @anthropic-ai/claude-code";
+const CODEX_NPM: &str = "npm install -g @openai/codex";
+
 /// Install commands for a Unix-ish target (WSL, macOS, Linux, SSH), in ladder
 /// order: try the first, and only on failure try the next.
 fn unix_ladder(cli: AiCli) -> Vec<String> {
-    let npm = format!("npm install -g {}", cli.npm_package());
     match cli {
         // Native installer first: it needs no Node at all, which is the
         // likeliest thing to be missing on a remote box, and it self-updates
         // afterwards.
         AiCli::Claude => vec![
             "curl -fsSL https://claude.ai/install.sh | bash".to_string(),
-            npm,
+            CLAUDE_NPM.to_owned(),
         ],
-        AiCli::Codex | AiCli::Gemini => vec![npm],
+        AiCli::Codex => vec![CODEX_NPM.to_owned()],
+        AiCli::Antigravity => {
+            vec!["curl -fsSL https://antigravity.google/cli/install.sh | bash".to_owned()]
+        }
     }
 }
 
-/// Same ladder for native Windows. The Claude installer is a PowerShell
-/// one-liner there, and npm has to be reached as `npm.cmd` through `cmd /C`
+/// Same ladder for native Windows. The native installers use PowerShell,
+/// and npm has to be reached as `npm.cmd` through `cmd /C`
 /// (PATHEXT resolution — `Command::new("npm")` finds nothing).
 fn windows_ladder(cli: AiCli) -> Vec<String> {
-    let npm = format!("npm install -g {}", cli.npm_package());
     match cli {
-        AiCli::Claude => vec!["irm https://claude.ai/install.ps1 | iex".to_string(), npm],
-        AiCli::Codex | AiCli::Gemini => vec![npm],
+        AiCli::Claude => vec![
+            "irm https://claude.ai/install.ps1 | iex".to_owned(),
+            CLAUDE_NPM.to_owned(),
+        ],
+        AiCli::Codex => vec![CODEX_NPM.to_owned()],
+        AiCli::Antigravity => {
+            vec!["irm https://antigravity.google/cli/install.ps1 | iex".to_owned()]
+        }
     }
 }
 
@@ -213,7 +215,7 @@ fn command_for(target: &Target, body: &str) -> Result<Command, String> {
             c
         }
         Target::Windows => {
-            // The Claude installer is PowerShell; everything else is npm, which
+            // Native installers use PowerShell. Everything else is npm, which
             // only resolves as npm.cmd through a shell.
             if body.starts_with("irm ") {
                 let mut c = crate::hidden_command("powershell.exe");
@@ -250,6 +252,30 @@ fn command_for(target: &Target, body: &str) -> Result<Command, String> {
 // Probe
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Google installs agy outside the inherited PATH on fresh machines.
+/// Probe the documented location before user-defined paths. This also
+/// handles an install completed while MADE was already open.
+pub(crate) const AGY_UNIX_PROBE: &str =
+    r#"PATH="$HOME/.local/bin:$PATH" which agy 2>/dev/null || true"#;
+
+/// Extend only the child lookup's PATH, leaving the app and other CLIs alone.
+pub(crate) fn include_agy_dir(probe: &mut Command, windows: bool) {
+    let (base, subdir) = if windows {
+        ("LOCALAPPDATA", "agy/bin")
+    } else {
+        ("HOME", ".local/bin")
+    };
+    let Some(home) = std::env::var_os(base).filter(|dir| !dir.is_empty()) else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(home).join(subdir);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = std::iter::once(dir).chain(std::env::split_paths(&path));
+    if let Ok(extended) = std::env::join_paths(dirs) {
+        probe.env("PATH", extended);
+    }
+}
+
 /// Resolve `cli` on `backend` right now. Returns its absolute path, or an empty
 /// string when the backend answered and the CLI genuinely is not there.
 ///
@@ -276,9 +302,13 @@ pub async fn cli_probe(
         // `where.exe` is what windows_resolve_cli_env already uses.
         Target::Windows => {
             let mut c = crate::hidden_command("where.exe");
+            if cli == AiCli::Antigravity {
+                include_agy_dir(&mut c, true);
+            }
             c.arg(bin);
             c
         }
+        t if cli == AiCli::Antigravity => command_for(t, AGY_UNIX_PROBE)?,
         // `|| true` keeps the exit status clean so a plain "not found" is not
         // reported as a failed probe.
         t => command_for(t, &format!("command -v {bin} 2>/dev/null || true"))?,
@@ -294,7 +324,13 @@ pub async fn cli_probe(
     Ok(text
         .lines()
         .map(str::trim)
-        .find(|l| !l.is_empty())
+        // Login shells can print a greeting even when `which agy` fails.
+        // Other CLI probes accept shell functions via `command -v`.
+        .find(|l| if !windows && cli == AiCli::Antigravity {
+            l.starts_with('/') && l.ends_with("/agy")
+        } else {
+            !l.is_empty()
+        })
         .unwrap_or("")
         .to_string())
 }
@@ -589,7 +625,22 @@ mod tests {
         assert!(unix_ladder(AiCli::Claude)[0].contains("claude.ai/install.sh"));
         assert!(unix_ladder(AiCli::Claude)[1].contains("@anthropic-ai/claude-code"));
         assert_eq!(unix_ladder(AiCli::Codex), vec!["npm install -g @openai/codex"]);
-        assert_eq!(unix_ladder(AiCli::Gemini), vec!["npm install -g @google/gemini-cli"]);
+    }
+
+    #[test]
+    fn antigravity_uses_the_standalone_binary_and_google_installers() {
+        let cli = AiCli::parse("agy").unwrap();
+        assert_eq!(cli.binary(), "agy");
+        assert_eq!(
+            unix_ladder(cli),
+            vec!["curl -fsSL https://antigravity.google/cli/install.sh | bash"]
+        );
+        assert_eq!(
+            windows_ladder(cli),
+            vec!["irm https://antigravity.google/cli/install.ps1 | iex"]
+        );
+        let win = command_for(&Target::Windows, &windows_ladder(cli)[0]).unwrap();
+        assert_eq!(win.get_program(), "powershell.exe");
     }
 
     #[test]

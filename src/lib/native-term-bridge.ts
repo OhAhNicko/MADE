@@ -817,7 +817,7 @@ export function getNativeTermIdForTerminal(terminalId: string): NativeTermId | u
 /**
  * Opt a pane into Claude's readline key translations (Ctrl+Backspace,
  * Ctrl+Left/Right, Ctrl+Z) and Shift+Enter-as-newline. Claude only — its input
- * layer reads readline tokens; shell, Codex and Gemini must keep stock
+ * layer reads readline tokens; shell, Codex and Antigravity must keep stock
  * behaviour for those keys.
  */
 export function nativeTermSetPromptNav(
@@ -833,7 +833,7 @@ export function nativeTermSetPromptNav(
  * with a walkable transcript, so `vim`, `less` and `htop` keep their own paging.
  *
  * Separate from `nativeTermSetPromptNav` deliberately: one flag used to gate
- * both, so widening message navigation to Codex/Gemini would have changed what
+ * both, so widening message navigation to Codex/Antigravity would have changed what
  * those CLIs receive for Ctrl+Backspace and Shift+Enter as a side effect.
  */
 export function nativeTermSetPromptJump(

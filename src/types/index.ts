@@ -1,4 +1,4 @@
-export type TerminalType = "claude" | "codex" | "gemini" | "shell" | "devserver";
+export type TerminalType = "claude" | "codex" | "agy" | "shell" | "devserver";
 export type GameType = "snake" | "2048" | "sudoku" | "crossword" | "minesweeper" | "wordle" | "ticTacToe" | "blockBreaker" | "solitaire" | "pong" | "chess" | "memory" | "flappyBird" | "spaceInvaders" | "tetris" | "asteroids" | "frogger" | "duckHunt" | "donkeyKong";
 export type TerminalBackend = "wsl" | "windows" | "native" | "ssh";
 /** Which terminal implementation draws a pane: the classic xterm.js pane or
@@ -70,7 +70,7 @@ export interface RemoteCliShells {
   /** Shells present on the server, probe order (zsh, bash, fish). */
   shells: string[];
   /** CLI → shell whose interactive-login env resolves it. */
-  cli: Partial<Record<"claude" | "codex" | "gemini", string>>;
+  cli: Partial<Record<"claude" | "codex" | "agy", string>>;
   detectedAt: number;
 }
 
@@ -156,7 +156,7 @@ export interface PaneLeaf {
 export interface ProjectSession {
   id: string;          // session resume ID (UUID)
   name: string;        // user-given name or auto-detected from CLI
-  type: TerminalType;  // claude | codex | gemini
+  type: TerminalType;  // claude | codex | agy
   createdAt: number;
   isRenamed: boolean;   // true = user manually renamed, prevents auto-name override
   /** Jira ticket key (`SUPPORT-24920`) when this session was opened from a Jira
@@ -194,6 +194,7 @@ export interface SessionIndexEntry {
   messageCount: number;
   created: string;   // ISO datetime
   modified: string;  // ISO datetime
+  updatedMs?: number; // Antigravity conversation activity, for fresh pane detection
   gitBranch: string;
   isSidechain: boolean;
 }

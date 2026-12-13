@@ -176,14 +176,14 @@ export async function insertImagePath(
   const imageNumber = idx >= 0 ? idx + 1 : images.length + 1;
   registerImageMask(activeTerminal.id, filePath, imageNumber);
 
-  // For CLI TUIs (Claude/Codex/Gemini) wrap in bracketed paste so the TUI
+  // For CLI TUIs (Claude/Codex/Antigravity) wrap in bracketed paste so the TUI
   // ingests the path as a single paste atom and renders [Image #N] cleanly.
   // Without it, raw character input leaves an invisible whitespace gap where
   // the rest of the path would visually sit.
   const isCli =
     activeTerminal.type === "claude" ||
     activeTerminal.type === "codex" ||
-    activeTerminal.type === "gemini";
+    activeTerminal.type === "agy";
   // A plain shell splits on whitespace, and OS screenshot names are full of it
   // ("Screenshot 2026-07-26 141530.png"). CLIs take the path as one paste atom
   // and would show the quotes, so only the shell branch gets them.

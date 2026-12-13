@@ -576,7 +576,7 @@ export default function App() {
             const terminalId = resolveCaretTerminalId();
             const term = terminalId ? useAppStore.getState().terminals[terminalId] : undefined;
             const isAgent =
-              term?.type === "claude" || term?.type === "codex" || term?.type === "gemini";
+              term?.type === "claude" || term?.type === "codex" || term?.type === "agy";
             if (!terminalId || !isAgent) return;
             void latestKnowledgeHandoff(projectPath)
               .then((handoff) => {
@@ -1163,6 +1163,7 @@ export default function App() {
       // dialog is open (palette, modals) — those have their own Esc handlers.
       if (key === "Escape" && !ctrlKey && !shiftKey && !altKey) {
         const store = useAppStore.getState();
+        if (store.openFullscreenModals.has("add-panes")) return;
         const ids = Object.keys(store.paneModes);
         if (ids.length > 0) {
           // Prefer the topmost one in floatOrder (last entry).
@@ -1251,9 +1252,9 @@ export default function App() {
             window.dispatchEvent(new CustomEvent("made:split-terminal", { detail: { type: "codex" } }));
             return;
           case "3":
-            // Ctrl+3 → new Gemini pane
+            // Ctrl+3 → new Antigravity pane
             consume();
-            window.dispatchEvent(new CustomEvent("made:split-terminal", { detail: { type: "gemini" } }));
+            window.dispatchEvent(new CustomEvent("made:split-terminal", { detail: { type: "agy" } }));
             return;
           case "d":
             // Ctrl+D → Split pane vertically (new pane right)
@@ -1397,9 +1398,9 @@ export default function App() {
             window.dispatchEvent(new CustomEvent("made:split-terminal", { detail: { type: "codex", direction: "vertical" } }));
             return;
           case "#":
-            // Ctrl+Shift+3 → New Gemini pane (horizontal split)
+            // Ctrl+Shift+3 → New Antigravity pane (horizontal split)
             consume();
-            window.dispatchEvent(new CustomEvent("made:split-terminal", { detail: { type: "gemini", direction: "vertical" } }));
+            window.dispatchEvent(new CustomEvent("made:split-terminal", { detail: { type: "agy", direction: "vertical" } }));
             return;
           case "G":
             // Ctrl+Shift+G → Toggle Mini Games button visibility

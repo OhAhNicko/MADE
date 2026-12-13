@@ -40,7 +40,7 @@ import type { TerminalInstance } from "../types";
 
 // Claude only: the keychain item is Claude Code's login credential, and since
 // the preamble is claude-pane-only (needsKeychainUnlock), restarting a
-// codex/gemini pane would re-run no preamble and sign nothing in.
+// codex/agy pane would re-run no preamble and sign nothing in.
 const CLI_TYPES = new Set<TerminalInstance["type"]>(["claude"]);
 
 type Phase = "input" | "verifying" | "verified";

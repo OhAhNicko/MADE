@@ -87,7 +87,7 @@ function attachAsContext(ctx: FileCtx): void {
   if (!active) return;
   const write = getPtyWrite(active.id);
   if (!write) return;
-  const isCli = active.type === "claude" || active.type === "codex" || active.type === "gemini";
+  const isCli = active.type === "claude" || active.type === "codex" || active.type === "agy";
   const rel = relativePath(ctx);
   if (isCli) write("\x1b[200~" + rel + "\x1b[201~");
   else write(`"${rel}" `);

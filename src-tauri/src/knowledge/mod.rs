@@ -3,7 +3,7 @@
 //!
 //! One instance per open project, each owning a SQLite store, an in-memory
 //! graph over it, and a markdown projection under `<project>/.project-memory/`.
-//! Claude Code, Codex and Gemini all read and write the same memory through the
+//! Claude Code, Codex and Antigravity all read and write the same memory through the
 //! MCP adapter, with attribution the model cannot forge.
 //!
 //! Three structural decisions worth knowing before reading further:

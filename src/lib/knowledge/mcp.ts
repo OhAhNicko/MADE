@@ -3,14 +3,13 @@
  *
  * NexusMind's sidebar and `@`-references already work without any of this: the
  * frontend talks to the knowledge service directly. What the MCP server buys is
- * the other direction — Claude, Codex and Gemini READING and WRITING the same
+ * the other direction — Claude, Codex and Antigravity READING and WRITING the same
  * memory themselves, with attribution MADE can trust. Until a CLI is registered,
  * an agent asked to "check the project state" has no way to reach it.
  *
  * All three CLIs speak MCP over stdio and all three would launch the same
  * adapter binary; they just keep their config in different places and their
- * `mcp add` flags differ (Gemini defaults to PROJECT scope, Codex has no scope
- * at all). Each CLI's own writer is invoked rather than MADE editing the files.
+ * `mcp add` flags differ. Each CLI writes its own config.
  *
  * Unlike the Atlassian server, there is no auth handoff: the transport is stdio
  * to a local binary, so a successful registration is the whole story.
@@ -37,7 +36,7 @@ export { KNOWLEDGE_CLIS, KNOWLEDGE_CLI_LABEL };
 export const KNOWLEDGE_CLI_PRODUCT_NAME: Record<KnowledgeCli, string> = {
   claude: "Claude Code",
   codex: "Codex CLI",
-  gemini: "Gemini CLI",
+  agy: "Antigravity CLI",
 };
 
 /** The server name MADE registers under, in every CLI's config — per BUILD
@@ -242,9 +241,14 @@ export async function readKnowledgeMcpStatus(
   if (backend === "ssh") {
     return { ...UNKNOWN, blockedReason: KNOWLEDGE_MCP_REMOTE_REASON };
   }
-  return withTimeout(readStatus(cli, backend, projectPath), STATUS_TIMEOUT_MS, "timed out").catch(
+  const status = await withTimeout(readStatus(cli, backend, projectPath), STATUS_TIMEOUT_MS, "timed out").catch(
     () => UNKNOWN,
   );
+  // agy mcp remove always targets global config, even when a project entry shadows it.
+  if (cli === "agy" && status.scope === "project") {
+    return { ...status, blockedReason: "Manage this entry in .agents/mcp_config.json." };
+  }
+  return status;
 }
 
 async function readStatus(
@@ -336,9 +340,7 @@ function runInstall(cli: KnowledgeCli, backend: TerminalBackend): Promise<string
  * Both fields identify an entry that ALREADY EXISTS, so they must come from
  * detection rather than from what MADE would have written. MADE registers as
  * `made-knowledge` at user scope, but the matcher also recognises an entry
- * under any name whose command points at our adapter, and Gemini's own
- * `mcp add` defaults to PROJECT scope — so the thing on disk is regularly not
- * the thing we would have created. Removing at the assumed name and scope
+ * under any name whose command points at our adapter. Removing at the assumed name and scope
  * simply found nothing, reported success, and left the row showing the
  * registration it had just claimed to delete.
  *
@@ -442,7 +444,7 @@ export async function readKnowledgeMcpConnections(): Promise<KnowledgeMcpConnect
   return raw.flatMap((entry): KnowledgeMcpConnection[] => {
     const r = (entry ?? {}) as Record<string, unknown>;
     const kind = r.agentKind;
-    if (kind !== "claude" && kind !== "codex" && kind !== "gemini") return [];
+    if (kind !== "claude" && kind !== "codex" && kind !== "agy") return [];
     return [
       {
         agentKind: kind,

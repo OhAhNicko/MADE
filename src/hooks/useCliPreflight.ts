@@ -3,11 +3,11 @@ import { useAppStore } from "../store";
 import type { RemoteServer, TerminalBackend, TerminalType } from "../types";
 import {
   cliStatus,
-  invalidateCliStatus,
   isAiCli,
   peekCliStatusSync,
   serverById,
 } from "../lib/cli-availability";
+import { refreshCliStatus } from "../lib/cli-install";
 import { checkServerReachable } from "../lib/ssh-reachability";
 
 /**
@@ -114,8 +114,8 @@ export function useCliPreflight(opts: {
 
   const recheck = useCallback(() => {
     if (!isAiCli(terminalType)) return;
-    invalidateCliStatus(terminalType, backend, serverById(serverId));
-    setAttempt((n) => n + 1);
+    setGate("checking");
+    void refreshCliStatus(terminalType, backend, serverById(serverId)).finally(() => setAttempt((n) => n + 1));
   }, [terminalType, backend, serverId]);
 
   const allow = useCallback(() => setAllowed(true), []);
