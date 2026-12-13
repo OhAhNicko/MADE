@@ -14,7 +14,6 @@ import type { TerminalType } from "../types";
 import { DEFAULT_CLI_FONT_SIZE, getProjectColor } from "../store/recentProjectsSlice";
 import { CommandBlockParser, type CommandBlock } from "../lib/command-block-parser";
 import { addPaneNotification, parseNotifyOsc } from "../lib/pane-notifications";
-import { ensureGeminiNotificationsSeeded } from "../lib/gemini-notifications";
 import { shouldInjectShellIntegration } from "../lib/shell-integration";
 import {
   registerPaneStateProbe,
@@ -57,7 +56,7 @@ import {
   paneWorkingDir,
   lookupClaudeBySpawn,
 } from "../lib/session-dedup";
-import { useSessionContext } from "../hooks/useSessionContext";
+import { lookupInitialCodexSession, useSessionContext } from "../hooks/useSessionContext";
 
 // Session claim/dedup state now lives in lib/session-dedup so the xterm pane,
 // the native pane and useSessionContext share ONE universe without an import
@@ -286,10 +285,6 @@ export default function TerminalPane({
   const serverIdRef = useRef(serverId);
   serverIdRef.current = serverId;
 
-  // One-time Gemini notification seed — see lib/gemini-notifications.
-  useEffect(() => {
-    if (terminalType === "gemini" && !serverId) ensureGeminiNotificationsSeeded(backend);
-  }, [terminalType, backend, serverId]);
   // isActive may change between effect schedule and async initTerminal completion;
   // the ref lets initTerminal decide whether to focus without stale closure.
   const isActiveRef = useRef(isActive);
@@ -308,7 +303,6 @@ export default function TerminalPane({
       suppressFocusTerminals.delete(terminalId);
     }
   }
-  const [launchedWithYolo, setLaunchedWithYolo] = useState(() => !!useAppStore.getState().cliYolo[terminalType]);
   const [restartKey, setRestartKey] = useState(0);
   const [exited, setExited] = useState(false);
   const composerDidStealRef = useRef(false);
@@ -452,7 +446,7 @@ export default function TerminalPane({
   // Header context (model / context % / cost / session name / rate limits) plus
   // late-detection, drift-detection and registry auto-naming. Shared verbatim
   // with TerminalPaneNative — see hooks/useSessionContext.
-  const { contextInfo, setContextInfo, refreshContext } = useSessionContext({
+  const { contextInfo, setContextInfo, refreshContext, accountUsage } = useSessionContext({
     terminalId,
     terminalType,
     workingDir,
@@ -586,6 +580,8 @@ export default function TerminalPane({
       const skippedIds = new Set<string>();
 
       const lookupSession = async (): Promise<boolean> => {
+        // Antigravity is indexed by the shared useSessionContext poll.
+        if (terminalTypeRef.current === "agy") return true;
         try {
           const sshServerId = serverIdRef.current;
           const isSsh = !!sshServerId;
@@ -649,8 +645,6 @@ export default function TerminalPane({
               id = await invoke<string | null>("get_claude_session_id_ssh", { ...sshArgs, maxAgeSecs: claudeMaxAge });
             } else if (type === "codex") {
               id = await invoke<string | null>("get_codex_session_id_ssh", { ...sshArgs, maxAgeSecs: null });
-            } else if (type === "gemini") {
-              id = await invoke<string | null>("get_gemini_session_id_ssh", { ...sshArgs, maxAgeSecs: null });
             }
           } else if (backend === "native") {
             // macOS/Linux native: use native paths and native session commands
@@ -660,9 +654,7 @@ export default function TerminalPane({
             if (type === "claude") {
               id = await invoke<string | null>("get_claude_session_id_native", { projectPath: nativeCwd, excludeIds, maxAgeSecs: claudeMaxAge });
             } else if (type === "codex") {
-              id = await invoke<string | null>("get_codex_session_id_native", { projectPath: nativeCwd, excludeIds });
-            } else if (type === "gemini") {
-              id = await invoke<string | null>("get_gemini_session_id_native", { projectPath: nativeCwd, excludeIds });
+              id = await lookupInitialCodexSession("native", nativeCwd, excludeIds, ptySpawnTimeRef.current);
             }
           } else if (backend === "windows") {
             // Windows native: use native Windows path and Windows session commands
@@ -672,9 +664,7 @@ export default function TerminalPane({
             if (type === "claude") {
               id = await invoke<string | null>("get_claude_session_id_windows", { projectPath: winCwd, excludeIds, maxAgeSecs: claudeMaxAge });
             } else if (type === "codex") {
-              id = await invoke<string | null>("get_codex_session_id_windows", { projectPath: winCwd, excludeIds });
-            } else if (type === "gemini") {
-              id = await invoke<string | null>("get_gemini_session_id_windows", { projectPath: winCwd, excludeIds });
+              id = await lookupInitialCodexSession("windows", winCwd, excludeIds, ptySpawnTimeRef.current);
             }
           } else {
             // WSL backend: convert path and use WSL commands
@@ -684,9 +674,7 @@ export default function TerminalPane({
             if (type === "claude") {
               id = await invoke<string | null>("get_claude_session_id", { projectPath: wslCwd, excludeIds, maxAgeSecs: claudeMaxAge, distro: getCachedDistro() });
             } else if (type === "codex") {
-              id = await invoke<string | null>("get_codex_session_id", { projectPath: wslCwd, excludeIds, distro: getCachedDistro() });
-            } else if (type === "gemini") {
-              id = await invoke<string | null>("get_gemini_session_id", { projectPath: wslCwd, excludeIds, distro: getCachedDistro() });
+              id = await lookupInitialCodexSession("wsl", wslCwd, excludeIds, ptySpawnTimeRef.current);
             }
           }
 
@@ -806,11 +794,11 @@ export default function TerminalPane({
     // spawn resolves, so the dev-server auto-start command written 300ms
     // after mount vanished into a not-yet-spawned PTY every startup.
     composerArgs: composer.args,
-    onSpawned: () => { composer.setReady(true); onPtyReadyRef.current?.(); },
+    composerPermission: composer.permissionOverride,
+    onSpawned: (mode) => { composer.setReady(true, mode); onPtyReadyRef.current?.(); },
     injectShellIntegration: useShellIntegration,
     ready: termReady && preflight.gate === "ok",
     restartKey,
-    forceYolo: launchedWithYolo,
     backend,
   });
 
@@ -1566,9 +1554,6 @@ export default function TerminalPane({
       // unified debounce coalesces all in-flight resizes into one fit() after
       // the layout settles; a ~150ms visible drift on big jumps is the
       // accepted trade-off for eliminating the freeze.
-      // Exception note: Gemini CLI clears and redraws on SIGWINCH causing a
-      // "reload" flash — always debouncing means exactly one resize after
-      // layout settles, which is what Gemini wants anyway.
       fitTimer = setTimeout(doFit, 150);
     });
     observer.observe(el);
@@ -2133,7 +2118,7 @@ export default function TerminalPane({
 
   const handleComposerSubmit = useCallback((text: string) => {
     setXtermSubmitNonce((n) => n + 1);
-    const isCli = terminalType === "codex" || terminalType === "gemini" || terminalType === "claude";
+    const isCli = terminalType === "codex" || terminalType === "agy" || terminalType === "claude";
 
     // Record prompt with buffer line + timestamp for prompt history dropdown
     if (isCli && terminalRef.current) {
@@ -2157,8 +2142,6 @@ export default function TerminalPane({
       terminalRef.current.reset();
     }
     composer.setReady(false);
-    // Capture current YOLO state at restart time — updates badge + forceYolo for spawn
-    setLaunchedWithYolo(!!useAppStore.getState().cliYolo[terminalType]);
     sshWatchRef.current?.reset();
     setSshOffline(null);
     sshFalseAlarmRef.current = false;
@@ -2189,6 +2172,7 @@ export default function TerminalPane({
   const handleSwitchSession = useCallback((newSessionId: string | undefined) => {
     composer.setReady(false);
     composer.setModel(undefined);
+    composer.setPermission(undefined);
     // User explicitly switched — mark as trusted
     setSessionTrusted(!!newSessionId);
     // Release old session claim
@@ -2209,7 +2193,6 @@ export default function TerminalPane({
       terminalRef.current.clear();
       terminalRef.current.reset();
     }
-    setLaunchedWithYolo(!!useAppStore.getState().cliYolo[terminalType]);
     sshWatchRef.current?.reset();
     setSshOffline(null);
     resumeHealTriedRef.current = false;
@@ -2390,7 +2373,12 @@ export default function TerminalPane({
           onSwapPane={onSwapPane}
           serverName={serverName}
           serverId={serverId}
-          isYolo={launchedWithYolo}
+          isYolo={composer.launchedPermission === "full"}
+          composerView={composer.docked ? (chat ? "chat" : "terminal") : undefined}
+          onSwitchComposerView={() => {
+            onFocus();
+            composer.setTerminal(chat);
+          }}
           contextInfo={contextInfo}
           workingDir={workingDir}
           backend={backend}
@@ -2472,8 +2460,8 @@ export default function TerminalPane({
             backend={preflight.backend}
             sessionId={sessionResumeId}
             context={contextInfo}
+            accountUsage={accountUsage}
             serverId={serverId}
-            yolo={launchedWithYolo}
             isTabActive={isTabActive}
             onActivate={onFocus}
             onSubmit={handleComposerSubmit}

@@ -1,3 +1,4 @@
+import { AntigravityIcon } from "./AntigravityIcon";
 import { useState, useEffect, useRef, useMemo, useCallback, type CSSProperties } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useOverlayMenu } from "../lib/useOverlayMenu";
@@ -24,10 +25,11 @@ import { jiraQK, siteForTabIn } from "../lib/jira-sites";
 import { jiraGroupLabel } from "../lib/jira-groups";
 import { FaChevronDown } from "react-icons/fa";
 import { FaXmark, FaGripVertical } from "react-icons/fa6";
+import { LuMessageSquareText, LuSquareTerminal } from "react-icons/lu";
 import { BiRefresh } from "react-icons/bi";
 import PaneExpandButton from "./PaneExpandButton";
 
-const TOOL_ORDER: TerminalType[] = ["claude", "codex", "gemini", "shell"];
+const TOOL_ORDER: TerminalType[] = ["claude", "codex", "agy", "shell"];
 
 // Stable fallback so the session-picker anchor hook's effect (anchorRef in
 // deps) doesn't restart every render when no anchor is passed.
@@ -35,21 +37,18 @@ const NULL_ANCHOR_REF: { current: HTMLDivElement | null } = { current: null };
 
 /** All statusline toggle keys per CLI */
 export const STATUSLINE_FEATURES: Record<string, { label: string; clis: TerminalType[] }> = {
-  filePath:       { label: "File path",            clis: ["claude", "codex", "gemini"] },
-  sessionPicker:  { label: "Session picker",       clis: ["claude", "codex", "gemini"] },
-  model:          { label: "Model name",           clis: ["claude", "codex", "gemini"] },
+  filePath:       { label: "File path",            clis: ["claude", "codex", "agy"] },
+  sessionPicker:  { label: "Session picker",       clis: ["claude", "codex", "agy"] },
+  model:          { label: "Model name",           clis: ["claude", "codex"] },
   version:        { label: "CLI version",          clis: ["claude"] },
   speed:          { label: "Speed mode",           clis: ["claude"] },
   cost:           { label: "Session cost",         clis: ["claude"] },
   compactCount:   { label: "Compact count",        clis: ["claude"] },
   effort:         { label: "Effort level",         clis: ["claude", "codex"] },
-  rateLimit:      { label: "Rate limits",          clis: ["codex", "gemini"] },
+  rateLimit:      { label: "Rate limits",          clis: ["codex"] },
   collabMode:     { label: "Collaboration mode",   clis: ["codex"] },
-  summary:        { label: "Session summary",      clis: ["gemini"] },
-  thinkingTokens: { label: "Thinking tokens",      clis: ["gemini"] },
-  quotaReset:     { label: "Quota reset timer",    clis: ["gemini"] },
-  contextBar:     { label: "Context bar",          clis: ["claude", "codex", "gemini"] },
-  promptHistory:  { label: "Prompt history",       clis: ["claude", "codex", "gemini"] },
+  contextBar:     { label: "Context bar",          clis: ["claude", "codex"] },
+  promptHistory:  { label: "Prompt history",       clis: ["claude", "codex", "agy"] },
 };
 
 /** Default ON/OFF state per statusline toggle key when the user hasn't set one. */
@@ -70,7 +69,7 @@ export function getStatuslineDefault(key: string): boolean {
 export const CLI_BRAND_COLORS: Record<TerminalType, string> = {
   claude: "#D97757",
   codex: "#10a37f",
-  gemini: "#8E75B2",
+  agy: "#8E75B2",
   shell: "var(--ezy-text-muted)",
   devserver: "var(--ezy-text-muted)",
 };
@@ -95,6 +94,8 @@ interface TerminalHeaderProps {
   /** When set, sessions index/first-prompt are read from this remote server over SSH. */
   serverId?: string;
   isYolo?: boolean;
+  composerView?: "chat" | "terminal";
+  onSwitchComposerView?: () => void;
   contextInfo?: ContextInfo | null;
   workingDir?: string;
   backend?: TerminalBackend;
@@ -138,15 +139,8 @@ function TerminalIcon({ type }: { type: TerminalType }) {
           />
         </svg>
       );
-    case "gemini":
-      return (
-        <svg width={size} height={size} viewBox="0 0 24 24">
-          <path
-            d="M11.04 19.32Q12 21.51 12 24q0-2.49.93-4.68.96-2.19 2.58-3.81t3.81-2.55Q21.51 12 24 12q-2.49 0-4.68-.93a12.3 12.3 0 0 1-3.81-2.58 12.3 12.3 0 0 1-2.58-3.81Q12 2.49 12 0q0 2.49-.96 4.68-.93 2.19-2.55 3.81a12.3 12.3 0 0 1-3.81 2.58Q2.49 12 0 12q2.49 0 4.68.96 2.19.93 3.81 2.55t2.55 3.81"
-            fill="#8E75B2"
-          />
-        </svg>
-      );
+    case "agy":
+      return <AntigravityIcon size={size} />;
     case "shell":
       return (
         <svg width={size} height={size} viewBox="0 0 16 16" fill="none">
@@ -398,16 +392,6 @@ function SessionPicker({
   return null;
 }
 
-/** Format Gemini model ID into human-readable name, e.g. "gemini-2.5-pro-preview-05-06" → "Gemini 2.5 Pro Preview" */
-function formatGeminiModel(raw: string): string {
-  const m = raw.match(/^gemini-([0-9.]+)-(\w+)(?:-preview)?/i);
-  if (!m) return raw;
-  const version = m[1];
-  const variant = m[2].charAt(0).toUpperCase() + m[2].slice(1);
-  const isPreview = /preview/i.test(raw);
-  return `Gemini ${version} ${variant}${isPreview ? " Preview" : ""}`;
-}
-
 /** Format context window size into compact label, e.g. 1000000 → "1M", 200000 → "200K" */
 function formatContextWindow(tokens: number): string {
   if (tokens >= 1_000_000) {
@@ -435,7 +419,7 @@ const SESSION_NAME_MAX_PX = 220;
  * CLIs whose sessions can be listed from disk. A pane of any other type shows
  * only the sessions MADE itself registered.
  */
-const LISTABLE_CLIS: TerminalType[] = ["claude", "codex", "gemini"];
+const LISTABLE_CLIS: TerminalType[] = ["claude", "codex", "agy"];
 
 function truncatePath(path: string, maxSegments = 3): string {
   const normalized = path.replace(/\\/g, "/").replace(/\/+$/, "");
@@ -454,6 +438,8 @@ export default function TerminalHeader({
   serverName,
   serverId,
   isYolo = false,
+  composerView,
+  onSwitchComposerView,
   contextInfo,
   workingDir,
   backend,
@@ -468,6 +454,7 @@ export default function TerminalHeader({
   collapsed = false,
   onToggleCollapse,
 }: TerminalHeaderProps) {
+  const switchLabel = composerView === "chat" ? "Switch to Terminal" : "Switch to Chat";
   const contextPercent = contextInfo?.percent ?? null;
   const [refreshingContext, setRefreshingContext] = useState(false);
 
@@ -487,7 +474,7 @@ export default function TerminalHeader({
 
   const showPromptHistoryButton =
     sl("promptHistory") &&
-    (terminalType === "claude" || terminalType === "codex" || terminalType === "gemini") &&
+    (terminalType === "claude" || terminalType === "codex" || terminalType === "agy") &&
     !!getPromptEntries;
   // Buttons are 20px boxes (p-1 + 12px icon) at gap-0.5 (2px), plus the 6px
   // expanded padding-left: 22n + 4. Passed to CSS as the slide-in transition
@@ -743,7 +730,7 @@ export default function TerminalHeader({
   // transcript — it reaches this component UNCAPPED (the registry copy is
   // capped on the way in, see useSessionContext). Cap it here too, or a pane
   // that has not registered its session yet still renders a full raw prompt.
-  const contextName = contextInfo?.sessionName || contextInfo?.summary;
+  const contextName = contextInfo?.sessionName;
   const cappedContextName = contextName ? truncateSessionTitle(contextName) : null;
   const sessionDisplayName = sessionTrusted
     ? (currentSession?.name || cappedContextName || (sessionResumeId ? sessionResumeId.slice(0, 8) : null))
@@ -874,7 +861,10 @@ export default function TerminalHeader({
         <FaGripVertical size={12} color="var(--ezy-text-muted)" />
       </div>}
       {/* Left: type badge — clickable to switch CLI */}
-      <div style={{ position: "relative", marginLeft: 3, flexShrink: 0 }}>
+      <div className={composerView ? "mc-cli-badge" : undefined}
+        style={{ position: "relative", marginLeft: 3, flexShrink: 0,
+          // Leave space for the sliding actions so the switch stays under the cursor.
+          maxWidth: composerView ? `max(52px, 100% - ${headerControlsMaxPx + 54}px)` : undefined }}>
         <div
           ref={typePickerAnchorRef}
           className="flex items-center gap-1.5"
@@ -886,6 +876,7 @@ export default function TerminalHeader({
           <TerminalIcon type={terminalType} />
           <span
             className="ezy-pane-header-text text-[11px] font-medium tracking-wide"
+            data-tooltip={composerView ? [config.label, serverName].filter(Boolean).join(" @ ") : undefined}
             style={{
               color: isActive ? "var(--ezy-text)" : "var(--ezy-text-muted)",
               letterSpacing: "0.04em",
@@ -900,7 +891,8 @@ export default function TerminalHeader({
           </span>
           {isYolo && (
             <span
-              className="ezy-pane-header-text"
+              className="ezy-pane-header-text mc-yolo"
+              data-tooltip="YOLO mode"
               style={{
                 fontSize: "calc(var(--ezy-font-scale, 1) * 9px)",
                 fontWeight: 700,
@@ -911,7 +903,7 @@ export default function TerminalHeader({
                 color: "#fff",
               }}
             >
-              YOLO
+              Y<span className="mc-yolo-tail">OLO</span>
             </span>
           )}
           {sl("collabMode") && contextInfo?.collabMode && contextInfo.collabMode !== "default" && (
@@ -947,13 +939,20 @@ export default function TerminalHeader({
                 color: "var(--ezy-text, #e6edf3)",
               }}
             >
-              NATIVE
+              N<span className="mc-native-tail">ATIVE</span>
             </span>
           )}
           <FaChevronDown size={8} color="var(--ezy-text-muted)" />
         </div>
         {/* Type picker — overlay-rendered (useOverlayMenu above). */}
       </div>
+
+      {composerView && onSwitchComposerView && (
+        <button type="button" className="mc-view-switch" aria-label={switchLabel} data-tooltip={switchLabel}
+          onClick={e => { e.stopPropagation(); onSwitchComposerView(); }}>
+          {composerView === "chat" ? <LuSquareTerminal size={14}/> : <LuMessageSquareText size={14}/>}
+        </button>
+      )}
 
       {/* WSL/WIN mode badge — shell panes only. Shows where the shell lands
           (accent = WSL bash preload, neutral = plain PowerShell); click
@@ -1267,9 +1266,7 @@ export default function TerminalHeader({
                 whiteSpace: "nowrap",
               }}
             >
-              {terminalType === "gemini"
-                ? formatGeminiModel(contextInfo.model ?? "")
-                : (contextInfo.model?.replace(/^gpt-/i, "GPT ").replace(/\s*\([\d.]+[KMB]?\s*context\)/i, "") ?? "")}{contextInfo.window ? <span data-tooltip={`Total context window: ${contextInfo.window.toLocaleString()} tokens`}>{` - ${formatContextWindow(contextInfo.window)}`}</span> : ""}{sl("effort") && contextInfo.effort ? ` - ${contextInfo.effort}` : ""}
+              {(contextInfo.model?.replace(/^gpt-/i, "GPT ").replace(/\s*\([\d.]+[KMB]?\s*context\)/i, "") ?? "")}{contextInfo.window ? <span data-tooltip={`Total context window: ${contextInfo.window.toLocaleString()} tokens`}>{` - ${formatContextWindow(contextInfo.window)}`}</span> : ""}{sl("effort") && contextInfo.effort ? ` - ${contextInfo.effort}` : ""}
             </span>
           )}
           {/* Claude: version */}
@@ -1457,72 +1454,11 @@ export default function TerminalHeader({
               {truncateSessionTitle(contextInfo.sessionName)}
             </span>
           )}
-          {/* Gemini: summary — hidden for resumable CLIs where it's already the session name */}
-          {sl("summary") && contextInfo.summary && !isResumable && (
-            <span
-              className="ezy-pane-header-text"
-              data-tooltip={contextInfo.summary}
-              style={{
-                fontSize: "calc(var(--ezy-font-scale, 1) * 9px)",
-                color: "var(--ezy-text-muted)",
-                whiteSpace: "nowrap",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                minWidth: 0,
-                maxWidth: SESSION_NAME_MAX_PX,
-                flexShrink: 1,
-              }}
-            >
-              {truncateSessionTitle(contextInfo.summary)}
-            </span>
-          )}
-          {/* Gemini: thinking tokens */}
-          {sl("thinkingTokens") && contextInfo.thinkingTokens != null && (
-            <span
-              data-tooltip={`Last response used ${contextInfo.thinkingTokens.toLocaleString()} thinking tokens`}
-              className="ezy-pane-header-text"
-              style={{
-                fontSize: "calc(var(--ezy-font-scale, 1) * 9px)",
-                fontVariantNumeric: "tabular-nums",
-                whiteSpace: "nowrap",
-                color: "var(--ezy-text-muted)",
-              }}
-            >
-              T:{contextInfo.thinkingTokens.toLocaleString()}
-            </span>
-          )}
-          {/* Gemini: quota reset time */}
-          {sl("quotaReset") && contextInfo.quotaResetTime && (() => {
-            const reset = new Date(contextInfo.quotaResetTime);
-            const now = new Date();
-            const diffMs = reset.getTime() - now.getTime();
-            if (diffMs <= 0) return null;
-            const diffH = Math.floor(diffMs / 3_600_000);
-            const diffM = Math.floor((diffMs % 3_600_000) / 60_000);
-            const label = diffH > 0 ? `${diffH}h${diffM}m` : `${diffM}m`;
-            return (
-              <span
-                data-tooltip={`Quota resets at ${reset.toLocaleTimeString()}`}
-                className="ezy-pane-header-text"
-                style={{
-                  fontSize: "calc(var(--ezy-font-scale, 1) * 9px)",
-                  fontVariantNumeric: "tabular-nums",
-                  whiteSpace: "nowrap",
-                  color: "var(--ezy-text-muted)",
-                }}
-              >
-                RST:{label}
-              </span>
-            );
-          })()}
           {/* Rate limits — left of context bar (show remaining, not used) */}
           {sl("rateLimit") && contextInfo.rateLimitFiveHour != null && (() => {
             const left = Math.round((100 - contextInfo.rateLimitFiveHour) * 100) / 100;
-            const isGemini = terminalType === "gemini";
-            const label = isGemini ? "RPD" : "5h";
-            const tooltip = isGemini
-              ? `Daily rate limit: ${left}% left (${contextInfo.rateLimitFiveHour}% used)`
-              : `5h rate limit: ${left}% left (${contextInfo.rateLimitFiveHour}% used)`;
+            const label = "5h";
+            const tooltip = `5h rate limit: ` + left + "% left (" + contextInfo.rateLimitFiveHour + "% used)";
             return (
               <span
                 data-tooltip={tooltip}
@@ -1538,7 +1474,7 @@ export default function TerminalHeader({
               </span>
             );
           })()}
-          {sl("rateLimit") && contextInfo.rateLimitWeekly != null && terminalType !== "gemini" && (() => {
+          {sl("rateLimit") && contextInfo.rateLimitWeekly != null && (() => {
             const left = Math.round((100 - contextInfo.rateLimitWeekly) * 100) / 100;
             return (
               <span

@@ -11,7 +11,7 @@
  * headers drifted apart in the first place.
  *
  * Side effects owned here (all previously inside the xterm poll):
- *   • contextInfo state, with rate-limit merge across partial reads
+ *   • contextInfo state, including optional account usage windows
  *   • "__latest__" ambiguity suppression when a sibling pane shares the cwd
  *   • late session detection (pane never locked a session)
  *   • session drift detection every 6th poll (~30s), e.g. after CLI /resume
@@ -21,8 +21,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useAppStore } from "../store";
 import type { TerminalType, TerminalBackend } from "../types";
+import type { AccountUsage } from "../lib/composer-usage";
 import { readSessionContext, type ContextInfo } from "../lib/context-parser";
 import { supportsSessionResume } from "../lib/session-resume";
+import { readSessionsIndex, resolveSessionName } from "../lib/sessions-index";
 import { truncateSessionTitle } from "../lib/session-title";
 import { findStatuslineContext } from "../lib/cli-statusline";
 import { toWslPath } from "../lib/terminal-config";
@@ -36,6 +38,27 @@ import {
   otherResumablePaneSharesDir,
   sessionDebug,
 } from "../lib/session-dedup";
+
+function chatEnabled() {
+  const { promptComposerEnabled, promptComposerV2 } = useAppStore.getState();
+  return promptComposerEnabled && promptComposerV2;
+}
+
+/** A fresh chat has no resume id. Scope its initial lookup to this pane's
+ * process lifetime, as we already do when checking for a later /resume.
+ * An unscoped "most recent in this directory" can load an old conversation. */
+export function lookupInitialCodexSession(
+  backend: "native" | "windows" | "wsl", projectPath: string, excludeIds: string[], spawnTime: number,
+): Promise<string | null> {
+  const scoped = chatEnabled();
+  if (scoped && !spawnTime) return Promise.resolve(null);
+  const command = backend === "wsl" ? "get_codex_session_id" : "get_codex_session_id_" + backend;
+  return invoke<string | null>(command, {
+    projectPath, excludeIds,
+    ...(backend === "wsl" && { distro: getCachedDistro() }),
+    ...(scoped && { minUpdatedAtMs: spawnTime, nowMs: Date.now() }),
+  });
+}
 
 interface UseSessionContextArgs {
   terminalId: string;
@@ -64,6 +87,7 @@ interface UseSessionContextArgs {
 }
 
 export interface UseSessionContextResult {
+  accountUsage: AccountUsage | null;
   contextInfo: ContextInfo | null;
   setContextInfo: React.Dispatch<React.SetStateAction<ContextInfo | null>>;
   /** Manual re-read (header click). No drift/registry side effects. */
@@ -87,7 +111,7 @@ function contextProjectPath(backend: TerminalBackend, workingDir: string): strin
 
 /** CLI types that write a readable session transcript. */
 function contextSupported(type: TerminalType): boolean {
-  return type === "claude" || type === "codex" || type === "gemini";
+  return type === "claude" || type === "codex" || type === "agy";
 }
 
 export function useSessionContext({
@@ -105,6 +129,7 @@ export function useSessionContext({
   readScreenLines,
 }: UseSessionContextArgs): UseSessionContextResult {
   const [contextInfo, setContextInfo] = useState<ContextInfo | null>(null);
+  const [unlockedUsage, setUnlockedUsage] = useState<AccountUsage | null>(null);
   const readScreenLinesRef = useRef(readScreenLines);
   readScreenLinesRef.current = readScreenLines;
 
@@ -190,36 +215,68 @@ export function useSessionContext({
   useEffect(() => {
     if (!contextSupported(terminalType)) return;
 
+    let cancelled = false;
     let pollCount = 0;
+    setUnlockedUsage(null);
 
     const poll = async () => {
       const isSsh = !!serverIdRef.current;
       const backend = isSsh
         ? "ssh"
         : (backendRef.current ?? useAppStore.getState().terminalBackend ?? "wsl");
+      // Antigravity publishes a workspace conversation index but no equivalent
+      // of the other CLIs' context percentage. Never invent quota data or
+      // silently swap a bound conversation for a more recently touched one.
+      if (terminalType === "agy") {
+        const startedAt = ptySpawnTimeRef.current;
+        if (!sessionResumeId && (!startedAt || sessionResumeIdPropRef.current)) return;
+        if (sessionResumeId && pollCount++ % 6 !== 0) return;
+        const rows = await readSessionsIndex(contextProjectPath(backend, workingDir), backend, serverIdRef.current, "agy");
+        if (cancelled) return;
+        const row = sessionResumeId
+          ? rows.find(r => r.sessionId === sessionResumeId)
+          : rows.find(r => (r.updatedMs ?? 0) >= startedAt && !claimedSessionIds.has(r.sessionId));
+        if (!row) return;
+        const id = row.sessionId;
+        if (!sessionResumeId) {
+          if (sessionResumeIdPropRef.current || newerResumablePaneStillResolving(terminalId) || !claimSessionId(id)) return;
+          setSessionTrusted(true);
+          sessionResumeIdPropRef.current = id;
+          onSessionResumeIdRef.current?.(id);
+        }
+        const store = useAppStore.getState();
+        const name = resolveSessionName(row);
+        if (!store.projectSessions[workingDir.replace(/\\/g, "/")]?.some(s => s.id === id)) {
+          store.registerProjectSession(workingDir, {
+            id, name, type: "agy", createdAt: row.updatedMs || Date.now(), isRenamed: false,
+          });
+        } else if (row.customTitle || row.summary) {
+          store.updateProjectSessionAutoName(workingDir, id, name);
+        }
+        return;
+      }
       const raw = await readSessionContext(terminalType, sessionResumeId || undefined, backend, serverIdRef.current, contextProjectPath(backend, workingDirRef.current));
       const info = raw === null ? null : await applyStatusline(raw);
+      if (cancelled) return;
       if (info !== null) {
         // When this pane hasn't locked its own session, `info` came from the
-        // "__latest__" fallback. That's only safe to display if no sibling
-        // resumable pane shares this working dir — otherwise it may be another
-        // pane's session. Suppress display (but keep late detection below).
+        // "__latest__" fallback. Fresh chats must not inherit another
+        // conversation's title or usage. Keep late detection running below.
         const latestIsAmbiguous =
-          !sessionResumeId && otherResumablePaneSharesDir(terminalId, workingDir.replace(/\\/g, "/"));
+          !sessionResumeId && (chatEnabled() || otherResumablePaneSharesDir(terminalId, workingDir.replace(/\\/g, "/")));
         if (latestIsAmbiguous) {
           setContextInfo(null);
+          // Account limits are independent of another conversation's title
+          // and token counts. Fresh panes can show them before the first turn.
+          setUnlockedUsage({ rateLimitFiveHour: info.rateLimitFiveHour, rateLimitWeekly: info.rateLimitWeekly });
         } else {
-          // Merge partial updates — rate_limits and info come from different
-          // server events. Keep previous rate_limits when new poll has none.
-          setContextInfo((prev) => ({
-            ...info,
-            rateLimitFiveHour: info.rateLimitFiveHour ?? prev?.rateLimitFiveHour ?? null,
-            rateLimitWeekly: info.rateLimitWeekly ?? prev?.rateLimitWeekly ?? null,
-          }));
+          // The reader returns a complete account snapshot. A missing window
+          // can mean it expired or the account has switched to weekly only.
+          setContextInfo(info);
         }
         // Auto-update session name in registry from CLI output.
         // Claude: CUSTOM_TITLE only appears from /rename → authoritative (always overrides).
-        // Codex/Gemini: auto-generated titles → soft update (won't override MADE renames).
+        // Codex: auto-generated titles → soft update (won't override MADE renames).
         // Late session detection: if we still don't have a sessionResumeId,
         // try precise (spawn-based) lookup first, then mtime-based as fallback.
         if (!sessionResumeId && supportsSessionResume(terminalType)) {
@@ -236,7 +293,7 @@ export function useSessionContext({
             if (type === "claude" && ptySpawnTimeRef.current > 0 && !isSsh) {
               id = await lookupClaudeBySpawn(backend, workingDir, ptySpawnTimeRef.current, excludeIds, "late");
             }
-            // Fallback: mtime-based for Codex/Gemini, or Claude if precise lookup returned nothing.
+            // Fallback: mtime-based for Codex, or Claude if precise lookup returned nothing.
             if (!id) {
               if (isSsh && sshServer && sshServer.authMethod === "ssh-key" && sshServer.sshKeyPath) {
                 const sshArgs = {
@@ -249,23 +306,19 @@ export function useSessionContext({
                 };
                 if (type === "claude") id = await invoke<string | null>("get_claude_session_id_ssh", sshArgs);
                 else if (type === "codex") id = await invoke<string | null>("get_codex_session_id_ssh", sshArgs);
-                else if (type === "gemini") id = await invoke<string | null>("get_gemini_session_id_ssh", sshArgs);
               } else if (backend === "native") {
                 const cwd = workingDir;
                 if (type === "claude") id = await invoke<string | null>("get_claude_session_id_native", { projectPath: cwd, excludeIds });
-                else if (type === "codex") id = await invoke<string | null>("get_codex_session_id_native", { projectPath: cwd, excludeIds });
-                else if (type === "gemini") id = await invoke<string | null>("get_gemini_session_id_native", { projectPath: cwd, excludeIds });
+                else if (type === "codex") id = await lookupInitialCodexSession("native", cwd, excludeIds, ptySpawnTimeRef.current);
               } else if (backend === "windows") {
                 const cwd = workingDir;
                 if (type === "claude") id = await invoke<string | null>("get_claude_session_id_windows", { projectPath: cwd, excludeIds });
-                else if (type === "codex") id = await invoke<string | null>("get_codex_session_id_windows", { projectPath: cwd, excludeIds });
-                else if (type === "gemini") id = await invoke<string | null>("get_gemini_session_id_windows", { projectPath: cwd, excludeIds });
+                else if (type === "codex") id = await lookupInitialCodexSession("windows", cwd, excludeIds, ptySpawnTimeRef.current);
               } else {
                 const wslCwd = toWslPath(workingDir);
                 if (wslCwd) {
                   if (type === "claude") id = await invoke<string | null>("get_claude_session_id", { projectPath: wslCwd, excludeIds, distro: getCachedDistro() });
-                  else if (type === "codex") id = await invoke<string | null>("get_codex_session_id", { projectPath: wslCwd, excludeIds, distro: getCachedDistro() });
-                  else if (type === "gemini") id = await invoke<string | null>("get_gemini_session_id", { projectPath: wslCwd, excludeIds, distro: getCachedDistro() });
+                  else if (type === "codex") id = await lookupInitialCodexSession("wsl", wslCwd, excludeIds, ptySpawnTimeRef.current);
                 }
               }
             }
@@ -292,7 +345,7 @@ export function useSessionContext({
           // name. Codex hands back the raw first message until it summarises,
           // so an uncapped name reached the header, the picker and the
           // persisted registry at full length. See lib/session-title.ts.
-          const autoName = truncateSessionTitle(info.sessionName || info.summary || "");
+          const autoName = truncateSessionTitle(info.sessionName || "");
 
           // Ensure session exists in registry (disk detection doesn't register)
           if (!existing) {
@@ -310,7 +363,7 @@ export function useSessionContext({
                 store.renameProjectSession(workingDir, sessionResumeId, autoName);
               }
             } else {
-              // Codex/Gemini auto-titles — only update if user hasn't renamed in MADE
+              // Codex auto-titles — only update if user hasn't renamed in MADE
               store.updateProjectSessionAutoName(workingDir, sessionResumeId, autoName);
             }
           }
@@ -342,20 +395,17 @@ export function useSessionContext({
               // Precise spawn-based drift check
               newId = await lookupClaudeBySpawn(backend, workingDir, ptySpawnTimeRef.current, excludeIds, "drift");
             } else {
-              // Gemini keeps the mtime-based approach for drift
+
               if (backend === "native") {
                 const cwd = workingDir;
                 if (type === "codex") { if (codexAnchor) newId = await invoke<string | null>("get_codex_session_id_native", { projectPath: cwd, excludeIds, ...codexAnchor }); }
-                else if (type === "gemini") newId = await invoke<string | null>("get_gemini_session_id_native", { projectPath: cwd, excludeIds });
               } else if (backend === "windows") {
                 const cwd = workingDir;
                 if (type === "codex") { if (codexAnchor) newId = await invoke<string | null>("get_codex_session_id_windows", { projectPath: cwd, excludeIds, ...codexAnchor }); }
-                else if (type === "gemini") newId = await invoke<string | null>("get_gemini_session_id_windows", { projectPath: cwd, excludeIds });
               } else {
                 const wslCwd = toWslPath(workingDir);
                 if (wslCwd) {
                   if (type === "codex") { if (codexAnchor) newId = await invoke<string | null>("get_codex_session_id", { projectPath: wslCwd, excludeIds, distro: getCachedDistro(), ...codexAnchor }); }
-                  else if (type === "gemini") newId = await invoke<string | null>("get_gemini_session_id", { projectPath: wslCwd, excludeIds, distro: getCachedDistro() });
                 }
               }
             }
@@ -396,6 +446,7 @@ export function useSessionContext({
     let intervalId: ReturnType<typeof setInterval> | undefined;
 
     return () => {
+      cancelled = true;
       clearTimeout(startTimer);
       if (intervalId) clearInterval(intervalId);
     };
@@ -416,17 +467,14 @@ export function useSessionContext({
     if (info !== null) {
       // Don't display an ambiguous "__latest__" result that may belong to a
       // sibling pane in the same dir (see the poll for the full rationale).
-      if (!sessionResumeId && otherResumablePaneSharesDir(terminalId, workingDir.replace(/\\/g, "/"))) {
+      if (!sessionResumeId && (chatEnabled() || otherResumablePaneSharesDir(terminalId, workingDir.replace(/\\/g, "/")))) {
         return;
       }
-      setContextInfo((prev) => ({
-        ...info,
-        rateLimitFiveHour: info.rateLimitFiveHour ?? prev?.rateLimitFiveHour ?? null,
-        rateLimitWeekly: info.rateLimitWeekly ?? prev?.rateLimitWeekly ?? null,
-      }));
+      setContextInfo(info);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [terminalType, sessionResumeId, terminalId, workingDir]);
 
-  return { contextInfo, setContextInfo, refreshContext };
+  const accountUsage = contextInfo ?? (sessionResumeId ? null : unlockedUsage);
+  return { contextInfo, setContextInfo, refreshContext, accountUsage };
 }

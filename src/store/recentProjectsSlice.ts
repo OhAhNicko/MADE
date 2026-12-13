@@ -1,4 +1,5 @@
 import type { StateCreator } from "zustand";
+import type { MeterMode } from "../lib/composer-usage";
 import type { TerminalType, TerminalBackend, CommitMsgMode, ShadowAiCli, ComposerExpansion, PaneLayout, Tab } from "../types";
 import { getDefaultBackend, detectBackendForPath } from "../lib/platform";
 import { DEFAULT_JIRA_PROMPT, normalizeJiraBaseUrl } from "../lib/jira";
@@ -238,7 +239,7 @@ export function autoAssignSound(existing: Record<string, ProjectSoundId>): Proje
 
 export const DEFAULT_CLI_FONT_SIZE = 16;
 
-/** User-registered .md scaffold template (besides built-in CLAUDE/AGENTS/GEMINI). */
+/** User-registered .md scaffold template (besides built-in CLAUDE/AGENTS). */
 /** Last-observed state of one Jira ticket — the diff baseline for update
  *  notifications. See jiraTicketSnapshots on the slice. */
 export interface JiraTicketSnapshot {
@@ -425,6 +426,8 @@ export interface RecentProjectsSlice {
   cliFontSizes: CliFontSizes;
   cliYolo: Partial<Record<TerminalType, boolean>>;
   promptComposerV2: boolean;
+  composerContextMode: MeterMode;
+  composerUsageMode: MeterMode;
   promptComposerEnabled: boolean;
   promptComposerAlwaysVisible: boolean;
   composerExpansion: ComposerExpansion;
@@ -520,12 +523,6 @@ export interface RecentProjectsSlice {
   /** Play a per-project sound when a notification card is added. Default ON. */
   notifSoundEnabled: boolean;
   setNotifSoundEnabled: (value: boolean) => void;
-  /** One-time Gemini notification seed already ran (lib/gemini-notifications).
-   *  Gemini ships desktop notifications OFF; MADE turns them on ONCE when the
-   *  key is absent — an explicit Gemini-side `false` is a user choice and is
-   *  never overridden, so this flag stops every later silent write. */
-  geminiNotifSeeded: boolean;
-  setGeminiNotifSeeded: (value: boolean) => void;
   /** Notification sound volume, 0-100. Default 50. */
   notifSoundVolume: number;
   setNotifSoundVolume: (value: number) => void;
@@ -603,17 +600,17 @@ export interface RecentProjectsSlice {
   jiraClaudeModel: string | null;
   setJiraClaudeModel: (value: string | null) => void;
   /** Which CLI a new ticket pane runs. Remembered from the new-ticket dialog. */
-  jiraCli: "claude" | "codex" | "gemini";
-  setJiraCli: (value: "claude" | "codex" | "gemini") => void;
+  jiraCli: "claude" | "codex" | "agy";
+  setJiraCli: (value: "claude" | "codex" | "agy") => void;
   /** Remembered model pick for a Codex ticket pane, as a literal `-m` slug
    *  ("gpt-5.6-sol", …). Codex has NO tier aliases — the slugs are versioned
    *  and its config even ships a migration table for retired ones — so this is
    *  free text, not a fixed list that would rot. `null` = no flag. */
   jiraCodexModel: string | null;
   setJiraCodexModel: (value: string | null) => void;
-  /** Same for Gemini ("gemini-3.1-pro-preview", …). Also alias-free. */
-  jiraGeminiModel: string | null;
-  setJiraGeminiModel: (value: string | null) => void;
+  /** Optional model slug from agy models. */
+  jiraAgyModel: string | null;
+  setJiraAgyModel: (value: string | null) => void;
   /** Jira mode (on by default): declutter the tab bars while a Jira project
    *  tab is active — the dev server and file-sidebar buttons hide there.
    *  Ordinary project tabs are unaffected. */
@@ -860,7 +857,6 @@ export interface RecentProjectsSlice {
   projectsDir: string;
   defaultClaudeMdPath: string;
   defaultAgentsMdPath: string;
-  defaultGeminiMdPath: string;
   /** Template copied into a Jira project's source folder as CLAUDE.md (skipped
    *  when the folder already has one). Separate from defaultClaudeMdPath —
    *  Jira work wants different guidelines than fresh projects. */
@@ -871,7 +867,6 @@ export interface RecentProjectsSlice {
   setDefaultClaudeMdPath: (value: string) => void;
   setDefaultJiraClaudeMdPath: (value: string) => void;
   setDefaultAgentsMdPath: (value: string) => void;
-  setDefaultGeminiMdPath: (value: string) => void;
   setDefaultUseSingleSourcePointers: (value: boolean) => void;
   addCustomScaffold: () => void;
   updateCustomScaffold: (id: string, patch: Partial<Omit<CustomScaffold, "id">>) => void;
@@ -902,6 +897,8 @@ export interface RecentProjectsSlice {
   setCliFontSize: (type: TerminalType, size: number) => void;
   setCliYolo: (type: TerminalType, value: boolean) => void;
   setPromptComposerV2: (value: boolean) => void;
+  setComposerContextMode: (mode: MeterMode) => void;
+  setComposerUsageMode: (mode: MeterMode) => void;
   setPromptComposerEnabled: (value: boolean) => void;
   setPromptComposerAlwaysVisible: (value: boolean) => void;
   setComposerExpansion: (value: ComposerExpansion) => void;
@@ -967,6 +964,8 @@ export const createRecentProjectsSlice: StateCreator<
   cliFontSizes: {},
   cliYolo: {},
   promptComposerV2: true,
+  composerContextMode: "used",
+  composerUsageMode: "remaining",
   promptComposerEnabled: false,
   promptComposerAlwaysVisible: false,
   composerExpansion: "up" as ComposerExpansion,
@@ -1017,8 +1016,6 @@ export const createRecentProjectsSlice: StateCreator<
   setNotifSoundEnabled: (value) => set({ notifSoundEnabled: value }),
   notifSoundVolume: 50,
   setNotifSoundVolume: (value) => set({ notifSoundVolume: value }),
-  geminiNotifSeeded: false,
-  setGeminiNotifSeeded: (value) => set({ geminiNotifSeeded: value }),
   projectSounds: {},
   openPanesInBackground: false,
   wideGridLayout: true,
@@ -1093,8 +1090,8 @@ export const createRecentProjectsSlice: StateCreator<
   setJiraCli: (value) => set({ jiraCli: value }),
   jiraCodexModel: null,
   setJiraCodexModel: (value) => set({ jiraCodexModel: value }),
-  jiraGeminiModel: null,
-  setJiraGeminiModel: (value) => set({ jiraGeminiModel: value }),
+  jiraAgyModel: null,
+  setJiraAgyModel: (value) => set({ jiraAgyModel: value }),
   jiraMode: true,
   setJiraMode: (value) => set({ jiraMode: value }),
   jiraTicketColors: {},
@@ -1390,7 +1387,6 @@ export const createRecentProjectsSlice: StateCreator<
   projectsDir: "",
   defaultClaudeMdPath: "",
   defaultAgentsMdPath: "",
-  defaultGeminiMdPath: "",
   defaultJiraClaudeMdPath: "",
   defaultUseSingleSourcePointers: false,
   customScaffolds: [],
@@ -1398,7 +1394,6 @@ export const createRecentProjectsSlice: StateCreator<
   setDefaultClaudeMdPath: (value) => set({ defaultClaudeMdPath: value }),
   setDefaultJiraClaudeMdPath: (value) => set({ defaultJiraClaudeMdPath: value }),
   setDefaultAgentsMdPath: (value) => set({ defaultAgentsMdPath: value }),
-  setDefaultGeminiMdPath: (value) => set({ defaultGeminiMdPath: value }),
   setDefaultUseSingleSourcePointers: (value) => set({ defaultUseSingleSourcePointers: value }),
   addCustomScaffold: () =>
     set((state) => ({
@@ -1556,6 +1551,8 @@ export const createRecentProjectsSlice: StateCreator<
   },
 
   setPromptComposerV2: (value) => set({ promptComposerV2: value }),
+  setComposerContextMode: (composerContextMode) => set({ composerContextMode }),
+  setComposerUsageMode: (composerUsageMode) => set({ composerUsageMode }),
   setPromptComposerEnabled: (value) => {
     set({ promptComposerEnabled: value });
   },

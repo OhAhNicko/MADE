@@ -25,6 +25,7 @@ const CATEGORIES: Category[] = [
       "recentProjects",
       "lastActiveProjectPath",
       "projectSessions",
+      "retiredSessions",
       "expandedDirs",
       "previewInProjectTab",
       "sidebarOpen",
@@ -62,6 +63,8 @@ const CATEGORIES: Category[] = [
       "cliYolo",
       "promptComposerEnabled",
       "promptComposerV2",
+      "composerContextMode",
+      "composerUsageMode",
       "promptComposerAlwaysVisible",
       "composerExpansion",
       "autoStartServerCommand",
@@ -115,7 +118,7 @@ const CATEGORIES: Category[] = [
   {
     id: "clicache",
     label: "CLI detection cache",
-    description: "Cached Claude/Codex/Gemini binary paths. Safe to clear \u2014 will re-detect on next use.",
+    description: "Cached Claude/Codex/Antigravity binary paths. Safe to clear \u2014 will re-detect on next use.",
     stateKeys: [],
     rawKeys: [
       "made-wsl-cli-cache",

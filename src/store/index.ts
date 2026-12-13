@@ -1,3 +1,4 @@
+import { migrateAntigravity } from "../lib/migrate-antigravity";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { createTabSlice, type TabSlice } from "./tabSlice";
@@ -82,6 +83,8 @@ export const useAppStore = create<AppStore>()(
         cliFontSizes: state.cliFontSizes,
         cliYolo: state.cliYolo,
         promptComposerV2: state.promptComposerV2,
+        composerContextMode: state.composerContextMode,
+        composerUsageMode: state.composerUsageMode,
         promptComposerEnabled: state.promptComposerEnabled,
         promptComposerAlwaysVisible: state.promptComposerAlwaysVisible,
         composerExpansion: state.composerExpansion,
@@ -114,7 +117,7 @@ export const useAppStore = create<AppStore>()(
         jiraClaudeModel: state.jiraClaudeModel,
         jiraCli: state.jiraCli,
         jiraCodexModel: state.jiraCodexModel,
-        jiraGeminiModel: state.jiraGeminiModel,
+        jiraAgyModel: state.jiraAgyModel,
         jiraMode: state.jiraMode,
         jiraAcronyms: state.jiraAcronyms,
         jiraAcronymCounts: state.jiraAcronymCounts,
@@ -173,7 +176,6 @@ export const useAppStore = create<AppStore>()(
         notifOsPopupsEnabled: state.notifOsPopupsEnabled,
         notifSoundEnabled: state.notifSoundEnabled,
         notifSoundVolume: state.notifSoundVolume,
-        geminiNotifSeeded: state.geminiNotifSeeded,
         openPanesInBackground: state.openPanesInBackground,
         wideGridLayout: state.wideGridLayout,
         redistributeOnClose: state.redistributeOnClose,
@@ -222,6 +224,8 @@ export const useAppStore = create<AppStore>()(
         gameSidebarWidth: state.gameSidebarWidth,
         gameSidebarGame: state.gameSidebarGame,
         projectSessions: state.projectSessions,
+        retiredSessions: state.retiredSessions,
+        antigravityProbed: true,
         aiTimeBursts: state.aiTimeBursts,
         onboardingCompleted: state.onboardingCompleted,
         backendAutoDetected: state.backendAutoDetected,
@@ -232,7 +236,6 @@ export const useAppStore = create<AppStore>()(
         projectsDir: state.projectsDir,
         defaultClaudeMdPath: state.defaultClaudeMdPath,
         defaultAgentsMdPath: state.defaultAgentsMdPath,
-        defaultGeminiMdPath: state.defaultGeminiMdPath,
         defaultJiraClaudeMdPath: state.defaultJiraClaudeMdPath,
         defaultUseSingleSourcePointers: state.defaultUseSingleSourcePointers,
         customScaffolds: state.customScaffolds,
@@ -273,6 +276,7 @@ export const useAppStore = create<AppStore>()(
       merge: (persisted, current) => {
         const state = persisted as Partial<AppStore> | undefined;
         if (!state) return current;
+        migrateAntigravity(state);
 
         // When restoreLastSession is on, keep ALL tabs; otherwise only system + pinned
         let filteredTabs = state.tabs
@@ -334,8 +338,8 @@ export const useAppStore = create<AppStore>()(
         // One-shot migration: drop ALL "windows"-stamped backends from
         // recentProjects[].preferredBackend and tabs[].backend left over
         // from v0.1.33–v0.1.38. Those versions tried to auto-stamp Windows-
-        // filesystem projects to backend "windows", which routed Claude/Codex/
-        // Gemini through `.cmd` shims that ConPTY/CreateProcessW can't run
+        // filesystem projects to backend "windows", which routed the CLIs
+        // through `.cmd` shims that ConPTY/CreateProcessW can't run
         // reliably ("[Process exited]"). v0.1.39 reverts to v0.1.34 behavior:
         // every tab uses the global terminalBackend ("wsl" by default), which
         // is the path that's been working for users for months.

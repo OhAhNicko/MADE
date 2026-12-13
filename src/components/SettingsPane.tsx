@@ -17,8 +17,6 @@ import { sendOsToast } from "../lib/pane-notifications";
 import { KNOWN_TERM_PROGRAMS } from "../lib/terminal-config";
 import {
   setClaudeNotifChannel,
-  getGeminiNotifications,
-  setGeminiNotifications,
   type ClaudeNotifChannel,
 } from "../lib/sessions-index";
 import { useAppStore } from "../store";
@@ -67,6 +65,8 @@ import {
   type AiCli,
   type CliStatus,
 } from "../lib/cli-availability";
+import { LuRefreshCw } from "react-icons/lu";
+import { refreshCliStatus } from "../lib/cli-install";
 import { requestCliInstall } from "../lib/cli-install-modal";
 import { pendingSettingsSection } from "../lib/settings-section";
 import { TERMINAL_CONFIGS } from "../lib/terminal-config";
@@ -386,6 +386,11 @@ function JiraExtraFieldsRow({
   );
 }
 
+const METER_MODES = [
+  { value: "used" as const, label: "Used" },
+  { value: "remaining" as const, label: "Remaining" },
+];
+
 function SegmentedControl<T extends string>({ options, value, onChange, disabled }: {
   /** `fontFamily` renders that option's label in the face it selects, so a font
    *  picker reads as a specimen instead of a word. Omitted everywhere else. */
@@ -645,13 +650,15 @@ function formatDuration(ms: number): string {
 const CLI_COLORS: Record<string, string> = {
   claude: "#e87b35",  // orange
   codex: "#34d399",   // emerald/green
-  gemini: "#a78bfa",  // purple
+  agy: "#a78bfa",  // purple
+  retired: "var(--ezy-text-muted)",
 };
 
 const CLI_LABELS: Record<string, string> = {
   claude: "Claude",
   codex: "Codex",
-  gemini: "Gemini",
+  agy: "Antigravity",
+  retired: "Retired CLI",
 };
 
 function AiTimeStatsSection({ bursts, onClear }: { bursts: AiTimeBurst[]; onClear: () => void }) {
@@ -693,10 +700,10 @@ function AiTimeStatsSection({ bursts, onClear }: { bursts: AiTimeBurst[]; onClea
         <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 28px)", fontWeight: 700, color: "var(--ezy-text)", letterSpacing: "-0.02em", marginBottom: 8 }}>
           {formatDuration(weekTotal)}
         </div>
-        <div style={{ display: "flex", gap: 16 }}>
-          {(["claude", "codex", "gemini"] as const).map((cli) => {
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 16 }}>
+          {[...AI_CLIS, "retired"].map((cli) => {
             const ms = weekByCli[cli] || 0;
-            if (ms === 0 && weekTotal === 0) return null;
+            if (ms === 0 && (weekTotal === 0 || cli === "retired")) return null;
             return (
               <div key={cli} style={{ display: "flex", alignItems: "center", gap: 6 }}>
                 <div style={{ width: 8, height: 8, borderRadius: "50%", backgroundColor: CLI_COLORS[cli] }} />
@@ -717,10 +724,10 @@ function AiTimeStatsSection({ bursts, onClear }: { bursts: AiTimeBurst[]; onClea
         <div style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 22px)", fontWeight: 700, color: "var(--ezy-text)", letterSpacing: "-0.02em", marginBottom: 8 }}>
           {formatDuration(allTotal)}
         </div>
-        <div style={{ display: "flex", gap: 16 }}>
-          {(["claude", "codex", "gemini"] as const).map((cli) => {
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 16 }}>
+          {[...AI_CLIS, "retired"].map((cli) => {
             const ms = allByCli[cli] || 0;
-            if (ms === 0 && allTotal === 0) return null;
+            if (ms === 0 && (allTotal === 0 || cli === "retired")) return null;
             return (
               <div key={cli} style={{ display: "flex", alignItems: "center", gap: 6 }}>
                 <div style={{ width: 8, height: 8, borderRadius: "50%", backgroundColor: CLI_COLORS[cli] }} />
@@ -1462,16 +1469,10 @@ function TextInput({
 
 type PingState = { status: "idle" | "checking" | "ok" | "fail"; ms?: number; error?: string };
 
-const GEMINI_MCP_AUTH_PROMPT = "/mcp auth atlassian";
+/** Open the native /mcp picker for interactive Atlassian authentication. */
+const AGY_MCP_AUTH_PROMPT = "/mcp";
 
-/**
- * Gemini's Atlassian sign-in is TUI-only (`/mcp auth`), so signing in means a
- * Gemini pane that runs it as its first prompt — the exact pipeline Jira
- * ticket panes use: park the prompt under a pre-minted terminal id, then ask
- * the active Workspace to spawn that id. Returns false when no project tab is
- * active, because then no Workspace is mounted and the event dies unheard.
- */
-function openGeminiAuthPane(): boolean {
+function openAntigravityAuthPane(): boolean {
   const { tabs, activeTabId, setSettingsPanelOpen } = useAppStore.getState();
   const tab = tabs.find((t) => t.id === activeTabId);
   const isProject =
@@ -1482,9 +1483,9 @@ function openGeminiAuthPane(): boolean {
     !tab.isSettingsTab;
   if (!isProject) return false;
   const terminalId = generateTerminalId();
-  setPendingPrompt(terminalId, GEMINI_MCP_AUTH_PROMPT);
+  setPendingPrompt(terminalId, AGY_MCP_AUTH_PROMPT);
   window.dispatchEvent(
-    new CustomEvent("made:split-terminal", { detail: { type: "gemini", terminalId } }),
+    new CustomEvent("made:split-terminal", { detail: { type: "agy", terminalId } }),
   );
   // The settings overlay covers the workspace — get out of the way so the
   // sign-in pane is actually visible.
@@ -1516,7 +1517,7 @@ function JiraPluginRow({ cli }: { cli: JiraCli }) {
   const server = activeTab?.serverId
     ? servers.find((s) => s.id === activeTab.serverId) ?? null
     : null;
-  const backend: TerminalBackend = server ? "ssh" : terminalBackend ?? getDefaultBackend();
+  const backend: TerminalBackend = activeTab?.serverId ? "ssh" : activeTab?.backend ?? terminalBackend ?? getDefaultBackend();
   const target = useMemo(
     () =>
       server
@@ -1543,7 +1544,7 @@ function JiraPluginRow({ cli }: { cli: JiraCli }) {
     void readJiraMcpStatus(cli, backend, projectPath, target).then((s) => {
       setStatus(s);
       // Registered is only half the answer — ask the CLI whether it is signed
-      // in. The probe answers null instantly where it cannot run (gemini, ssh)
+      // in. The probe answers null instantly where it cannot run (agy, ssh)
       // and is cached, so this does not respawn a CLI per render.
       if (s.configured) {
         void probeJiraMcpAuth(cli, backend, s.name || undefined).then(setAuth);
@@ -1565,8 +1566,8 @@ function JiraPluginRow({ cli }: { cli: JiraCli }) {
     try {
       await installJiraMcp(cli, backend, target);
       if (backend !== "ssh") {
-        if (cli === "gemini") {
-          openGeminiAuthPane();
+        if (cli === "agy") {
+          openAntigravityAuthPane();
         } else {
           setBusy("login");
           setStatus(null); // in flux until the sign-in answers
@@ -1585,8 +1586,8 @@ function JiraPluginRow({ cli }: { cli: JiraCli }) {
   // abandoned browser tab, or a login that timed out.
   const signIn = async () => {
     setError(null);
-    if (cli === "gemini") {
-      openGeminiAuthPane();
+    if (cli === "agy") {
+      openAntigravityAuthPane();
       return;
     }
     setBusy("login");
@@ -1604,17 +1605,17 @@ function JiraPluginRow({ cli }: { cli: JiraCli }) {
   const unknown = !!status && !status.checked;
   const remoteNoKey = backend === "ssh" && !target?.sshKeyPath?.trim();
   const needsSignIn = connected && auth === false;
-  // Gemini cannot report auth, so its local rows keep a Sign in button that
+  // Antigravity cannot report auth, so its local rows keep a Sign in button that
   // opens the auth pane — which needs an active project tab to land in.
-  const geminiSignIn = connected && cli === "gemini" && backend !== "ssh";
+  const agySignIn = connected && cli === "agy" && backend !== "ssh";
   const projectTabActive =
     !!activeTab?.workingDir &&
     !activeTab.isDevServerTab &&
     !activeTab.isServersTab &&
     !activeTab.isKanbanTab &&
     !activeTab.isSettingsTab;
-  const geminiNoProject = geminiSignIn && !projectTabActive;
-  const showButton = !connected || needsSignIn || geminiSignIn;
+  const agyNoProject = agySignIn && !projectTabActive;
+  const showButton = !connected || needsSignIn || agySignIn;
   // "Registered" without an auth answer yet stays on "Checking" — never a
   // green flash that then flips to "Sign in required".
   const checking = status === null || (connected && auth === undefined);
@@ -1670,14 +1671,14 @@ function JiraPluginRow({ cli }: { cli: JiraCli }) {
         {showButton && (
           <button
             onClick={connected ? signIn : install}
-            disabled={!!busy || remoteNoKey || geminiNoProject}
+            disabled={!!busy || remoteNoKey || agyNoProject}
             // Disabled needs a reason, or the row is just a dead control.
             data-tooltip={
               remoteNoKey
                 ? "Needs SSH-key auth to configure this server"
-                : geminiNoProject
+                : agyNoProject
                   ? "Open a project tab first"
-                  : undefined
+                  : agySignIn ? "In /mcp, select Atlassian and choose Authenticate" : undefined
             }
             style={{
               padding: "4px 10px",
@@ -1687,8 +1688,8 @@ function JiraPluginRow({ cli }: { cli: JiraCli }) {
               backgroundColor: "var(--ezy-surface)",
               border: "1px solid var(--ezy-border)",
               borderRadius: "calc(var(--ezy-radius-scale, 1) * 5px)",
-              cursor: busy || remoteNoKey || geminiNoProject ? "default" : "pointer",
-              opacity: remoteNoKey || geminiNoProject ? 0.5 : 1,
+              cursor: busy || remoteNoKey || agyNoProject ? "default" : "pointer",
+              opacity: remoteNoKey || agyNoProject ? 0.5 : 1,
               fontFamily: "inherit",
             }}
           >
@@ -1697,7 +1698,7 @@ function JiraPluginRow({ cli }: { cli: JiraCli }) {
             ) : busy === "login" ? (
               <LoadingDots>Waiting for browser sign-in</LoadingDots>
             ) : connected ? (
-              "Sign in"
+              agySignIn ? "Open /mcp" : "Sign in"
             ) : (
               "Set up"
             )}
@@ -1723,17 +1724,26 @@ function CliInstallRow({ cli }: { cli: AiCli }) {
   const servers = useAppStore((s) => s.servers);
   const activeTab = tabs.find((t) => t.id === activeTabId);
   const server = activeTab?.serverId ? servers.find((s) => s.id === activeTab.serverId) ?? null : null;
-  const backend: TerminalBackend = server ? "ssh" : terminalBackend ?? getDefaultBackend();
+  const backend: TerminalBackend = activeTab?.serverId ? "ssh" : activeTab?.backend ?? terminalBackend ?? getDefaultBackend();
 
   const [status, setStatus] = useState<CliStatus | null>(null);
 
-  const refresh = useCallback(() => {
+  // Ignore a slow answer from the previous project or an earlier probe.
+  const checkId = useRef(0);
+  const check = useCallback((force: boolean) => {
+    const id = ++checkId.current;
     setStatus(null);
-    invalidateCliStatus(cli, backend, server);
-    void cliStatus(cli, backend, server).then(setStatus);
+    if (!force) invalidateCliStatus(cli, backend, server);
+    const result = force ? refreshCliStatus(cli, backend, server) : cliStatus(cli, backend, server);
+    void result.then(next => {
+      if (id === checkId.current) setStatus(next);
+    });
   }, [cli, backend, server]);
 
-  useEffect(refresh, [refresh]);
+  useEffect(() => {
+    check(false);
+    return () => { checkId.current++; };
+  }, [check]);
 
   const where = backendLabel(backend, server);
   const label =
@@ -1763,11 +1773,27 @@ function CliInstallRow({ cli }: { cli: AiCli }) {
           <span style={{ width: 7, height: 7, borderRadius: "50%", backgroundColor: dot, flexShrink: 0 }} />
           {status === null ? <LoadingDots>Checking</LoadingDots> : label}
         </span>
+        <button
+          type="button"
+          disabled={status === null}
+          aria-label={"Recheck " + AI_CLI_LABEL[cli] + " on " + where}
+          data-tooltip={"Check again on " + where}
+          onClick={() => check(true)}
+          style={{ display: "grid", placeItems: "center", height: 24, width: 24,
+            borderRadius: 5, border: "1px solid var(--ezy-border)", background: "var(--ezy-surface)",
+            color: "var(--ezy-text-secondary)", cursor: status === null ? "default" : "pointer" }}
+        >
+          <LuRefreshCw size={12} />
+        </button>
         {status === "missing" && (
           <button
-            onClick={() =>
-              requestCliInstall({ cli, backend, serverId: server?.id ?? undefined })
-            }
+            onClick={() => {
+              const id = checkId.current;
+              requestCliInstall({
+                cli, backend, serverId: server?.id,
+                onChecked: next => { if (id === checkId.current) setStatus(next); },
+              });
+            }}
             style={{
               padding: "4px 10px",
               fontSize: "calc(var(--ezy-font-scale, 1) * 11px)",
@@ -2195,10 +2221,10 @@ function NexusMindSection() {
   // adapter does not exist, so the rows say so rather than describing this
   // machine's config.
   const terminalBackend = useAppStore((s) => s.terminalBackend);
-  const activeServerId = useAppStore((s) => s.tabs.find((t) => t.id === s.activeTabId)?.serverId);
-  const mcpBackend: TerminalBackend = activeServerId
+  const activeTab = useAppStore((s) => s.tabs.find((t) => t.id === s.activeTabId));
+  const mcpBackend: TerminalBackend = activeTab?.serverId
     ? "ssh"
-    : terminalBackend ?? getDefaultBackend();
+    : activeTab?.backend ?? terminalBackend ?? getDefaultBackend();
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -2206,7 +2232,7 @@ function NexusMindSection() {
   const status = project?.status;
   const ready = status === "ready" || status === "readonly";
 
-  // Which of CLAUDE.md / AGENTS.md / GEMINI.md carry MADE's NexusMind section.
+  // Which of CLAUDE.md / AGENTS.md carry MADE's NexusMind section.
   // Re-read on project change and after "Add"; null while unknown.
   const [instructions, setInstructions] = useState<AgentInstructionsFile[] | null>(null);
   const [instructionsBusy, setInstructionsBusy] = useState(false);
@@ -2236,7 +2262,7 @@ function NexusMindSection() {
       .finally(() => setInstructionsBusy(false));
   };
   const policyReason =
-    activeServerId && !projectPath
+    activeTab?.serverId && !projectPath
       ? "This project's folder is not linked to one on this machine — open the Knowledge sidebar to link it"
       : status === "remote-unsupported"
       ? "Knowledge is local-only — SSH projects are not supported yet"
@@ -2387,7 +2413,7 @@ function NexusMindSection() {
               ? policyReason ?? "Initialize knowledge for this project first"
               : instructionsPresent
                 ? "Already in the repo"
-                : "Adds a NexusMind section to CLAUDE.md, AGENTS.md or GEMINI.md"
+                : "Adds NexusMind to CLAUDE.md or AGENTS.md"
           }
           style={{
             padding: "5px 12px",
@@ -2525,7 +2551,7 @@ export default function SettingsPane() {
   }, []);
   const handleWslDistroChange = useCallback((value: string) => {
     useAppStore.getState().setWslDistro(value || null);
-    // Cached CLI paths (claude/codex/gemini) belong to the previous distro.
+    // Cached CLI paths (claude/codex/agy) belong to the previous distro.
     // Re-resolve inside the new one; that also re-warms the pool, and
     // pty_pool_warm flushes the old distro's pooled sessions on the way.
     clearWslCliCache();
@@ -2647,6 +2673,10 @@ export default function SettingsPane() {
   const setPullWithRebase = useAppStore((s) => s.setPullWithRebase);
   const promptComposerV2 = useAppStore((s) => s.promptComposerV2);
   const setPromptComposerV2 = useAppStore((s) => s.setPromptComposerV2);
+  const composerContextMode = useAppStore(s => s.composerContextMode);
+  const composerUsageMode = useAppStore(s => s.composerUsageMode);
+  const setComposerContextMode = useAppStore(s => s.setComposerContextMode);
+  const setComposerUsageMode = useAppStore(s => s.setComposerUsageMode);
   const promptComposerEnabled = useAppStore((s) => s.promptComposerEnabled);
   const setPromptComposerEnabled = useAppStore((s) => s.setPromptComposerEnabled);
   const promptComposerAlwaysVisible = useAppStore((s) => s.promptComposerAlwaysVisible);
@@ -2669,8 +2699,6 @@ export default function SettingsPane() {
   const setDefaultClaudeMdPath = useAppStore((s) => s.setDefaultClaudeMdPath);
   const defaultAgentsMdPath = useAppStore((s) => s.defaultAgentsMdPath);
   const setDefaultAgentsMdPath = useAppStore((s) => s.setDefaultAgentsMdPath);
-  const defaultGeminiMdPath = useAppStore((s) => s.defaultGeminiMdPath);
-  const setDefaultGeminiMdPath = useAppStore((s) => s.setDefaultGeminiMdPath);
   const defaultUseSingleSourcePointers = useAppStore((s) => s.defaultUseSingleSourcePointers);
   const setDefaultUseSingleSourcePointers = useAppStore((s) => s.setDefaultUseSingleSourcePointers);
   const customScaffolds = useAppStore((s) => s.customScaffolds);
@@ -3025,21 +3053,6 @@ export default function SettingsPane() {
   const [notifChannelState, setNotifChannelState] = useState<
     { status: "idle" | "ok" | "fail"; msg?: string }
   >({ status: "idle" });
-  // Gemini notifications row: live read-back of general.enableNotifications
-  // (unlike Claude's channel, which is setter-only) so a Gemini-side /settings
-  // change shows here truthfully. "off" covers both explicit false and the
-  // absent key — Gemini treats both as off.
-  const [geminiNotif, setGeminiNotif] = useState<
-    "loading" | "unavailable" | "on" | "off"
-  >("loading");
-  const [geminiNotifApply, setGeminiNotifApply] = useState<
-    { status: "idle" | "fail"; msg?: string }
-  >({ status: "idle" });
-  useEffect(() => {
-    void getGeminiNotifications("wsl")
-      .then((v) => setGeminiNotif(v === true ? "on" : "off"))
-      .catch(() => setGeminiNotif("unavailable"));
-  }, []);
   const setTermProgramVersion = useAppStore((s) => s.setTermProgramVersion);
   const setWheelAcceleration = useAppStore((s) => s.setWheelAcceleration);
   const setScrollThumbAcceleration = useAppStore((s) => s.setScrollThumbAcceleration);
@@ -3829,7 +3842,7 @@ export default function SettingsPane() {
             <SettingsSection
               id="cli-install"
               title="AI CLIs"
-              description="Checked on the machine the active project's panes run on."
+              description="Checks run on the active project’s device."
             >
               {AI_CLIS.map((cli) => (
                 <CliInstallRow key={cli} cli={cli} />
@@ -3847,7 +3860,7 @@ export default function SettingsPane() {
             <SettingsRow label="Per-CLI font">
               <ToggleSwitch checked={perCliFontFamily} onChange={setPerCliFontFamily} />
             </SettingsRow>
-            {(["claude", "codex", "gemini"] as TerminalType[]).map((cliType) => {
+            {AI_CLIS.map((cliType) => {
               const isYolo = !!cliYolo[cliType];
               const label = TERMINAL_CONFIGS[cliType].label;
               const isExpanded = cliExpanded[cliType] ?? false;
@@ -4061,83 +4074,6 @@ export default function SettingsPane() {
                       data-tooltip={notifChannelState.msg}
                     >
                       {notifChannelState.status === "ok" ? "Applied" : "Failed"}
-                    </span>
-                  )}
-                </div>
-              </SettingsRow>
-              <SettingsRow
-                label="Gemini notifications"
-                description="Finished panes toast. New sessions only."
-              >
-                <div className="flex items-center gap-2">
-                  {geminiNotif === "unavailable" ? (
-                    <span
-                      style={{
-                        fontSize: "calc(var(--ezy-font-scale, 1) * 12px)",
-                        color: "var(--ezy-text-muted)",
-                      }}
-                    >
-                      Gemini not detected
-                    </span>
-                  ) : geminiNotif === "on" ? (
-                    <span
-                      style={{
-                        fontSize: "calc(var(--ezy-font-scale, 1) * 12px)",
-                        color: "var(--ezy-accent)",
-                      }}
-                    >
-                      Enabled
-                    </span>
-                  ) : geminiNotif === "off" ? (
-                    <>
-                      <span
-                        style={{
-                          fontSize: "calc(var(--ezy-font-scale, 1) * 12px)",
-                          color: "var(--ezy-text-muted)",
-                        }}
-                      >
-                        Disabled in Gemini
-                      </span>
-                      <button
-                        onClick={() => {
-                          setGeminiNotifApply({ status: "idle" });
-                          void setGeminiNotifications(true, "wsl")
-                            .then(() => setGeminiNotif("on"))
-                            .catch((e) =>
-                              setGeminiNotifApply({ status: "fail", msg: String(e) }),
-                            );
-                        }}
-                        style={{
-                          height: 24,
-                          padding: "0 10px",
-                          borderRadius: "calc(var(--ezy-radius-scale, 1) * 5px)",
-                          border: "none",
-                          background: "var(--ezy-accent-dim)",
-                          color: "#fff",
-                          fontSize: "calc(var(--ezy-font-scale, 1) * 12px)",
-                          fontWeight: 500,
-                          cursor: "pointer",
-                        }}
-                        onMouseEnter={(e) =>
-                          (e.currentTarget.style.backgroundColor = "var(--ezy-accent-hover)")
-                        }
-                        onMouseLeave={(e) =>
-                          (e.currentTarget.style.backgroundColor = "var(--ezy-accent-dim)")
-                        }
-                      >
-                        Enable
-                      </button>
-                    </>
-                  ) : null}
-                  {geminiNotifApply.status === "fail" && (
-                    <span
-                      style={{
-                        fontSize: "calc(var(--ezy-font-scale, 1) * 11px)",
-                        color: "var(--ezy-red)",
-                      }}
-                      data-tooltip={geminiNotifApply.msg}
-                    >
-                      Failed
                     </span>
                   )}
                 </div>
@@ -4408,13 +4344,10 @@ export default function SettingsPane() {
             <SettingsRow label="Default CLAUDE.md" description="Copied into new projects, for Claude Code.">
               <PathPicker value={defaultClaudeMdPath} onChange={setDefaultClaudeMdPath} filters={[{ name: "Markdown", extensions: ["md"] }]} />
             </SettingsRow>
-            <SettingsRow label="Default AGENTS.md" description="Copied into new projects, for Codex and other agents.">
+            <SettingsRow label="Default AGENTS.md" description="Template for Codex and Antigravity.">
               <PathPicker value={defaultAgentsMdPath} onChange={setDefaultAgentsMdPath} filters={[{ name: "Markdown", extensions: ["md"] }]} />
             </SettingsRow>
-            <SettingsRow label="Default GEMINI.md" description="Copied into new projects, for Gemini CLI.">
-              <PathPicker value={defaultGeminiMdPath} onChange={setDefaultGeminiMdPath} filters={[{ name: "Markdown", extensions: ["md"] }]} />
-            </SettingsRow>
-            <SettingsRow label="Single source + pointers by default" description="AGENTS.md holds the text; others point to it.">
+            <SettingsRow label="Single source + pointers by default" description="CLAUDE.md points to AGENTS.md.">
               <ToggleSwitch checked={defaultUseSingleSourcePointers} onChange={setDefaultUseSingleSourcePointers} />
             </SettingsRow>
             <SettingsRow
@@ -4554,7 +4487,16 @@ export default function SettingsPane() {
                   <SettingsRow label="MadeComposer v2" description="Docked chat. Turn off for inline v1.">
                     <ToggleSwitch checked={promptComposerV2} onChange={setPromptComposerV2} />
                   </SettingsRow>
-                  {!promptComposerV2 && (
+                  {promptComposerV2 ? (
+                    <>
+                      <SettingsRow label="Context meter">
+                        <SegmentedControl options={METER_MODES} value={composerContextMode} onChange={setComposerContextMode} />
+                      </SettingsRow>
+                      <SettingsRow label="Account usage meter">
+                        <SegmentedControl options={METER_MODES} value={composerUsageMode} onChange={setComposerUsageMode} />
+                      </SettingsRow>
+                    </>
+                  ) : (
                     <>
                       <SettingsRow label="Always visible">
                         <ToggleSwitch checked={promptComposerAlwaysVisible} onChange={setPromptComposerAlwaysVisible} />
@@ -4674,7 +4616,6 @@ export default function SettingsPane() {
                   options={[
                     { value: "claude" as const, label: "Claude" },
                     { value: "codex" as const, label: "Codex" },
-                    { value: "gemini" as const, label: "Gemini", disabled: true },
                   ]}
                   value={shadowAiCli}
                   onChange={(v) => setShadowAiCli(v as "claude" | "codex")}

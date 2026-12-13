@@ -1,3 +1,4 @@
+import { parseUsedPercentage } from "./composer-usage";
 import { invoke } from "@tauri-apps/api/core";
 import { getCachedDistro } from "./wsl-cache";
 import { useAppStore } from "../store";
@@ -12,9 +13,9 @@ export interface ContextInfo {
   window: number;
   /** Model identifier (e.g. "Claude Opus 4.6", "gpt-5.4") */
   model: string | null;
-  /** Codex 5h rate limit used percentage (0-100), null if unavailable */
+  /** Codex/Claude 5h used percentage, null if unavailable. */
   rateLimitFiveHour: number | null;
-  /** Codex weekly rate limit used percentage (0-100), null if unavailable */
+  /** Codex/Claude weekly used percentage, null if unavailable. */
   rateLimitWeekly: number | null;
   /** Reasoning effort level (e.g. "high", "xhigh"), null if unavailable */
   effort: string | null;
@@ -32,13 +33,7 @@ export interface ContextInfo {
   compactCount: number | null;
   /** Claude project-wide total cost in USD, null if unavailable */
   projectCostUsd: number | null;
-  /** Gemini session summary, null if unavailable */
-  summary: string | null;
-  /** Gemini last-message thinking tokens, null if unavailable */
-  thinkingTokens: number | null;
-  /** Gemini quota reset time (ISO string), null if unavailable */
-  quotaResetTime: string | null;
-  /** CLI session name (Claude slug, Codex title, Gemini summary), null if unavailable */
+  /** CLI session name (Claude slug, Codex title), null if unavailable */
   sessionName: string | null;
 }
 
@@ -71,9 +66,8 @@ function resolveContextWindow(reportedWindow: number, model: string | null): num
  * Read context info from CLI session data.
  *
  * Backend returns pipe-delimited fields:
- * - Claude:  "USED|WINDOW|MODEL|SL_USED_PCT|COST_USD|DURATION_MS|VERSION|SERVICE_TIER|SPEED|COMPACT_COUNT|PROJECT_COST|EFFORT|CUSTOM_TITLE"
+ * - Claude:  "USED|WINDOW|MODEL|SL_USED_PCT:RL_5H:RL_WEEKLY|COST_USD|DURATION_MS|VERSION|SERVICE_TIER|SPEED|COMPACT_COUNT|PROJECT_COST|EFFORT|CUSTOM_TITLE"
  * - Codex:   "USED|WINDOW|MODEL|RL_5H|RL_WEEKLY|EFFORT|COLLAB_MODE|TITLE"
- * - Gemini:  "USED|WINDOW|MODEL|RPD_USED|SUMMARY|THOUGHTS|RESET_TIME"
  */
 export async function readSessionContext(
   terminalType: TerminalType,
@@ -85,14 +79,14 @@ export async function readSessionContext(
    * for `wsl`, the remote path for `ssh`, the plain path otherwise.
    *
    * Scopes the `__latest__` read, which a pane performs until it locks its own
-   * session id. Without it, Codex and Gemini returned the newest session
+   * session id. Without it, Codex returned the newest session
    * ANYWHERE on the machine, so a pane that had just opened showed a different
    * project's model, context percentage and session name.
    */
   projectPath?: string,
 ): Promise<ContextInfo | null> {
 
-  const supported = terminalType === "claude" || terminalType === "codex" || terminalType === "gemini";
+  const supported = terminalType === "claude" || terminalType === "codex";
   if (!supported) return null;
 
   try {
@@ -158,14 +152,14 @@ export async function readSessionContext(
     let speed: string | null = null;
     let compactCount: number | null = null;
     let projectCostUsd: number | null = null;
-    let summary: string | null = null;
-    let thinkingTokens: number | null = null;
-    let quotaResetTime: string | null = null;
     let sessionName: string | null = null;
 
     if (terminalType === "claude") {
-      // Claude: |SL_USED_PCT|COST_USD|DURATION_MS|VERSION|SERVICE_TIER|SPEED|COMPACT_COUNT|PROJECT_COST|EFFORT
-      // field 3 = sl_used_pct (skipped), field 4-5 = per-session cost/duration, field 10 = project total, field 11 = effort
+      // Claude: |SL_USED_PCT:RL_5H:RL_WEEKLY|COST_USD|DURATION_MS|VERSION|SERVICE_TIER|SPEED|COMPACT_COUNT|PROJECT_COST|EFFORT
+      // Older backends only send a context percentage in field 3.
+      const [, short, week] = (parts[3] ?? "").split(":");
+      rateLimitFiveHour = parseUsedPercentage(short);
+      rateLimitWeekly = parseUsedPercentage(week);
       const cost = parts[4] ? parseFloat(parts[4]) : null;
       costUsd = cost !== null && !isNaN(cost) ? cost : null;
       const dur = parts[5] ? parseInt(parts[5], 10) : null;
@@ -180,22 +174,11 @@ export async function readSessionContext(
       sessionName = parts.slice(12).join("|") || null;
     } else if (terminalType === "codex") {
       // Codex: |RL_5H|RL_WEEKLY|EFFORT|COLLAB_MODE|TITLE
-      const rl5h = parts[3] ? parseFloat(parts[3]) : null;
-      rateLimitFiveHour = rl5h !== null && !isNaN(rl5h) ? rl5h : null;
-      const rlWeek = parts[4] ? parseFloat(parts[4]) : null;
-      rateLimitWeekly = rlWeek !== null && !isNaN(rlWeek) ? rlWeek : null;
+      rateLimitFiveHour = parseUsedPercentage(parts[3]);
+      rateLimitWeekly = parseUsedPercentage(parts[4]);
       effort = parts[5] || null;
       collabMode = parts[6] || null;
       sessionName = parts.slice(7).join("|") || null;
-    } else if (terminalType === "gemini") {
-      // Gemini: |RPD_USED|SUMMARY|THOUGHTS|RESET_TIME
-      const rpd = parts[3] ? parseFloat(parts[3]) : null;
-      rateLimitFiveHour = rpd !== null && !isNaN(rpd) ? rpd : null;
-      summary = parts[4] || null;
-      const th = parts[5] ? parseInt(parts[5], 10) : null;
-      thinkingTokens = th !== null && !isNaN(th) && th > 0 ? th : null;
-      quotaResetTime = parts[6] || null;
-      sessionName = summary;
     }
 
     return {
@@ -213,9 +196,6 @@ export async function readSessionContext(
       speed,
       compactCount,
       projectCostUsd,
-      summary,
-      thinkingTokens,
-      quotaResetTime,
       sessionName,
     };
   } catch {

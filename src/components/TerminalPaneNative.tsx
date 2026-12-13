@@ -52,7 +52,6 @@ import {
   clearPaneState,
 } from "../lib/pane-state-registry";
 import { registerTerminalActions, unregisterTerminalActions } from "../lib/terminal-actions";
-import { ensureGeminiNotificationsSeeded } from "../lib/gemini-notifications";
 import { findPromptLines, promptLineText } from "../lib/prompt-lines";
 import { usePtyNative } from "../hooks/usePtyNative";
 import type { NativeRendererSlice } from "../store/nativeRendererSlice";
@@ -105,7 +104,7 @@ import { supportsSessionResume } from "../lib/session-resume";
 import { toWslPath } from "../lib/terminal-config";
 import { getCachedDistro } from "../lib/wsl-cache";
 import { readSessionFirstPrompt, slugify } from "../lib/sessions-index";
-import { useSessionContext } from "../hooks/useSessionContext";
+import { lookupInitialCodexSession, useSessionContext } from "../hooks/useSessionContext";
 // Session-detection state + helpers shared with the xterm pane and the
 // useSessionContext hook. MUST come from lib/session-dedup so all three
 // resolve claims/dedup against ONE universe — a separate copy here would let
@@ -366,10 +365,6 @@ export default function TerminalPaneNative({
     if (!serverId) return undefined;
     return s.servers.find((srv) => srv.id === serverId)?.name;
   });
-  // YOLO state snapshotted at launch — drives both the header chip and the
-  // spawn flag, so toggling the setting mid-session doesn't relabel a pane
-  // that was launched without it (xterm parity).
-  const [launchedWithYolo, setLaunchedWithYolo] = useState(() => !!useAppStore.getState().cliYolo[terminalType]);
 
   // ── Session remember (parity with TerminalPaneXterm) ─────────────────
   // Seed claimed set with persisted IDs so new panes don't steal them.
@@ -505,7 +500,7 @@ export default function TerminalPaneNative({
     return await nativeTermGetBufferLines(id, 0, vp.rows);
   }, []);
 
-  const { contextInfo, setContextInfo, refreshContext } = useSessionContext({
+  const { contextInfo, setContextInfo, refreshContext, accountUsage } = useSessionContext({
     terminalId,
     terminalType,
     workingDir,
@@ -763,11 +758,6 @@ export default function TerminalPaneNative({
   // the DOM "No connection" card be seen at all.
   const preflight = useCliPreflight({ terminalType, backend, serverId });
   const paneAllowed = preflight.gate === "ok" && !sshOffline;
-
-  // One-time Gemini notification seed — see lib/gemini-notifications.
-  useEffect(() => {
-    if (terminalType === "gemini" && !serverId) ensureGeminiNotificationsSeeded(backend);
-  }, [terminalType, backend, serverId]);
 
   // ── HWND lifecycle ────────────────────────────────────────────────────
   useLayoutEffect(() => {
@@ -1584,6 +1574,8 @@ export default function TerminalPaneNative({
       const skippedIds = new Set<string>();
 
       const lookupSession = async (): Promise<boolean> => {
+        // Antigravity is indexed by the shared useSessionContext poll.
+        if (terminalTypeRef.current === "agy") return true;
         try {
           const sshServerId = serverIdRef.current;
           const isSsh = !!sshServerId;
@@ -1639,8 +1631,6 @@ export default function TerminalPaneNative({
               id = await invoke<string | null>("get_claude_session_id_ssh", { ...sshArgs, maxAgeSecs: claudeMaxAge });
             } else if (type === "codex") {
               id = await invoke<string | null>("get_codex_session_id_ssh", { ...sshArgs, maxAgeSecs: null });
-            } else if (type === "gemini") {
-              id = await invoke<string | null>("get_gemini_session_id_ssh", { ...sshArgs, maxAgeSecs: null });
             }
           } else if (backendNow === "native") {
             const nativeCwd = workingDirRef.current;
@@ -1648,9 +1638,7 @@ export default function TerminalPaneNative({
             if (type === "claude") {
               id = await invoke<string | null>("get_claude_session_id_native", { projectPath: nativeCwd, excludeIds, maxAgeSecs: claudeMaxAge });
             } else if (type === "codex") {
-              id = await invoke<string | null>("get_codex_session_id_native", { projectPath: nativeCwd, excludeIds });
-            } else if (type === "gemini") {
-              id = await invoke<string | null>("get_gemini_session_id_native", { projectPath: nativeCwd, excludeIds });
+              id = await lookupInitialCodexSession("native", nativeCwd, excludeIds, ptySpawnTimeRef.current);
             }
           } else if (backendNow === "windows") {
             const winCwd = workingDirRef.current;
@@ -1658,9 +1646,7 @@ export default function TerminalPaneNative({
             if (type === "claude") {
               id = await invoke<string | null>("get_claude_session_id_windows", { projectPath: winCwd, excludeIds, maxAgeSecs: claudeMaxAge });
             } else if (type === "codex") {
-              id = await invoke<string | null>("get_codex_session_id_windows", { projectPath: winCwd, excludeIds });
-            } else if (type === "gemini") {
-              id = await invoke<string | null>("get_gemini_session_id_windows", { projectPath: winCwd, excludeIds });
+              id = await lookupInitialCodexSession("windows", winCwd, excludeIds, ptySpawnTimeRef.current);
             }
           } else {
             const wslCwd = toWslPath(workingDirRef.current);
@@ -1668,9 +1654,7 @@ export default function TerminalPaneNative({
             if (type === "claude") {
               id = await invoke<string | null>("get_claude_session_id", { projectPath: wslCwd, excludeIds, maxAgeSecs: claudeMaxAge, distro: getCachedDistro() });
             } else if (type === "codex") {
-              id = await invoke<string | null>("get_codex_session_id", { projectPath: wslCwd, excludeIds, distro: getCachedDistro() });
-            } else if (type === "gemini") {
-              id = await invoke<string | null>("get_gemini_session_id", { projectPath: wslCwd, excludeIds, distro: getCachedDistro() });
+              id = await lookupInitialCodexSession("wsl", wslCwd, excludeIds, ptySpawnTimeRef.current);
             }
           }
 
@@ -1780,10 +1764,10 @@ export default function TerminalPaneNative({
     sessionResumeId,
     onSessionIdAssigned: handleSessionIdAssigned,
     composerArgs: composer.args,
-    onSpawned: () => { composer.setReady(true); onPtyReadyRef.current?.(); },
+    composerPermission: composer.permissionOverride,
+    onSpawned: (mode) => { composer.setReady(true, mode); onPtyReadyRef.current?.(); },
     ready: termId != null,
     restartKey,
-    forceYolo: launchedWithYolo,
     backend,
     attachTo: termId,
   });
@@ -1863,7 +1847,7 @@ export default function TerminalPaneNative({
       const isCli =
         terminalType === "claude" ||
         terminalType === "codex" ||
-        terminalType === "gemini";
+        terminalType === "agy";
 
       // Record prompt with buffer line + timestamp for the prompt-history
       // dropdown (xterm parity). The cursor line is only readable via an
@@ -1915,7 +1899,7 @@ export default function TerminalPaneNative({
    * Every prompt position in SIGNED space, ascending, plus the live viewport.
    *
    * OSC 133;A wins when a pane actually has shell integration. It almost never
-   * does here — native injects none, and Claude/Codex/Gemini emit no OSC 133 —
+   * does here — native injects none, and Claude/Codex/Antigravity emit no OSC 133 —
    * which is why both jump handlers used to be dead code: they read
    * `promptLines`, found it empty every time, and returned. The buffer scan is
    * the fallback the xterm pane has always had, and is the path that actually
@@ -2210,8 +2194,6 @@ export default function TerminalPaneNative({
   // buffer lives in JS). This used to just close the pane.
   const handleRestart = useCallback(() => {
     composer.setReady(false);
-    // Capture current YOLO state at restart time — updates badge + forceYolo for spawn
-    setLaunchedWithYolo(!!useAppStore.getState().cliYolo[terminalType]);
     // Clearing sshOffline re-opens `paneAllowed`, so the HWND recreates and
     // the (bumped) spawn effect runs against the fresh surface.
     sshWatchRef.current?.reset();
@@ -2259,6 +2241,7 @@ export default function TerminalPaneNative({
     (sid: string | undefined) => {
       composer.setReady(false);
       composer.setModel(undefined);
+      composer.setPermission(undefined);
       // Claim bookkeeping parity with TerminalPaneXterm.handleSwitchSession:
       // an explicit switch is trusted; release the old claim, then either
       // claim the new ID or re-arm auto-detection for a fresh session.
@@ -2303,7 +2286,7 @@ export default function TerminalPaneNative({
   // Prompt history — the SAME source the xterm pane uses: a regex scan of the
   // whole terminal buffer for CLI prompt lines. This pane previously derived
   // entries from OSC 133;A `promptLines`, but native injects no shell
-  // integration and Claude/Codex/Gemini emit no OSC 133, so the list was
+  // integration and Claude/Codex/Antigravity emit no OSC 133, so the list was
   // always empty. `promptLines` still drives prompt JUMP navigation above.
   //
   // Coordinates: entries carry OSC-133-style absLine values (scrollback-origin,
@@ -2393,7 +2376,19 @@ export default function TerminalPaneNative({
           onSwapPane={onSwapPane}
           serverName={serverName}
           serverId={serverId}
-          isYolo={launchedWithYolo}
+          isYolo={composer.launchedPermission === "full"}
+          composerView={composer.docked ? (chat ? "chat" : "terminal") : undefined}
+          onSwitchComposerView={() => {
+            onFocus();
+            composer.setTerminal(chat);
+            if (chat && termId != null) {
+              requestAnimationFrame(() => {
+                if (isActiveRef.current && isTabActive && !useAppStore.getState().openFullscreenModals.size) {
+                  void nativeTermFocusKeyboard(termId).catch(() => {});
+                }
+              });
+            }
+          }}
           contextInfo={contextInfo}
           workingDir={workingDir}
           backend={backend}
@@ -2543,11 +2538,11 @@ export default function TerminalPaneNative({
           serverId={serverId}
           sessionId={sessionResumeId}
           context={contextInfo}
+          accountUsage={accountUsage}
           onActivate={onFocus}
           isTabActive={isTabActive}
           nativeId={termId}
           nativeCellHeight={cellMetrics?.h}
-          yolo={launchedWithYolo}
           onSubmit={handleComposerSubmit}
           onClose={handleComposerClose}
           write={composerWrite}
