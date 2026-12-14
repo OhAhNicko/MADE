@@ -43,6 +43,7 @@
     ],
     "windows": {
       "nsis": {
+        "installerHooks": "installer-assets/installer-hooks.nsh",
         "installerIcon": "icons/icon.ico",
         "headerImage": "installer-assets/header.bmp",
         "sidebarImage": "installer-assets/sidebar.bmp",
