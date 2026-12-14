@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, useCallback, useMemo } from "react";
+import { revealEditorLocation, type EditorLocation } from "../lib/editor-navigation";
 import LoadingDots from "./LoadingDots";
 import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter } from "@codemirror/view";
 import { EditorState, Annotation, Compartment, Transaction } from "@codemirror/state";
@@ -261,12 +262,27 @@ export default function FileViewerPane({
     window.dispatchEvent(new CustomEvent("made:close-fileviewer"));
   }, [files, perProjectEditor, onClose]);
 
+  // An incoming link may switch this viewer to another file. Keep dirty
+  // drafts in this viewer only, alongside the disk version they started from.
+  const drafts = useRef(new Map<string, { text: string; disk: string | null }>());
+  const [location, setLocation] = useState<EditorLocation>();
+  const activate = useCallback((path: string, target?: EditorLocation) => {
+    const current = activeFileRef.current;
+    if (path !== current && modifiedRef.current) {
+      const text = viewRef.current?.state.doc.toString() ?? contentRef.current;
+      if (text !== null) drafts.current.set(current, { text, disk: pendingDiskRef.current === null ? diskTextRef.current : null });
+    }
+    setLocation(target);
+    setActiveFile(path);
+  }, []);
+
   /** Close one file's tab; closing the last one closes the pane. Shared by
    *  the tab X and the row-click toggle. */
   const filesRef = useRef(files);
   filesRef.current = files;
   const closeFile = useCallback(
     (filePath: string) => {
+      drafts.current.delete(filePath);
       const next = filesRef.current.filter((f) => f !== filePath);
       if (next.length === 0) {
         requestClose();
@@ -274,6 +290,7 @@ export default function FileViewerPane({
       }
       if (activeFileRef.current === filePath) {
         const idx = filesRef.current.indexOf(filePath);
+        setLocation(undefined);
         setActiveFile(next[Math.min(idx, next.length - 1)]);
       }
       setFiles(next);
@@ -286,9 +303,8 @@ export default function FileViewerPane({
     const handler = (e: Event) => {
       const detail = (e as CustomEvent).detail;
       if (!detail?.filePath) return;
-      // In per-project mode only the viewer the event was addressed to takes
-      // the file; in global mode every viewer mirrors it.
-      if (perProjectEditor && detail.viewerId && detail.viewerId !== paneId) return;
+      // PaneGrid already mirrors global opens to each project's viewer.
+      if (detail.viewerId && detail.viewerId !== paneId) return;
       // Row-click TOGGLE (user, 2026-08-08): clicking the file that is
       // already showing closes it. Only for bare row clicks — a link
       // carrying a line number or a preview request must never close the
@@ -303,37 +319,18 @@ export default function FileViewerPane({
         if (!modifiedRef.current) closeFile(detail.filePath);
         return;
       }
-      setFiles((prev) => {
-        if (prev.includes(detail.filePath)) {
-          setActiveFile(detail.filePath);
-          return prev;
-        }
-        const next = [...prev, detail.filePath];
-        setActiveFile(detail.filePath);
-        return next;
-      });
+      const { filePath, lineNumber, columnNumber } = detail;
+      const target = lineNumber != null ? { filePath, lineNumber, columnNumber } : undefined;
+      if (isMarkdown(filePath) && (target || detail.markdownPreview === true)) {
+        // Explicit coordinates refer to source, including YAML frontmatter.
+        setPreviewByFile(prev => ({ ...prev, [filePath]: !target }));
+      }
+      setFiles(prev => prev.includes(filePath) ? prev : [...prev, filePath]);
+      activate(filePath, target);
     };
     window.addEventListener("made:fileviewer-add", handler);
     return () => window.removeEventListener("made:fileviewer-add", handler);
-  }, [perProjectEditor, paneId, closeFile]);
-
-  // "Open preview" — an opener can ask for the rendered view rather than the
-  // source. Recorded straight from `made:open-file` because the relay that
-  // actually adds the file (PaneGrid) forwards only the path. Markdown already
-  // defaults to preview, so this only matters for a file the user had
-  // previously flipped to source; setting it is idempotent either way.
-  useEffect(() => {
-    const handler = (e: Event) => {
-      const detail = (e as CustomEvent).detail;
-      if (!detail?.filePath || detail.markdownPreview !== true) return;
-      if (!isMarkdown(detail.filePath)) return;
-      setPreviewByFile((prev) =>
-        prev[detail.filePath] === true ? prev : { ...prev, [detail.filePath]: true },
-      );
-    };
-    window.addEventListener("made:open-file", handler);
-    return () => window.removeEventListener("made:open-file", handler);
-  }, []);
+  }, [paneId, closeFile, activate]);
 
   /** Current buffer text: the live editor when mounted, else the last snapshot. */
   const getCurrentText = useCallback(
@@ -369,9 +366,14 @@ export default function FileViewerPane({
         await markOwnEdit(memoryRoot, activeFile).catch(() => {});
       }
       await invoke("write_file", { path: activeFile, content: text });
+      if (activeFileRef.current !== activeFile) {
+        if (drafts.current.get(activeFile)?.text === text) drafts.current.delete(activeFile);
+        if (memoryRoot) void rescanProject(memoryRoot).catch(() => {});
+        return;
+      }
       contentRef.current = text;
       diskTextRef.current = text;
-      setModified(false);
+      setModified(getCurrentText() !== text);
       // Our own write wins — any conflict we were holding is now resolved.
       setDiskConflict(false);
       pendingDiskRef.current = null;
@@ -406,7 +408,7 @@ export default function FileViewerPane({
       if (saveFlashTimer.current) clearTimeout(saveFlashTimer.current);
       saveFlashTimer.current = setTimeout(() => setSaveFlash(0), 1200);
     } catch (e) {
-      setError(String(e));
+      if (activeFileRef.current === activeFile) setError(String(e));
     } finally {
       setSaving(false);
     }
@@ -426,20 +428,34 @@ export default function FileViewerPane({
     diskTextRef.current = null;
     setContent(null);
 
+    const draft = drafts.current.get(activeFile);
     (async () => {
+      let disk: string | null = null;
       try {
-        const text = await invoke<string>("read_file", { path: activeFile });
-        if (cancelled) return;
-        contentRef.current = text;
-        diskTextRef.current = text;
-        setContent(text);
-        setLoadSeq((n) => n + 1);
-        setLoading(false);
+        disk = await invoke<string>("read_file", { path: activeFile });
       } catch (e) {
         if (cancelled) return;
-        setError(String(e));
-        setLoading(false);
+        // A missing file must not discard an existing draft.
+        if (!draft) {
+          setError(String(e));
+          setLoading(false);
+          return;
+        }
       }
+      if (cancelled) return;
+      const text = draft?.text ?? disk;
+      if (text === null) return;
+      drafts.current.delete(activeFile);
+      contentRef.current = text;
+      diskTextRef.current = disk;
+      setModified(text !== disk);
+      if (draft && disk !== null && text !== disk && disk !== draft.disk) {
+        pendingDiskRef.current = disk;
+        setDiskConflict(true);
+      }
+      setContent(text);
+      setLoadSeq((n) => n + 1);
+      setLoading(false);
     })();
 
     return () => {
@@ -612,6 +628,14 @@ export default function FileViewerPane({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeFile, showPreview, loadSeq]);
 
+  // Run after the mount effect. A second link into the same file only
+  // moves the existing selection, preserving the buffer and undo history.
+  useEffect(() => {
+    if (!location || location.filePath !== activeFile || showPreview || !viewRef.current) return;
+    revealEditorLocation(viewRef.current, location);
+    setLocation(undefined);
+  }, [location, activeFile, showPreview, loadSeq]);
+
   // Apply a word-wrap toggle to the already-mounted editor.
   useEffect(() => {
     viewRef.current?.dispatch({
@@ -630,8 +654,8 @@ export default function FileViewerPane({
   );
 
   const handleTabClick = useCallback((filePath: string) => {
-    setActiveFile(filePath);
-  }, []);
+    activate(filePath);
+  }, [activate]);
 
   const togglePreview = useCallback(() => {
     setPreviewByFile((prev) => ({

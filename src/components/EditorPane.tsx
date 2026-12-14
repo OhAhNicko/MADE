@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, useCallback, useMemo } from "react";
+import { revealEditorLocation, type EditorLocation } from "../lib/editor-navigation";
 import LoadingDots from "./LoadingDots";
 import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter } from "@codemirror/view";
 import { EditorState, Compartment } from "@codemirror/state";
@@ -135,6 +136,7 @@ export default function EditorPane({ filePath, onClose, serverId, paneId }: Edit
   useEffect(() => {
     if (!containerRef.current) return;
     let view: EditorView | null = null;
+    let cancelled = false;
 
     (async () => {
       try {
@@ -152,7 +154,7 @@ export default function EditorPane({ filePath, onClose, serverId, paneId }: Edit
           content = await invoke<string>("read_file", { path: filePath });
         }
 
-        if (!containerRef.current) return;
+        if (cancelled || !containerRef.current) return;
 
         const langExts = detectLanguage(filePath);
         const editorTheme = buildEditorTheme(theme);
@@ -198,17 +200,37 @@ export default function EditorPane({ filePath, onClose, serverId, paneId }: Edit
         viewRef.current = view;
         setLoading(false);
       } catch (e) {
+        if (cancelled) return;
         setError(String(e));
         setLoading(false);
       }
     })();
 
     return () => {
+      cancelled = true;
       view?.destroy();
       viewRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filePath]);
+
+  const [location, setLocation] = useState<EditorLocation>();
+  useEffect(() => {
+    const navigate = (event: Event) => {
+      const detail = (event as CustomEvent).detail;
+      if (paneId && detail?.viewerId === paneId && detail.filePath === filePath && detail.serverId === serverId) {
+        setLocation(detail);
+      }
+    };
+    window.addEventListener("made:editor-navigate", navigate);
+    return () => window.removeEventListener("made:editor-navigate", navigate);
+  }, [paneId, filePath, serverId]);
+
+  useEffect(() => {
+    if (!location || loading || !viewRef.current || location.filePath !== filePath) return;
+    revealEditorLocation(viewRef.current, location);
+    setLocation(undefined);
+  }, [location, loading, filePath]);
 
   // Apply a word-wrap toggle to the already-mounted editor.
   useEffect(() => {
