@@ -97,6 +97,7 @@ export function nameTicketSession(
   terminalId: string,
   sessionId: string,
   workingDir: string,
+  madeBinding: string,
 ): void {
   const parked = takeTicketForTerminal(terminalId);
   if (!parked) return;
@@ -106,6 +107,7 @@ export function nameTicketSession(
   // the CLI wrote the transcript.
   useAppStore.getState().registerProjectSession(parked.projectDir ?? workingDir, {
     id: sessionId,
+    madeBinding,
     name: parkedTicketName(parked),
     type: parked.cli ?? "claude",
     createdAt: Date.now(),

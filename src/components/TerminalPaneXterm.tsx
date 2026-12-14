@@ -21,13 +21,11 @@ import {
   getPaneState,
   clearPaneState,
 } from "../lib/pane-state-registry";
-import { supportsSessionResume } from "../lib/session-resume";
 import { createFilePathLinkProvider } from "../lib/file-link-provider";
 import { attachLinkUnderlines } from "../lib/xterm-link-underline";
 import { readSessionFirstPrompt, slugify } from "../lib/sessions-index";
 import { invoke } from "@tauri-apps/api/core";
 import { toWslPath } from "../lib/terminal-config";
-import { getCachedDistro } from "../lib/wsl-cache";
 import { recordTerminalActivity, recordTerminalWrite, recordTerminalResize, clearTerminalActivity } from "../lib/terminal-activity";
 import { applyImageMask, clearImageMasks } from "../lib/image-mask";
 import XtermTuiScrollbar from "./XtermTuiScrollbar";
@@ -48,33 +46,9 @@ import { isPromptLine as isCliPromptLine, promptLineText } from "../lib/prompt-l
 import hackRegularUrl from "../fonts/hack-regular.woff2?url";
 import hackBoldUrl from "../fonts/hack-bold.woff2?url";
 import { resolveTerminalFontFamily, terminalFontStack } from "../lib/terminal-fonts";
-import {
-  claimedSessionIds,
-  claimSessionId,
-  paneSpawnMs,
-  panesWithLockedSession,
-  paneWorkingDir,
-  lookupClaudeBySpawn,
-} from "../lib/session-dedup";
-import { lookupInitialCodexSession, useSessionContext } from "../hooks/useSessionContext";
+import { sessionInUse } from "../lib/session-dedup";
+import { useSessionContext } from "../hooks/useSessionContext";
 
-// Session claim/dedup state now lives in lib/session-dedup so the xterm pane,
-// the native pane and useSessionContext share ONE universe without an import
-// cycle. Re-exported here because existing call sites import them from this
-// module — xterm and native panes must never resolve ownership against
-// separate state.
-export {
-  claimedSessionIds,
-  claimSessionId,
-  paneSpawnMs,
-  panesWithLockedSession,
-  paneWorkingDir,
-  newerResumablePaneStillResolving,
-  otherResumablePaneSharesDir,
-  sessionDebugEnabled,
-  sessionDebug,
-  lookupClaudeBySpawn,
-} from "../lib/session-dedup";
 
 /** The row height xterm panes have always rendered at. The user's
  *  `terminalLineHeight` is a SCALE on top of it (1 = exactly this), so the
@@ -170,12 +144,9 @@ export default function TerminalPane({
   paneCount = 1,
   backend,
 }: TerminalPaneProps) {
-  // Seed claimed set with persisted IDs so new panes don't steal them
-  if (sessionResumeId) claimedSessionIds.add(sessionResumeId);
-
-  // Track whether the session came from a trusted source (props/restore or explicit switch)
-  // vs detected from disk (may claim old/wrong session). Untrusted sessions don't show names.
-  const [sessionTrusted, setSessionTrusted] = useState(!!sessionResumeId);
+  // Reset pending turns and attachments on New/Resume, including before
+  // a first id arrives. A model or permission restart keeps the draft.
+  const [conversationKey, setConversationKey] = useState(0);
 
   // Register persisted session in per-project registry AND kick off auto-naming
   // from the session's first user prompt. Retries every 5s until a name is set
@@ -192,7 +163,7 @@ export default function TerminalPane({
         isRenamed: false,
       });
     }
-    if (!sessionResumeId || !supportsSessionResume(terminalType)) return;
+    if (!sessionResumeId || terminalType !== "claude") return;
     const sid = sessionResumeId;
     const wd = workingDir;
     let cancelled = false;
@@ -212,6 +183,7 @@ export default function TerminalPane({
       const pathForBackend = effectiveBackend === "wsl" ? toWslPath(wd) : wd;
       try {
         const prompt = await readSessionFirstPrompt(pathForBackend, effectiveBackend, sid, serverId);
+        if (cancelled) return true;
         if (prompt) {
           const slug = slugify(prompt);
           if (slug) {
@@ -225,7 +197,7 @@ export default function TerminalPane({
 
     const start = setTimeout(async () => {
       if (cancelled) return;
-      if (await tryFetch()) return;
+      if (await tryFetch() || cancelled) return;
       intervalId = setInterval(async () => {
         if (cancelled) return;
         if (await tryFetch()) {
@@ -280,8 +252,6 @@ export default function TerminalPane({
   useEffect(() => { copyOnSelectRef.current = copyOnSelect; }, [copyOnSelect]);
   const backendRef = useRef(backend);
   backendRef.current = backend;
-  // Same pattern for serverId — the late-detection effect has empty deps so
-  // it needs a ref to see the latest serverId without remounting.
   const serverIdRef = useRef(serverId);
   serverIdRef.current = serverId;
 
@@ -350,7 +320,6 @@ export default function TerminalPane({
       resumeHealTriedRef.current = true;
       sshWatchLog(`${terminalId} verdict: heal ${deadId.slice(0, 8)} — respawning fresh`);
       useAppStore.getState().removeProjectSession(workingDirRef.current || "", deadId);
-      setSessionTrusted(false);
       sessionResumeIdPropRef.current = undefined;
       onSessionResumeIdRef.current?.("");
       restartRef.current();
@@ -426,7 +395,7 @@ export default function TerminalPane({
   const useShellIntegration = shouldInjectShellIntegration(terminalType);
 
 
-  // Session resume: look up session ID from Claude's local storage on disk
+  // Current pane binding shared with asynchronous PTY callbacks.
   const onSessionResumeIdRef = useRef(onSessionResumeId);
   onSessionResumeIdRef.current = onSessionResumeId;
   const terminalTypeRef = useRef(terminalType);
@@ -435,17 +404,6 @@ export default function TerminalPane({
   workingDirRef.current = workingDir;
   const sessionResumeIdPropRef = useRef(sessionResumeId);
   sessionResumeIdPropRef.current = sessionResumeId;
-  const sessionLookupDone = useRef(false);
-  // Cancels any pending session-lookup retry timers. Reassigned per attempt chain.
-  const sessionRetryCancelRef = useRef<(() => void) | null>(null);
-  // Records when the PTY first produced output — used to bound session detection
-  // so brand-new panes can't be assigned to pre-existing sessions in the project.
-  const ptySpawnTimeRef = useRef<number>(0);
-
-
-  // Header context (model / context % / cost / session name / rate limits) plus
-  // late-detection, drift-detection and registry auto-naming. Shared verbatim
-  // with TerminalPaneNative — see hooks/useSessionContext.
   const { contextInfo, setContextInfo, refreshContext, accountUsage } = useSessionContext({
     terminalId,
     terminalType,
@@ -454,10 +412,6 @@ export default function TerminalPane({
     serverIdRef,
     backendRef,
     workingDirRef,
-    ptySpawnTimeRef,
-    sessionResumeIdPropRef,
-    onSessionResumeIdRef,
-    setSessionTrusted,
   });
 
   // Context the OSC 9/99/777 notification handlers read at event time. A ref,
@@ -485,6 +439,16 @@ export default function TerminalPane({
   const pendingChunksRef = useRef<Uint8Array[]>([]);
   const pendingBytesRef = useRef(0);
   const batchRafRef = useRef(0);
+
+  const resetTerminal = useCallback(() => {
+    // Drop bytes queued by the previous process before clearing the screen.
+    if (batchRafRef.current) cancelAnimationFrame(batchRafRef.current);
+    batchRafRef.current = 0;
+    pendingChunksRef.current = [];
+    pendingBytesRef.current = 0;
+    terminalRef.current?.clear();
+    terminalRef.current?.reset();
+  }, []);
 
   const flushPtyBatch = useCallback(() => {
     batchRafRef.current = 0;
@@ -566,170 +530,6 @@ export default function TerminalPane({
     // Notify external data listeners (e.g. port detection for dev servers)
     getTerminalDataListener(terminalId)?.(data);
 
-    // On first data from a resumable CLI, look up session ID from disk after a short delay.
-    // Skip if this pane already has a session ID (restored from persist).
-    if (!sessionLookupDone.current && supportsSessionResume(terminalTypeRef.current) && !sessionResumeIdPropRef.current) {
-      sessionLookupDone.current = true;
-      // Capture when the PTY started producing data. Any Claude session file
-      // with startedAt < this value belongs to a DIFFERENT pane/instance.
-      // Subtract 2s for clock skew + early sidecar write.
-      ptySpawnTimeRef.current = Date.now() - 2000;
-
-      // Track IDs that failed atomic claim (another pane claimed between invoke and claim).
-      // Added to excludeIds on retries so the backend returns different results.
-      const skippedIds = new Set<string>();
-
-      const lookupSession = async (): Promise<boolean> => {
-        // Antigravity is indexed by the shared useSessionContext poll.
-        if (terminalTypeRef.current === "agy") return true;
-        try {
-          const sshServerId = serverIdRef.current;
-          const isSsh = !!sshServerId;
-          const backend = isSsh
-            ? "ssh"
-            : (backendRef.current ?? useAppStore.getState().terminalBackend ?? "wsl");
-          const type = terminalTypeRef.current;
-          const excludeIds = [...claimedSessionIds, ...skippedIds];
-          let id: string | null = null;
-
-          // For Claude, prefer precise detection via ~/.claude/sessions/*.json
-          // (pid sidecars with cwd + startedAt). Only returns sessions started
-          // AFTER this pane spawned. Falls back to mtime-based detection below.
-          // Skipped for SSH — sidecar precise detection isn't mirrored remotely.
-          if (type === "claude" && !isSsh) {
-            try {
-              id = await lookupClaudeBySpawn(backend, workingDirRef.current, ptySpawnTimeRef.current, excludeIds, "initial");
-              if (id) {
-                console.log(`[SessionResume] precise (spawn-based) match: ${id.slice(0, 8)}`);
-              }
-            } catch (e) {
-              console.warn("[SessionResume] spawn-based lookup failed, falling back:", e);
-            }
-            if (id) {
-              if (!claimSessionId(id)) {
-                skippedIds.add(id);
-                id = null;
-              } else {
-                setSessionTrusted(true);
-                sessionResumeIdPropRef.current = id;
-                onSessionResumeIdRef.current?.(id);
-                return true;
-              }
-            }
-          }
-
-          // For Claude, only claim sessions modified within the last 2 minutes.
-          // This prevents new panes from picking up old sessions (whose cost
-          // would be incorrectly shown as this pane's cost).
-          const claudeMaxAge = type === "claude" ? 120 : undefined;
-
-          if (isSsh) {
-            // SSH backend: workingDir is already the remote Unix path. Look up
-            // server creds and dispatch to the *_ssh commands.
-            const server = useAppStore.getState().servers.find((s) => s.id === sshServerId);
-            const remoteCwd = workingDirRef.current;
-            console.log(`[SessionResume] lookup for ${type} (ssh), remoteCwd="${remoteCwd}"`);
-            if (!server || !remoteCwd) { console.log(`[SessionResume] missing ssh server or cwd, skipping`); return false; }
-            if (server.authMethod !== "ssh-key" || !server.sshKeyPath) {
-              console.warn(`[SessionResume] ssh-key required for ${server.name || server.host}, skipping`);
-              return false;
-            }
-            const sshArgs = {
-              host: server.host,
-              username: server.username,
-              identityFile: server.sshKeyPath,
-              remoteProjectPath: remoteCwd,
-              excludeIds,
-            };
-            if (type === "claude") {
-              id = await invoke<string | null>("get_claude_session_id_ssh", { ...sshArgs, maxAgeSecs: claudeMaxAge });
-            } else if (type === "codex") {
-              id = await invoke<string | null>("get_codex_session_id_ssh", { ...sshArgs, maxAgeSecs: null });
-            }
-          } else if (backend === "native") {
-            // macOS/Linux native: use native paths and native session commands
-            const nativeCwd = workingDirRef.current;
-            console.log(`[SessionResume] lookup for ${type} (native), cwd="${nativeCwd}"`);
-            if (!nativeCwd) { console.log(`[SessionResume] no cwd, skipping`); return false; }
-            if (type === "claude") {
-              id = await invoke<string | null>("get_claude_session_id_native", { projectPath: nativeCwd, excludeIds, maxAgeSecs: claudeMaxAge });
-            } else if (type === "codex") {
-              id = await lookupInitialCodexSession("native", nativeCwd, excludeIds, ptySpawnTimeRef.current);
-            }
-          } else if (backend === "windows") {
-            // Windows native: use native Windows path and Windows session commands
-            const winCwd = workingDirRef.current;
-            console.log(`[SessionResume] lookup for ${type} (windows), cwd="${winCwd}"`);
-            if (!winCwd) { console.log(`[SessionResume] no cwd, skipping`); return false; }
-            if (type === "claude") {
-              id = await invoke<string | null>("get_claude_session_id_windows", { projectPath: winCwd, excludeIds, maxAgeSecs: claudeMaxAge });
-            } else if (type === "codex") {
-              id = await lookupInitialCodexSession("windows", winCwd, excludeIds, ptySpawnTimeRef.current);
-            }
-          } else {
-            // WSL backend: convert path and use WSL commands
-            const wslCwd = toWslPath(workingDirRef.current);
-            console.log(`[SessionResume] lookup for ${type}, wslCwd="${wslCwd}", workingDir="${workingDirRef.current}"`);
-            if (!wslCwd) { console.log(`[SessionResume] no wslCwd, skipping`); return false; }
-            if (type === "claude") {
-              id = await invoke<string | null>("get_claude_session_id", { projectPath: wslCwd, excludeIds, maxAgeSecs: claudeMaxAge, distro: getCachedDistro() });
-            } else if (type === "codex") {
-              id = await lookupInitialCodexSession("wsl", wslCwd, excludeIds, ptySpawnTimeRef.current);
-            }
-          }
-
-          console.log(`[SessionResume] ${type} lookup result: id=${id}`);
-          if (id) {
-            // Atomic claim: if another pane already claimed this ID between
-            // our invoke() and now, back off and retry with a different ID.
-            // (claimedSessionIds + maxAgeSecs are sufficient to prevent
-            // cross-pane theft and stale session claims — no need to also
-            // check projectSessions, which persists across app restarts and
-            // blocks reclaiming sessions that Claude CLI reuses.)
-            if (!claimSessionId(id)) {
-              console.log(`[SessionResume] ${id.slice(0, 8)} already claimed by another pane`);
-              skippedIds.add(id);
-              return false;
-            }
-            setSessionTrusted(true);
-            // Eagerly update ref so handleRestart sees the new ID
-            // even before React re-renders with the updated prop.
-            sessionResumeIdPropRef.current = id;
-            onSessionResumeIdRef.current?.(id);
-            return true;
-          }
-        } catch (e) {
-          console.error(`[SessionResume] disk lookup failed:`, e);
-        }
-        return false;
-      };
-
-      // Retry schedule: 5s, 20s, then 60s × 10 (12 attempts, ~10.5 min total).
-      // Claude Code can take >60s to create its session file on cold starts;
-      // extended polling gives slow spawns a chance without burning CPU.
-      // The recency filter (120s) still prevents claiming stale sessions.
-      const RETRY_DELAYS_MS = [5_000, 20_000, 60_000, 60_000, 60_000, 60_000, 60_000, 60_000, 60_000, 60_000, 60_000, 60_000];
-      let attempt = 0;
-      let timerId: ReturnType<typeof setTimeout> | null = null;
-      const scheduleNext = () => {
-        if (attempt >= RETRY_DELAYS_MS.length) return;
-        const delay = RETRY_DELAYS_MS[attempt++];
-        timerId = setTimeout(async () => {
-          timerId = null;
-          if (await lookupSession()) return;
-          scheduleNext();
-        }, delay);
-      };
-      sessionRetryCancelRef.current?.();
-      sessionRetryCancelRef.current = () => {
-        if (timerId !== null) {
-          clearTimeout(timerId);
-          timerId = null;
-        }
-        attempt = RETRY_DELAYS_MS.length;
-      };
-      scheduleNext();
-    }
   }, []);
 
   const onPtyExitRef = useRef(onPtyExit);
@@ -742,7 +542,6 @@ export default function TerminalPane({
     setExited(true);
     setPaneExited(terminalId, true);
     clearTerminalActivity(terminalId);
-    sessionRetryCancelRef.current?.();
     terminalRef.current?.write("\r\n\x1b[38;2;139;148;158m[Process exited]\x1b[0m\r\n");
     // The pane is dead — apply any spawn verdict the watch has already seen
     // (resume-id rejection → heal; connect failure → offline card). The
@@ -753,28 +552,22 @@ export default function TerminalPane({
     onPtyExitRef.current?.(exitCode);
   }, [terminalId, applySshVerdict]);
 
-  // MADE assigned this Claude session's id at spawn (`--session-id`), so the
-  // detect-by-newest-jsonl-mtime dance is unnecessary: claim it directly.
-  // `claimSessionId` still runs so two panes can never hold the same id, and
-  // `sessionTrusted` marks it authoritative rather than guessed.
   const handleSessionIdAssigned = useCallback(
     (id: string) => {
       // Empty id = "the stored session is gone, forget it" (see
       // sessionStillExists). Clear rather than claim, so the pane stops
       // retrying a dead id on every launch and the next spawn gets a fresh one.
       if (!id) {
-        setSessionTrusted(false);
         sessionResumeIdPropRef.current = undefined;
         onSessionResumeIdRef.current?.("");
         return;
       }
-      if (!claimSessionId(id)) return; // already held by another pane
-      setSessionTrusted(true);
+      if (sessionResumeIdPropRef.current || sessionInUse(id, terminalId)) return;
       sessionResumeIdPropRef.current = id;
       onSessionResumeIdRef.current?.(id);
       console.log(`[SessionResume] assigned at spawn: ${id.slice(0, 8)}`);
     },
-    [],
+    [terminalId],
   );
 
   const { write, resize, kill } = usePty({
@@ -794,8 +587,9 @@ export default function TerminalPane({
     // spawn resolves, so the dev-server auto-start command written 300ms
     // after mount vanished into a not-yet-spawned PTY every startup.
     composerArgs: composer.args,
+    onAgyReading: composer.setAgyReading,
     composerPermission: composer.permissionOverride,
-    onSpawned: (mode) => { composer.setReady(true, mode); onPtyReadyRef.current?.(); },
+    onSpawned: (mode, choice) => { composer.setReady(true, mode, choice); onPtyReadyRef.current?.(); },
     injectShellIntegration: useShellIntegration,
     ready: termReady && preflight.gate === "ok",
     restartKey,
@@ -1915,40 +1709,13 @@ export default function TerminalPane({
   useEffect(() => {
     if (prevTypeRef.current !== terminalType) {
       prevTypeRef.current = terminalType;
-      if (terminalRef.current) {
-        terminalRef.current.clear();
-        terminalRef.current.reset();
-      }
+      resetTerminal();
       setExited(false);
       setPaneExited(terminalId, false);
       setContextInfo(null);
       setCommandBlocks([]);
-      sessionRetryCancelRef.current?.();
-      sessionLookupDone.current = false;
     }
   }, [terminalType]);
-
-
-  // Register this resumable pane's spawn ordering + locked state so older panes
-  // don't steal a newly-added pane's session (see newerResumablePaneStillResolving).
-  useEffect(() => {
-    if (supportsSessionResume(terminalType)) {
-      if (!paneSpawnMs.has(terminalId)) paneSpawnMs.set(terminalId, Date.now());
-      paneWorkingDir.set(terminalId, workingDir.replace(/\\/g, "/"));
-    } else {
-      paneSpawnMs.delete(terminalId);
-      paneWorkingDir.delete(terminalId);
-    }
-  }, [terminalId, terminalType, workingDir]);
-  useEffect(() => {
-    if (sessionResumeId) panesWithLockedSession.add(terminalId);
-    else panesWithLockedSession.delete(terminalId);
-  }, [sessionResumeId, terminalId]);
-  useEffect(() => () => {
-    paneSpawnMs.delete(terminalId);
-    panesWithLockedSession.delete(terminalId);
-    paneWorkingDir.delete(terminalId);
-  }, [terminalId]);
 
   // Focus the active pane, unless chat owns its input.
   // `isTabActive` is load-bearing in BOTH directions:
@@ -2137,10 +1904,7 @@ export default function TerminalPane({
   }, [composer.close]);
 
   const handleRestart = useCallback(() => {
-    if (terminalRef.current) {
-      terminalRef.current.clear();
-      terminalRef.current.reset();
-    }
+    resetTerminal();
     composer.setReady(false);
     sshWatchRef.current?.reset();
     setSshOffline(null);
@@ -2156,66 +1920,20 @@ export default function TerminalPane({
     setCommandBlocks([]);
     promptTimestampsRef.current = [];
     setSearchOpen(false);
-    // Only re-enable session lookup if we don't already have a session ID.
-    // If we DO have one, keep it — restart should use the SAME session, not find a new one.
-    if (!sessionResumeIdPropRef.current) {
-      sessionRetryCancelRef.current?.();
-      sessionLookupDone.current = false;
-    }
     setRestartKey((k) => k + 1);
   }, [terminalType]);
   restartRef.current = handleRestart;
 
-  const onSwitchSessionRef = useRef(onSwitchSession);
-  onSwitchSessionRef.current = onSwitchSession;
-
-  const handleSwitchSession = useCallback((newSessionId: string | undefined) => {
-    composer.setReady(false);
+  const handleSwitchSession = useCallback((sid: string | undefined) => {
     composer.setModel(undefined);
     composer.setPermission(undefined);
-    // User explicitly switched — mark as trusted
-    setSessionTrusted(!!newSessionId);
-    // Release old session claim
-    if (sessionResumeIdPropRef.current) {
-      claimedSessionIds.delete(sessionResumeIdPropRef.current);
-    }
-    if (newSessionId) {
-      claimedSessionIds.add(newSessionId);
-      sessionRetryCancelRef.current?.();
-      sessionLookupDone.current = true;
-    } else {
-      // New session — allow auto-detection to pick up the fresh session
-      sessionRetryCancelRef.current?.();
-      sessionLookupDone.current = false;
-    }
-    // Clear terminal
-    if (terminalRef.current) {
-      terminalRef.current.clear();
-      terminalRef.current.reset();
-    }
-    sshWatchRef.current?.reset();
-    setSshOffline(null);
+    setConversationKey(value => value + 1);
+    clearTerminalActivity(terminalId);
     resumeHealTriedRef.current = false;
-    sshFalseAlarmRef.current = false;
-    sshFirstDataLoggedRef.current = false;
-    if (sshVerdictTimerRef.current) {
-      clearTimeout(sshVerdictTimerRef.current);
-      sshVerdictTimerRef.current = null;
-    }
-    setExited(false);
-    setPaneExited(terminalId, false);
-    setContextInfo(null);
-    setCommandBlocks([]);
-    promptTimestampsRef.current = [];
-    setSearchOpen(false);
-    // Update layout tree (prop will update on re-render)
-    onSwitchSessionRef.current?.(newSessionId);
-    // Eagerly update ref so the PTY spawn reads the correct session ID
-    // before React delivers the prop update.
-    sessionResumeIdPropRef.current = newSessionId;
-    // Trigger PTY re-spawn
-    setRestartKey((k) => k + 1);
-  }, [terminalType]);
+    sessionResumeIdPropRef.current = sid;
+    onSwitchSession?.(sid);
+    handleRestart();
+  }, [composer, terminalId, onSwitchSession, handleRestart]);
 
   // Prompt history dropdown: scan buffer for prompt-like lines and merge with
   // PromptComposer timestamps for clean text + relative time display.
@@ -2383,7 +2101,6 @@ export default function TerminalPane({
           workingDir={workingDir}
           backend={backend}
           sessionResumeId={sessionResumeId}
-          sessionTrusted={sessionTrusted}
           onSwitchSession={handleSwitchSession}
           getPromptEntries={getPromptEntries}
           onScrollToPromptLine={handleScrollToPromptLine}
@@ -2456,6 +2173,7 @@ export default function TerminalPane({
         )}
         {composer.open && (
           <PromptComposer
+            key={`${terminalType}-${conversationKey}`}
             state={composer}
             backend={preflight.backend}
             sessionId={sessionResumeId}

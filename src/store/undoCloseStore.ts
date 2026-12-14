@@ -1,3 +1,5 @@
+import { liveSessionIds, sanitizeSessions } from "../lib/session-ownership";
+import { findAllTerminalLeaves } from "../lib/layout-utils";
 import { create } from "zustand";
 import type { Tab, PaneLayout } from "../types";
 import { useAppStore } from "./index";
@@ -61,6 +63,12 @@ export function undoClose(): void {
   if (!lastClosed) return;
 
   const store = useAppStore.getState();
+  const taken = liveSessionIds(store.tabs);
+  const restore = (tab: Tab) => {
+    const layout = structuredClone(tab.layout);
+    sanitizeSessions(layout, taken);
+    return { ...tab, layout };
+  };
 
   if (lastClosed.type === "tab") {
     const { tab, index } = lastClosed;
@@ -68,7 +76,7 @@ export function undoClose(): void {
     const tabs = [...store.tabs];
     // Re-insert at original position (clamped)
     const insertAt = Math.min(index, tabs.length);
-    tabs.splice(insertAt, 0, tab);
+    tabs.splice(insertAt, 0, restore(tab));
     useAppStore.setState({ tabs, activeTabId: tab.id });
   } else if (lastClosed.type === "tabs") {
     const tabs = [...store.tabs];
@@ -76,13 +84,22 @@ export function undoClose(): void {
     // high-to-low would shift every later insertion point.
     for (const { tab, index } of [...lastClosed.tabs].sort((a, b) => a.index - b.index)) {
       cancelDeferredServerKill(tab.id);
-      tabs.splice(Math.min(index, tabs.length), 0, tab);
+      tabs.splice(Math.min(index, tabs.length), 0, restore(tab));
     }
     useAppStore.setState({ tabs });
   } else {
     // Restore pane layout
     const { tabId, layoutBefore } = lastClosed;
-    store.updateTabLayout(tabId, layoutBefore);
+    // A surviving sibling may have switched session since the snapshot.
+    const current = store.tabs.find(tab => tab.id === tabId)?.layout;
+    const siblings = new Map(current ? findAllTerminalLeaves(current).map(leaf => [leaf.terminalId, leaf]) : []);
+    const layout = structuredClone(layoutBefore);
+    for (const leaf of findAllTerminalLeaves(layout)) {
+      const live = siblings.get(leaf.terminalId);
+      if (live) Object.assign(leaf, live);
+      else sanitizeSessions(leaf, taken);
+    }
+    store.updateTabLayout(tabId, layout);
   }
 
   useUndoCloseStore.getState().clear();

@@ -1,3 +1,4 @@
+import CliSignIn from "./CliSignIn";
 import { useCallback, useEffect, useRef, useState } from "react";
 import LoadingDots from "./LoadingDots";
 import { useAppStore } from "../store";
@@ -62,6 +63,11 @@ export default function CliInstallModal() {
   const server = useAppStore((s) =>
     req?.serverId ? s.servers.find((x) => x.id === req.serverId) : undefined,
   );
+
+  useEffect(() => {
+    const attached = req?.attached;
+    return () => { if (!attached?.signal.aborted) attached?.onDismiss(); };
+  }, [req]);
 
   const open = req !== null;
   useModalWhen("cli-install", open);
@@ -172,6 +178,15 @@ export default function CliInstallModal() {
 
   if (!req) return null;
 
+  if (req.signIn || (phase === "done" && !unverified)) {
+    return (
+      <div style={{ ...MODAL_BACKDROP, zIndex: 300, paddingTop: 16, paddingBottom: 16,
+        background: "rgba(0,0,0,.62)", backdropFilter: "blur(6px)" }}
+        onContextMenu={e => e.preventDefault()}>
+        <CliSignIn req={req} installed={!req.signIn} finish={launch} close={close}/>
+      </div>
+    );
+  }
   const label = AI_CLI_LABEL[req.cli];
   const where = backendLabel(req.backend, server);
   const commands = installCommands(req.cli, req.backend);
@@ -313,11 +328,6 @@ export default function CliInstallModal() {
           {phase === "failed" && (
             <button onClick={() => void start()} style={primaryButton}>
               Try again
-            </button>
-          )}
-          {phase === "done" && req.onLaunch && !unverified && (
-            <button onClick={launch} style={primaryButton}>
-              {req.launchLabel ?? "Launch"}
             </button>
           )}
         </div>

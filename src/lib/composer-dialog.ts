@@ -1,3 +1,5 @@
+import type { TerminalType } from "../types";
+
 /** The TUI owns all approvals. Only a complete, single-choice question at the
  * live bottom can become a chat card. Never use a transcript or scrollback. */
 type Dialog =
@@ -12,7 +14,7 @@ const enter = /\benter\s+(?:to\s+)?(?:select|submit|choose|answer)\b/i;
 const permission = /\b(?:approv\w*|allow\w*|den[yi]\w*|permission\w*|trust\w*|security|safety|sandbox\w*|confirm\w*|authori[sz]\w*|password|credentials?|access|grant|execute|proceed|run|command|changes?|apply|delete|overwrite|install|restart|elevat\w*|sudo|danger\w*|always|never|remember|accept|reject|continue)\b/i;
 const multiple = /(?:\[[ xX✓]?\]|☑|☐|multi[- ]?select|select (?:all|multiple|one or more)|space (?:to )?(?:toggle|select))/iu;
 
-export function inspectDialog(lines: string[]): Dialog {
+export function inspectDialog(lines: string[], cli?: TerminalType): Dialog {
   const rows = lines.map(line => line.trim().replace(/^[│┃]\s*|\s*[│┃]$/gu, ""))
     .filter(line => line && !/^[─━╭╮╯╰┌┐└┘┬┴┤├┼ ]+$/u.test(line));
   // Don't let an old approval or the agent's description of a menu take
@@ -21,7 +23,11 @@ export function inspectDialog(lines: string[]): Dialog {
   const lastIdle = tailRows.reduce((last, row, i) => /^[❯›>»]$/u.test(row) ? i : last, 0);
   // A pasted message may itself discuss permissions or keyboard shortcuts.
   // Ignore the prompt echo, retaining selection markers and actual menu hints.
-  const tail = tailRows.slice(lastIdle).filter(line =>
+  // Antigravity prints "esc to cancel" on every ordinary working turn.
+  // Remove only that hint. Keep numbered options and approval prompts.
+  const tail = tailRows.slice(lastIdle)
+    .map(row => cli === "agy" ? row.replace(/\besc\s+to\s+cancel\b/gi, "") : row)
+    .filter(line =>
     !/^[❯›>»]\s+/u.test(line) || option.test(line) || /^[❯›>»]\s+(?:yes|no|allow|deny|accept|reject)\b/iu.test(line)
   ).join("\n");
   const fallback: Dialog = { kind: "terminal" };

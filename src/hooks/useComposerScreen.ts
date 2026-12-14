@@ -1,3 +1,4 @@
+import type { TerminalType } from "../types";
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import type { Terminal } from "@xterm/xterm";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -12,8 +13,8 @@ const empty: Screen = { lines: [], bottom: false };
 
 // No text deletion here. A plain native buffer read cannot tell typed input
 // from a dim suggestion. Only use it to identify and place the prompt.
-function promptRow(screen: Screen) {
-  if (!screen.bottom || inspectDialog(screen.lines).kind !== "none") return -1;
+function promptRow(screen: Screen, cli?: TerminalType) {
+  if (!screen.bottom || inspectDialog(screen.lines, cli).kind !== "none") return -1;
   let last = -1;
   for (let i = screen.lines.length - 1; i >= 0; i--) {
     const line = screen.lines[i];
@@ -28,9 +29,10 @@ function promptRow(screen: Screen) {
 export function useComposerScreen(
   nativeId: number | null | undefined, xterm: Terminal | null, visible: boolean,
   docked: boolean, chat: boolean, cellHeight: number | undefined, anchor: ElementRef,
-  composer: ElementRef,
+  composer: ElementRef, cli?: TerminalType,
 ) {
   const [screen, setScreen] = useState(empty);
+  const readStatus = docked;
   const read = useCallback(async (): Promise<Screen> => {
     if (nativeId != null) {
       const vp = await nativeTermGetViewportState(nativeId);
@@ -45,7 +47,7 @@ export function useComposerScreen(
   }, [nativeId, xterm]);
 
   useEffect(() => {
-    if (!visible || (!chat && (docked || nativeId == null))) return;
+    if (!visible || (!chat && !readStatus && (docked || nativeId == null))) return;
     let cancelled = false;
     let timer: number;
     const tick = async () => {
@@ -55,11 +57,11 @@ export function useComposerScreen(
         setScreen(prev => prev.bottom === next.bottom && prev.lines.length === next.lines.length &&
           prev.lines.every((line, i) => line === next.lines[i]) ? prev : next);
       }
-      timer = window.setTimeout(tick, chat ? 380 : 140);
+      timer = window.setTimeout(tick, chat ? 380 : docked ? 1000 : 140);
     };
     void tick();
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [read, chat, docked, nativeId, visible, anchor]);
+  }, [read, chat, docked, nativeId, visible, anchor, readStatus]);
 
   // A DOM z-index can't outrank the child HWND. Clip only the input and
   // open popovers, in logical pane coordinates. Clear on every exit path.
@@ -87,7 +89,7 @@ export function useComposerScreen(
     return () => { ro.disconnect(); mo.disconnect(); queueRegion(nativeId, []); };
   }, [nativeId, chat, visible, docked, anchor, composer]);
 
-  const row = nativeId != null && !docked ? promptRow(screen) : -1;
+  const row = nativeId != null && !docked ? promptRow(screen, cli) : -1;
   const pane = anchor.current;
   const origin = row >= 0 && pane?.parentElement
     ? pane.getBoundingClientRect().top - pane.parentElement.getBoundingClientRect().top : 0;

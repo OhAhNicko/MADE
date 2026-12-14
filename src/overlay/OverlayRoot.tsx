@@ -4499,6 +4499,7 @@ type SessionRow = {
   isFromStore: boolean;
   isCurrent: boolean;
   timeLabel?: string;
+  inUse?: boolean;
 };
 
 /**
@@ -4517,7 +4518,15 @@ function SessionPickerMenu({
   registerEl: (id: string, el: HTMLElement | null) => void;
   closeLocal: (id: string) => void;
 }) {
-  const p = (msg.payload ?? {}) as { sessions?: SessionRow[] };
+  const p = (msg.payload ?? {}) as {
+    sessions?: SessionRow[];
+    external?: boolean;
+    confirmId?: string;
+    loading?: boolean;
+    more?: boolean;
+    busy?: boolean;
+    notice?: string;
+  };
   const sessions = p.sessions ?? [];
   const ref = useCallback(
     (el: HTMLElement | null) => registerEl(msg.id, el),
@@ -4609,8 +4618,16 @@ function SessionPickerMenu({
   };
 
   const anchor = msg.rect!;
-  const top = anchor.y + anchor.height + 2;
-  const left = Math.max(8, anchor.x + anchor.width - 260);
+  const below = anchor.y + anchor.height + 2;
+  const above = window.innerHeight - below < 280 && anchor.y > window.innerHeight - below;
+  const width = Math.min(300, window.innerWidth - 16);
+  const left = Math.max(8, Math.min(window.innerWidth - width - 8, anchor.x + anchor.width - width));
+  const pending = sessions.find(row => row.id === p.confirmId);
+  const control = {
+    flex: 1, fontFamily: "inherit", fontSize: "calc(var(--ezy-font-scale, 1) * 12px)",
+    padding: "6px 8px", borderRadius: 5, border: "none", cursor: "pointer",
+    color: "var(--ezy-text)", background: "var(--ezy-surface)",
+  };
 
   return (
     <div
@@ -4625,20 +4642,65 @@ function SessionPickerMenu({
         onPointerDown={(e) => e.stopPropagation()}
         style={{
           position: "absolute",
-          top,
+          ...(above ? { bottom: window.innerHeight - anchor.y + 2 } : { top: below }),
           left,
-          width: 260,
+          width,
+          display: "flex",
+          flexDirection: "column",
           background: "var(--ezy-surface-raised, #1c2128)",
           border: "1px solid var(--ezy-border, rgba(255,255,255,0.12))",
           borderRadius: "calc(var(--ezy-radius-scale, 1) * 8px)",
           overflow: "hidden",
           boxShadow: MENU_SHADOW,
-          maxHeight: 340,
+          maxHeight: Math.min(390, (above ? anchor.y : window.innerHeight - below) - 8),
           fontFamily: "var(--ezy-font-ui, system-ui, -apple-system, sans-serif)",
         }}
       >
+        <div role="group" aria-label="Session history" style={{ display: "flex", padding: 6, gap: 4 }}>
+          {["MADE", "External history"].map((label, index) => {
+            const active = Boolean(p.external) === Boolean(index);
+            return (
+              <button
+                key={label}
+                aria-pressed={active}
+                disabled={p.busy}
+                style={{
+                  ...control,
+                  fontWeight: active ? 600 : 400,
+                  background: active ? "var(--ezy-surface)" : "transparent",
+                  color: active ? "var(--ezy-text)" : "var(--ezy-text-secondary)",
+                  boxShadow: active ? "inset 0 0 0 1px var(--ezy-border)" : undefined,
+                }}
+                onClick={() => {
+                  setConfirmRemoveId(null);
+                  setEditingId(null);
+                  act("scope", index ? "external" : "made");
+                }}
+              >{label}</button>
+            );
+          })}
+        </div>
+        {p.notice && (
+          <div role="status" style={{ fontSize: 12, padding: "4px 12px 8px", color: "var(--ezy-text-secondary)" }}>
+            {p.notice}
+          </div>
+        )}
+        {pending && (
+          <div style={{ padding: "4px 12px 12px", fontSize: 12, color: "var(--ezy-text-secondary)" }}>
+            <strong style={{ display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {pending.name}
+            </strong>
+            This session may still be open in Orca or another app. Resuming it replaces the session in this pane.
+            <div style={{ display: "flex", gap: 6, marginTop: 10 }}>
+              <button style={control} disabled={p.busy} onClick={() => act("cancel")}>Cancel</button>
+              <button style={{ ...control, color: "var(--ezy-accent)" }} disabled={p.busy}
+                onClick={() => act("confirm-external", { id: pending.id })}>Resume here</button>
+            </div>
+          </div>
+        )}
         <div
-          style={{ overflowY: "auto", maxHeight: 296 }}
+          key={String(p.external)}
+          style={{ overflowY: "auto", maxHeight: 296, display: pending ? "none" : undefined }}
           // Rows scrolling under an open chip would leave it labelling the row
           // that slid into its place.
           onScroll={() => tip.hide()}
@@ -4652,7 +4714,7 @@ function SessionPickerMenu({
                 opacity: 0.6,
               }}
             >
-              No saved sessions
+              {p.loading ? "Reading history…" : p.external ? "No external sessions found for this project" : "No verified MADE sessions yet"}
             </div>
           )}
           {sessions.map((session) => {
@@ -4785,6 +4847,7 @@ function SessionPickerMenu({
                 ) : (
                   <>
                     <button
+                      disabled={p.busy || session.inUse}
                       style={{
                         flex: 1,
                         display: "flex",
@@ -4796,6 +4859,7 @@ function SessionPickerMenu({
                         cursor: "pointer",
                         fontSize: "calc(var(--ezy-font-scale, 1) * 12px)",
                         textAlign: "left",
+                        opacity: session.inUse ? 0.6 : 1,
                         fontWeight: session.isCurrent ? 600 : 400,
                         color: session.isCurrent
                           ? "var(--ezy-text, #e6edf3)"
@@ -4806,9 +4870,8 @@ function SessionPickerMenu({
                         overflow: "hidden",
                       }}
                       onClick={() => {
-                        closeLocal(msg.id);
                         if (!session.isCurrent) act("pick", { id: session.id });
-                        else act("__dismiss__");
+                        else dismiss();
                       }}
                       // Whole row, not the name span: the dot and the time are
                       // part of the same target, and a 5px dot with its own
@@ -4850,7 +4913,7 @@ function SessionPickerMenu({
                       >
                         {session.name}
                       </span>
-                      {session.timeLabel && (
+                      {(session.timeLabel || session.inUse) && (
                         <span
                           style={{
                             fontSize: "calc(var(--ezy-font-scale, 1) * 10px)",
@@ -4860,7 +4923,7 @@ function SessionPickerMenu({
                             whiteSpace: "nowrap",
                           }}
                         >
-                          {session.timeLabel}
+                          {session.inUse ? "In use" : session.timeLabel}
                         </span>
                       )}
                       {session.isCurrent && (
@@ -4917,7 +4980,7 @@ function SessionPickerMenu({
                         forget. Disabled on the pane's live session, which the
                         context poll re-registers within ~5s: a control that
                         undoes itself reads as broken, so say why instead. */}
-                    {session.isFromStore && rowHover && (
+                    {session.isFromStore && !session.inUse && rowHover && (
                       <div
                         role="button"
                         aria-disabled={session.isCurrent || undefined}
@@ -4971,6 +5034,7 @@ function SessionPickerMenu({
               </div>
             );
           })}
+          {p.more && <button style={{ ...control, width: "100%" }} onClick={() => act("more")}>Show more</button>}
         </div>
         <div
           style={{
@@ -4978,6 +5042,7 @@ function SessionPickerMenu({
           }}
         >
           <button
+            disabled={p.busy}
             style={{
               width: "100%",
               display: "flex",

@@ -1,4 +1,4 @@
-import { parseUsedPercentage } from "./composer-usage";
+import { parseUsedPercentage, quotaFields, type AccountUsage } from "./composer-usage";
 import { invoke } from "@tauri-apps/api/core";
 import { getCachedDistro } from "./wsl-cache";
 import { useAppStore } from "../store";
@@ -38,31 +38,6 @@ export interface ContextInfo {
 }
 
 /**
- * Known context window sizes by model pattern.
- * Claude Code's statusline may under-report the window (e.g. 200K for Opus
- * when the actual limit is 1M). This map lets us correct it.
- * Key: lowercase substring to match against model display name.
- * Value: actual context window size in tokens.
- */
-const MODEL_CONTEXT_WINDOWS: [string, number][] = [
-  ["opus", 1_000_000],
-  ["fable", 1_000_000], // Fable 5 (claude-fable-5): 1M context
-  // Sonnet/Haiku default to whatever the statusline reports (200K)
-];
-
-/** Return the true context window size, correcting statusline under-reporting. */
-function resolveContextWindow(reportedWindow: number, model: string | null): number {
-  if (!model) return reportedWindow;
-  const lower = model.toLowerCase();
-  for (const [pattern, knownWindow] of MODEL_CONTEXT_WINDOWS) {
-    if (lower.includes(pattern) && reportedWindow < knownWindow) {
-      return knownWindow;
-    }
-  }
-  return reportedWindow;
-}
-
-/**
  * Read context info from CLI session data.
  *
  * Backend returns pipe-delimited fields:
@@ -78,12 +53,11 @@ export async function readSessionContext(
    * The pane's working directory IN THE BACKEND'S OWN NAMESPACE — the WSL path
    * for `wsl`, the remote path for `ssh`, the plain path otherwise.
    *
-   * Scopes the `__latest__` read, which a pane performs until it locks its own
-   * session id. Without it, Codex returned the newest session
-   * ANYWHERE on the machine, so a pane that had just opened showed a different
-   * project's model, context percentage and session name.
+   * Codex verifies a bound transcript against this path. Before binding,
+   * the account-only response can populate usage independently.
    */
   projectPath?: string,
+  onUsage?: (usage: AccountUsage) => void,
 ): Promise<ContextInfo | null> {
 
   const supported = terminalType === "claude" || terminalType === "codex";
@@ -129,21 +103,26 @@ export async function readSessionContext(
     if (!raw || !raw.includes("|")) return null;
 
     const parts = raw.split("|");
+    // Quotas can be known before this pane has a token event.
+    const usage = quotaFields(terminalType, parts);
+    const claudePercent = terminalType === "claude" && sessionId
+      ? parseUsedPercentage(parts[3]?.split(":")[0]) : null;
+    if (claudePercent != null) usage.percentLeft = 100 - claudePercent;
+    onUsage?.(usage);
     const used = parseInt(parts[0], 10);
     const reportedWindow = parseInt(parts[1], 10);
     const model = parts[2] || null;
     if (isNaN(used) || isNaN(reportedWindow) || reportedWindow <= 0) return null;
 
-    // Correct under-reported context window (e.g. statusline says 200K for Opus but actual is 1M)
-    const window = resolveContextWindow(reportedWindow, model);
-
-    const remaining = window - used;
+    // The active CLI knows the account and model's effective context size.
+    const window = reportedWindow;
+    const remaining = claudePercent != null && used === 0
+      ? Math.round(window * (100 - claudePercent) / 100) : window - used;
     const percent = Math.round((remaining / window) * 10000) / 100;
     const clampedPercent = Math.max(0, Math.min(100, percent));
 
     // Defaults
-    let rateLimitFiveHour: number | null = null;
-    let rateLimitWeekly: number | null = null;
+    const { rateLimitFiveHour, rateLimitWeekly } = usage;
     let effort: string | null = null;
     let collabMode: string | null = null;
     let costUsd: number | null = null;
@@ -157,9 +136,6 @@ export async function readSessionContext(
     if (terminalType === "claude") {
       // Claude: |SL_USED_PCT:RL_5H:RL_WEEKLY|COST_USD|DURATION_MS|VERSION|SERVICE_TIER|SPEED|COMPACT_COUNT|PROJECT_COST|EFFORT
       // Older backends only send a context percentage in field 3.
-      const [, short, week] = (parts[3] ?? "").split(":");
-      rateLimitFiveHour = parseUsedPercentage(short);
-      rateLimitWeekly = parseUsedPercentage(week);
       const cost = parts[4] ? parseFloat(parts[4]) : null;
       costUsd = cost !== null && !isNaN(cost) ? cost : null;
       const dur = parts[5] ? parseInt(parts[5], 10) : null;
@@ -174,8 +150,6 @@ export async function readSessionContext(
       sessionName = parts.slice(12).join("|") || null;
     } else if (terminalType === "codex") {
       // Codex: |RL_5H|RL_WEEKLY|EFFORT|COLLAB_MODE|TITLE
-      rateLimitFiveHour = parseUsedPercentage(parts[3]);
-      rateLimitWeekly = parseUsedPercentage(parts[4]);
       effort = parts[5] || null;
       collabMode = parts[6] || null;
       sessionName = parts.slice(7).join("|") || null;

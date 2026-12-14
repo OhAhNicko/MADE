@@ -1,3 +1,5 @@
+import type { AgyReading } from "../lib/agy-meter";
+import type { ModelChoice } from "../lib/composer-models";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useAppStore } from "../store";
 import type { TerminalType } from "../types";
@@ -18,12 +20,16 @@ export function useMadeComposer(type: TerminalType, available: boolean, nativeId
   // card replies and delayed Enter as soon as the pane changes process.
   const current = useRef<symbol | null>(null);
   const [pty, setPty] = useState<symbol | null>(null);
+  const [agyReading, setAgyReading] = useState<AgyReading>();
+  const [launchedModel, setLaunchedModel] = useState<ModelChoice>();
   const [launchedPermission, setLaunchedPermission] = useState<PermissionMode>();
   const [selection, setSelection] = useState<{ type: TerminalType; mode: PermissionMode }>();
   const setPermission = useCallback((mode?: PermissionMode) => {
     setSelection(mode ? { type, mode } : undefined);
   }, [type]);
-  const setReady = useCallback((ready: boolean, mode?: PermissionMode) => {
+  const setReady = useCallback((ready: boolean, mode?: PermissionMode, choice?: ModelChoice) => {
+    if (!ready) setAgyReading(undefined);
+    setLaunchedModel(ready ? choice : undefined);
     if (ready) setLaunchedPermission(mode);
     current.current = ready ? Symbol() : null;
     setPty(current.current);
@@ -73,7 +79,7 @@ export function useMadeComposer(type: TerminalType, available: boolean, nativeId
       pasting.current = null;
       // An approval can arrive between paste and Enter. Let the user
       // decide what to submit in the terminal if the screen changed modes.
-      if (!live || inspectDialog(live.lines).kind !== "none") {
+      if (!live || inspectDialog(live.lines, type).kind !== "none") {
         setTerminal(true);
         return;
       }
@@ -81,7 +87,7 @@ export function useMadeComposer(type: TerminalType, available: boolean, nativeId
     }, delay);
     return true;
   }
-  return { launchedPermission, setPermission, permissionOverride: selection?.type === type ? selection.mode : undefined,
+  return { agyReading, setAgyReading, launchedModel, launchedPermission, setPermission, permissionOverride: selection?.type === type ? selection.mode : undefined,
     ready: pty !== null, setReady, isCurrent, paste, setModel, args: model?.type === type ? model.args : undefined,
     open, docked, chat: docked && !showTerminal, alwaysVisible: automatic,
     toggleRef, setTerminal, close: useCallback(() => setOverride(false), []) };

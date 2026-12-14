@@ -335,6 +335,92 @@ pub async fn cli_probe(
         .to_string())
 }
 
+/// Status is advisory: an account login is optional for some providers.
+/// Never return status text to the webview. It can contain an email or part
+/// of an API key, and a failed probe must not replace the live terminal.
+#[tauri::command]
+pub async fn cli_auth_status(
+    cli: String,
+    backend: String,
+    distro: Option<String>,
+    host: Option<String>,
+    username: Option<String>,
+    identity_file: Option<String>,
+    shell: Option<String>,
+) -> String {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cli = AiCli::parse(&cli).ok()?;
+        let target = target_from(&backend, distro, host, username, identity_file, shell).ok()?;
+        // Codex writes its result to stderr. Merge only the CLI's streams,
+        // discarding diagnostics from the shell or SSH transport itself.
+        let body = match cli {
+            AiCli::Claude => "claude auth status --json 2>&1",
+            AiCli::Codex => "codex login status 2>&1",
+            AiCli::Antigravity if matches!(target, Target::Windows) => "agy login --status 2>&1",
+            AiCli::Antigravity => r#"env PATH="$HOME/.local/bin:$PATH" agy login --status 2>&1"#,
+        };
+        let mut cmd = command_for(&target, body).ok()?;
+        if cli == AiCli::Antigravity && matches!(target, Target::Windows) {
+            include_agy_dir(&mut cmd, true);
+        }
+        check_auth(cli, &mut cmd)
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or("unknown")
+    .to_owned()
+}
+
+fn check_auth(cli: AiCli, cmd: &mut Command) -> Option<&'static str> {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn().ok()?;
+    // Drain concurrently and bound both the bytes and the wait. Login
+    // scripts sometimes leave a background process holding the pipe open.
+    let mut output = child.stdout.take()?.take(16 * 1024);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let signed_out = output.read_to_string(&mut text).is_ok() && signed_out_marker(cli, &text);
+        let _ = tx.send(signed_out);
+    });
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return match status.code() {
+                Some(0) => Some("signed-in"),
+                // Code 1 can also mean an inaccessible keychain, broken
+                // configuration, old CLI or a Windows command lookup error.
+                Some(1) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    rx.recv_timeout(left).ok()?.then_some("signed-out")
+                }
+                _ => None,
+            },
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn signed_out_marker(cli: AiCli, text: &str) -> bool {
+    if cli == AiCli::Claude {
+        // Skip any shell greetings before the pretty-printed JSON document.
+        let Some(start) = text.find('{') else { return false };
+        return serde_json::from_str::<serde_json::Value>(&text[start..])
+            .is_ok_and(|value| value["loggedIn"] == false);
+    }
+    let marker = if cli == AiCli::Codex { "not logged in" } else { "not signed in" };
+    text.lines().any(|line| line.trim().trim_end_matches('.').eq_ignore_ascii_case(marker))
+}
+
 /// Run `cmd` to completion with a deadline, capturing stdout+stderr together.
 fn run_to_completion(cmd: &mut Command, deadline: Duration) -> Result<(i32, String), String> {
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -618,6 +704,17 @@ pub async fn cli_install_cancel(id: u32) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auth_probe_distinguishes_signed_out_from_errors_and_key_auth() {
+        assert!(signed_out_marker(AiCli::Claude, "shell greeting\n{\n\"loggedIn\": false\n}\n"));
+        assert!(!signed_out_marker(AiCli::Claude, r#"{"loggedIn":true,"authMethod":"api_key"}"#));
+        assert!(!signed_out_marker(AiCli::Claude, r#"{"error":"unsupported"}"#));
+        assert!(signed_out_marker(AiCli::Codex, "Not logged in\r\n"));
+        assert!(!signed_out_marker(AiCli::Codex, "Error checking login status: keychain failed"));
+        assert!(signed_out_marker(AiCli::Antigravity, "Not signed in.\n"));
+        assert!(!signed_out_marker(AiCli::Antigravity, "unknown flag: --status"));
+    }
 
     #[test]
     fn claude_has_an_npm_fallback_and_the_others_do_not() {

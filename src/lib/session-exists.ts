@@ -1,5 +1,7 @@
+import { useAppStore } from "../store";
 import { invoke } from "@tauri-apps/api/core";
 import { getCachedDistro } from "./wsl-cache";
+import { validSessionId } from "./session-ownership";
 import { supportsSessionResume } from "./session-resume";
 import { toWslPath } from "./terminal-config";
 import type { TerminalBackend, TerminalType } from "../types";
@@ -27,9 +29,8 @@ interface SessionFileCheck {
  * An id with no transcript also means no conversation was ever written under
  * it, so dropping it and starting fresh cannot lose work.
  *
- * STILL FAILS OPEN on anything we could not positively determine — SSH (no
- * remote equivalent), a project dir we cannot reach, or a thrown command. Only
- * a definite "the directory is there and the file is not" returns false.
+ * A verified restore can survive an unavailable host. Picking a replacement
+ * requires a positive check before teardown.
  */
 export async function sessionStillExists(
   terminalType: TerminalType,
@@ -37,24 +38,25 @@ export async function sessionStillExists(
   projectPath: string,
   backend: TerminalBackend,
   serverId?: string,
+  intent: "restore" | "switch" = "restore",
 ): Promise<boolean> {
+  const unknown = intent === "restore";
   if (!supportsSessionResume(terminalType)) return true;
-  if (!sessionId) return true;
-  if (backend === "ssh" || serverId) return true; // no remote transcript check
+  if (!validSessionId(sessionId)) return false;
+  if (backend === "ssh" || serverId) {
+    if (intent !== "switch") return true;
+    const server = useAppStore.getState().servers.find(s => s.id === serverId);
+    if (!server?.sshKeyPath || server.authMethod !== "ssh-key") return false;
+    try {
+      const check = await invoke<SessionFileCheck>("session_file_exists_ssh", {
+        host: server.host, username: server.username, identityFile: server.sshKeyPath,
+        remoteProjectPath: projectPath, terminalType, sessionId,
+      });
+      return !!check?.checked && check.exists;
+    } catch { return false; }
+  }
 
-  // Codex and Antigravity keep sessions outside `~/.claude/projects`, so they get
-  // their own check rather than the transcript-file one below. This used to
-  // return true for both unconditionally, which meant MADE happily spawned
-  // `codex resume <id>` for a thread that had been deleted and the pane came up
-  // on the CLI's "no such session" error. Same fail-open contract: only a
-  // definite "we looked and it is not there" drops the id.
-  //
-  // For Codex the backend also answers "and is it a USER thread for THIS
-  // project" when given a cwd. Nothing prunes Codex rows, so an id adopted by
-  // the old unanchored drift check — a sub-agent thread, or another project's —
-  // stayed in the layout and was resumed on every launch. Failing that test is
-  // treated as "gone" so the pane starts fresh, which is how already-poisoned
-  // layouts heal themselves.
+  // Codex and Antigravity store sessions outside Claude's project directory.
   if (terminalType === "codex" || terminalType === "agy") {
     try {
       let check: SessionFileCheck;
@@ -82,14 +84,14 @@ export async function sessionStillExists(
           projectPath: (projectPath && toWslPath(projectPath)) || null,
         });
       }
-      if (!check?.checked) return true;
+      if (!check?.checked) return unknown;
       return check.exists;
     } catch {
-      return true;
+      return unknown;
     }
   }
 
-  if (!projectPath) return true;
+  if (!projectPath) return unknown;
   try {
     let check: SessionFileCheck;
     if (backend === "native") {
@@ -107,7 +109,7 @@ export async function sessionStillExists(
       // WINDOWS path — Claude's project-dir key is built from the Unix one.
       // (toWslPath is idempotent, so an already-converted path is safe.)
       const wslCwd = toWslPath(projectPath);
-      if (!wslCwd) return true;
+      if (!wslCwd) return unknown;
       const distro = getCachedDistro();
       check = await invoke<SessionFileCheck>("claude_session_file_exists", {
         projectPath: wslCwd,
@@ -115,9 +117,9 @@ export async function sessionStillExists(
         distro: distro || null,
       });
     }
-    if (!check?.checked) return true; // could not look → keep the id
+    if (!check?.checked) return unknown; // could not look → keep the id
     return check.exists;
   } catch {
-    return true;
+    return unknown;
   }
 }

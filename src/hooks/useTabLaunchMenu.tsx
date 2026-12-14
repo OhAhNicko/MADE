@@ -1,3 +1,4 @@
+import { liveSessionIds, sanitizeSessions } from "../lib/session-ownership";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useAppStore } from "../store";
 import type { RemoteServer, TerminalType } from "../types";
@@ -137,6 +138,7 @@ export function useTabLaunchMenu(opts: UseTabLaunchMenuOptions) {
         const { layout, terminalIds } = cloneLayoutWithFreshIds(project.lastLayout, {
           stripResume: startFresh,
         });
+        sanitizeSessions(layout, liveSessionIds(useAppStore.getState().tabs));
         const batch = terminalIds.map((t) => ({
           id: t.id,
           type: t.type,

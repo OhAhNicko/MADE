@@ -1785,6 +1785,15 @@ function CliInstallRow({ cli }: { cli: AiCli }) {
         >
           <LuRefreshCw size={12} />
         </button>
+        {status === "present" && (
+          <button type="button" onClick={() => requestCliInstall({ cli, backend, serverId: server?.id, signIn: true })}
+            aria-label={"Sign in to " + AI_CLI_LABEL[cli]}
+            style={{ padding: "4px 10px", font: "inherit", fontSize: "calc(var(--ezy-font-scale, 1) * 12px)",
+              fontWeight: 500, color: "var(--ezy-text)", cursor: "pointer", background: "var(--ezy-surface)",
+              border: "1px solid var(--ezy-border)", borderRadius: "calc(var(--ezy-radius-scale, 1) * 5px)" }}>
+            Sign in
+          </button>
+        )}
         {status === "missing" && (
           <button
             onClick={() => {

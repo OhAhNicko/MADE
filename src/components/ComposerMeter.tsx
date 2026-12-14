@@ -8,7 +8,11 @@ interface Props {
 
 /** The tooltip belongs to the dock, so native clipping and narrow split
  * boundaries work the same way as they do for the permission picker. */
-export default function ComposerMeter({ kind, lines }: Props) {
+export default function ComposerMeter({ kind, lines: measurements }: Props) {
+  const lines: MeterLine[] = measurements.length ? measurements : [{
+    label: kind === "usage" ? "Account usage" : "Context",
+    value: "No reading from CLI", percent: null,
+  }];
   const id = useId();
   const marker = useRef<HTMLSpanElement>(null);
   const tip = useRef<HTMLSpanElement>(null);
@@ -45,8 +49,9 @@ export default function ComposerMeter({ kind, lines }: Props) {
       viewBox="0 0 20 20" fill="none">
       {lines.map(({ label, percent }, i) => <g key={label} strokeWidth={lines.length > 1 ? 2 : 2.5}>
         <circle cx="10" cy="10" r={i ? 5 : 8.5} stroke="#4b4b4b"/>
+        {percent == null ? <path d="M7 10h6" stroke="currentColor" strokeWidth="1.5"/> :
         <circle cx="10" cy="10" r={i ? 5 : 8.5} stroke={i ? "#bcbcbc" : "currentColor"}
-          transform="rotate(-90 10 10)" pathLength="100" strokeDasharray={percent + " 100"}/>
+          transform="rotate(-90 10 10)" pathLength="100" strokeDasharray={percent + " 100"}/>}
       </g>)}
     </svg>
     {open && <span ref={tip} data-mc-popup className="mc-meter-tip" role="tooltip" id={id}>
@@ -55,7 +60,7 @@ export default function ComposerMeter({ kind, lines }: Props) {
           <strong>{line.label}</strong>{line.ring && <small>{line.ring}</small>}
           <span>{line.value}</span>
         </span>
-        <span className="mc-meter-track"><span style={{ width: line.percent + "%" }}/></span>
+        {line.percent != null && <span className="mc-meter-track"><span style={{ width: line.percent + "%" }}/></span>}
       </span>)}
     </span>}
   </span>;

@@ -1,3 +1,6 @@
+import { getCachedDistro, wslReady } from "../lib/wsl-cache";
+import { paneSessionScope } from "../lib/session-dedup";
+import { boundSession, sessionBinding } from "../lib/session-ownership";
 import { useCallback, useState, useRef, useMemo, useEffect, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { Tab, TerminalType, PaneLayout, TerminalRenderer } from "../types";
@@ -64,6 +67,14 @@ export default function Workspace({ tab }: WorkspaceProps) {
   const addTerminals = useAppStore((s) => s.addTerminals);
   const setActiveTerminal = useAppStore((s) => s.setActiveTerminal);
   const terminals = useAppStore((s) => s.terminals);
+  // A cold WSL cache cannot verify a restored distro yet. Resolve the
+  // launch target before deciding whether this is a fresh pane.
+  const defaultBackend = useAppStore(s => s.terminalBackend);
+  const usesWsl = !tab.serverId && (tab.backend ?? defaultBackend) === "wsl";
+  const [distroReady, setDistroReady] = useState(() => !!getCachedDistro());
+  useEffect(() => {
+    if (usesWsl && !distroReady) void wslReady.then(() => setDistroReady(true));
+  }, [usesWsl, distroReady]);
   const redistributeOnClose = useAppStore((s) => s.redistributeOnClose);
   // Subscribed for the browser-slot position-sync effect — when a pane
   // expands/floats/closes its placeholder div moves between PaneGrid and
@@ -761,11 +772,7 @@ export default function Workspace({ tab }: WorkspaceProps) {
       // registers the ticket's session under it). Everyone else omits it and
       // gets a fresh one, exactly as before.
       const newTerminalId = (detail?.terminalId as string | undefined) ?? generateTerminalId();
-      // Resuming a named session — a closed Jira ticket being reopened. Lives
-      // on the leaf, so the pane spawns with `--resume <uuid>` and the previous
-      // conversation comes back.
-      const sessionResumeId = detail?.sessionResumeId as string | undefined;
-      const newLeaf = { type: "terminal" as const, id: generatePaneId(), terminalId: newTerminalId, terminalType: type, renderer, sessionResumeId };
+      const newLeaf = { type: "terminal" as const, id: generatePaneId(), terminalId: newTerminalId, terminalType: type, renderer };
 
       const focusNewPane = !useAppStore.getState().openPanesInBackground;
 
@@ -1271,12 +1278,15 @@ export default function Workspace({ tab }: WorkspaceProps) {
         if (!terminal) return null;
         const slotEl = getSlotEl(termId);
         const leaf = findAllTerminalLeaves(tab.layout!).find((l) => l.terminalId === termId);
+        if (usesWsl && !distroReady && !terminal.serverId && terminal.type !== "shell" && terminal.type !== "devserver") return null;
+        const cwd = leaf?.cwd ?? terminal.workingDir ?? tab.workingDir;
+        const scope = paneSessionScope(terminal.type, cwd, tab.backend, terminal.serverId);
         const jiraInstKey = leaf ? jiraInstKeyOfTermPaneId(leaf.id) : null;
         return createPortal(
           <TerminalPane
             terminalId={termId}
             terminalType={terminal.type}
-            workingDir={tab.workingDir}
+            workingDir={cwd}
             isActive={activeTerminalId === termId}
             isTabActive={
               isTabActive && (!tab.isJiraProject || !!displayedJiraTerminalIds?.has(termId))
@@ -1304,21 +1314,24 @@ export default function Workspace({ tab }: WorkspaceProps) {
             onSwapPane={tab.isJiraProject ? undefined : handleSwapPane}
             onExplainError={(block) => handleTerminalExplainError(termId, block)}
             serverId={terminal.serverId}
-            sessionResumeId={leaf?.sessionResumeId}
+            sessionResumeId={leaf && boundSession(leaf, scope)}
             renderer={leaf?.renderer}
             backend={tab.backend}
             onSessionResumeId={(id) => {
-              updatePaneSessionResumeId(tab.id, termId, id);
-              // Codex/Antigravity ticket panes learn their session id by detection,
-              // not by minting it (`--session-id` is a Claude flag), so this is
-              // the first moment their rail row can be named after the ticket.
-              // A no-op for every other pane: nameTicketSession returns unless
-              // this terminal has a ticket parked, and a Claude pane consumed
-              // that entry back at spawn.
-              nameTicketSession(termId, id, terminal.workingDir ?? tab.workingDir ?? "");
+              const binding = id ? sessionBinding(scope, id) : undefined;
+              updatePaneSessionResumeId(tab.id, termId, id || undefined, binding);
+              if (!id) return;
+              useAppStore.getState().registerProjectSession(cwd, {
+                id, type: terminal.type, name: "", isRenamed: false, createdAt: Date.now(), madeBinding: binding,
+              });
+              // Keyed Jira tabs store their rail entries under a virtual
+              // project. Preserve the same real launch scope there too.
+              if (binding) nameTicketSession(termId, id, cwd, binding);
             }}
             onSwitchSession={(newSessionId) => {
-              updatePaneSessionResumeId(tab.id, termId, newSessionId);
+              // An intentional external resume is restorable without granting MADE origin.
+              updatePaneSessionResumeId(tab.id, termId, newSessionId,
+                newSessionId ? sessionBinding(scope, newSessionId) : undefined);
             }}
           />,
           slotEl,

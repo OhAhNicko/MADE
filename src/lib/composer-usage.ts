@@ -2,8 +2,11 @@ import type { ContextInfo } from "./context-parser";
 import type { TerminalType } from "../types";
 
 export type MeterMode = "used" | "remaining";
-export type AccountUsage = Pick<ContextInfo, "rateLimitFiveHour" | "rateLimitWeekly">;
-export type MeterLine = { label: string; value: string; percent: number; ring?: string };
+export type AccountUsage = Pick<ContextInfo, "rateLimitFiveHour" | "rateLimitWeekly"> & {
+  rateLimitPool?: number;
+  percentLeft?: number;
+};
+export type MeterLine = { label: string; value: string; percent: number | null; ring?: string };
 
 export function parseUsedPercentage(raw?: string): number | null {
   if (!raw?.trim()) return null;
@@ -30,7 +33,7 @@ export function contextLine(info: Pick<ContextInfo, "window" | "remaining"> | nu
 }
 
 export function usageLines(cli: TerminalType, usage: AccountUsage | null, mode: MeterMode = "remaining"): MeterLine[] {
-  if (!usage || (cli !== "claude" && cli !== "codex")) return [];
+  if (!usage || (cli !== "claude" && cli !== "codex" && cli !== "agy")) return [];
   const lines: MeterLine[] = [];
   function add(label: string, used: number | null) {
     if (used == null || !Number.isFinite(used)) return;
@@ -39,9 +42,26 @@ export function usageLines(cli: TerminalType, usage: AccountUsage | null, mode: 
   }
   add("Weekly", usage.rateLimitWeekly);
   add("5h window", usage.rateLimitFiveHour);
+  if (cli === "agy" && lines.length < 2 && usage.rateLimitFiveHour == null) {
+    add("Model quota", usage.rateLimitPool ?? null);
+  }
   if (lines.length === 2) {
     lines[0].ring = "Outer ring";
     lines[1].ring = "Inner ring";
   }
   return lines;
+}
+
+/** A live percentage is still a measurement when a token capacity has
+ * not been published. Never infer counts from an unrelated model. */
+export function contextPercentage(left: number | undefined, mode: MeterMode): MeterLine | null {
+  if (left == null || !Number.isFinite(left) || left < 0 || left > 100) return null;
+  const percent = mode === "remaining" ? left : 100 - left;
+  return { label: mode === "remaining" ? "Context left" : "Context",
+    percent, value: Math.round(percent * 10) / 10 + (mode === "used" ? "% used" : "% left") };
+}
+
+export function quotaFields(cli: TerminalType, fields: string[]): AccountUsage {
+  const values = cli === "claude" ? (fields[3] ?? "").split(":").slice(1) : fields.slice(3, 5);
+  return { rateLimitFiveHour: parseUsedPercentage(values[0]), rateLimitWeekly: parseUsedPercentage(values[1]) };
 }

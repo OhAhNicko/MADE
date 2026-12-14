@@ -95,12 +95,6 @@ fn summaries(
         if Some(&id) == cached.as_ref() {
             *cached = None;
         }
-        if entries.len() >= 30 {
-            if cached.is_none() {
-                break;
-            }
-            continue;
-        }
         if !valid(&id) || !row.get::<_, bool>(3).unwrap_or(false) {
             continue;
         }
@@ -134,7 +128,6 @@ pub(super) fn list(home: &str, project_path: &str) -> Result<String, String> {
         entries.push(entry(&id, "", updated));
     }
     entries.sort_by_key(|row| std::cmp::Reverse(row["updatedMs"].as_u64().unwrap_or(0)));
-    entries.truncate(30);
     serde_json::to_string(&entries).map_err(|e| e.to_string())
 }
 
@@ -210,9 +203,6 @@ try:
     conn = sqlite3.connect(db, uri=True, timeout=.25)
     for sid, title, raw, top, ms in conn.execute("""__QUERY__"""):
         if sid == cached: cached = None
-        if len(rows) >= 30:
-            if cached is None: break
-            continue
         if not valid(sid) or not top: continue
         try: uris = json.loads(raw)
         except (ValueError, TypeError): continue
@@ -230,7 +220,7 @@ if cached:
             pass
     rows.append(entry(cached, '', updated))
 rows.sort(key=lambda r:r['updatedMs'], reverse=True)
-print(json.dumps(rows[:30]))
+print(json.dumps(rows))
 "#.replace("__QUERY__", QUERY);
     format!(
         "python3 - {} <<'MADE_AGY_PY'\n{python}MADE_AGY_PY\n",

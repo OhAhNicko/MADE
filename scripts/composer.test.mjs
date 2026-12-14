@@ -199,7 +199,9 @@ test("weekly and five-hour rings independently follow the account preference", (
     [{ label: "Weekly", percent: 100, value: "100% left" }]);
   assert.deepEqual(usageLines("claude", { rateLimitWeekly: null, rateLimitFiveHour: 100 }),
     [{ label: "5h window", percent: 0, value: "0% left" }]);
-  assert.deepEqual(usageLines("agy", { rateLimitFiveHour: 56, rateLimitWeekly: null }), []);
+  assert.deepEqual(usageLines("agy", { rateLimitFiveHour: 56, rateLimitWeekly: null }),
+    [{ label: "5h window", percent: 44, value: "44% left" }]);
+  assert.deepEqual(usageLines("shell", { rateLimitFiveHour: 56, rateLimitWeekly: null }), []);
   assert.deepEqual(usageLines("codex", null), []);
 });
 
@@ -208,4 +210,97 @@ test("missing and malformed account percentages do not become full allowances", 
   assert.equal(parseUsedPercentage("0"), 0);
   assert.equal(parseUsedPercentage("26.25"), 26.25);
   assert.equal(parseUsedPercentage("102.1"), 100);
+});
+
+import { choiceFromArgs, codexMeterArgs, launchModel } from "../src/lib/composer-models.ts";
+import { codexFooter } from "../src/lib/cli-statusline.ts";
+import { contextPercentage, quotaFields } from "../src/lib/composer-usage.ts";
+
+test("confirmed model + effort apply only to fresh panes and Fast is never inherited", () => {
+  const explicit = ["-m", "gpt-demo", "-c", "model_reasoning_effort=ultra", "-c", "service_tier=fast"];
+  const choice = choiceFromArgs(explicit);
+  assert.deepEqual(choice, { id: "gpt-demo", effort: "ultra" });
+  assert.deepEqual(launchModel("codex", choice, [], false).args, explicit.slice(0, 4));
+  assert.deepEqual(launchModel("codex", choice, [], true).args, []);
+  assert.deepEqual(launchModel("codex", choice, explicit, true).args, explicit);
+  assert.deepEqual(launchModel("codex", choice, [], false, "ticket").args, []);
+  assert.deepEqual(launchModel("codex", { id: "--resume" }, [], false).args, []);
+  assert.deepEqual(launchModel("claude", { id: "opus", effort: "high" }, [], false).args, ["--model","opus","--effort","high"]);
+  assert.deepEqual(launchModel("agy", { id: "agent1" }, [], false).args, ["--model","agent1"]);
+  assert.deepEqual(launchModel("codex", undefined, [], false, null, {model:"gpt-test",effort:"high"}),
+    { args: [], display: {id:"gpt-test",effort:"high"} });
+});
+
+test("Codex reads a measured context percentage before any transcript exists", () => {
+  const status = codexFooter(["› ", "gpt-demo max · Context 100% left · 5h 38% left · weekly 71% left", "", ""]);
+  assert.deepEqual(status.model, { id: "gpt-demo", effort:"max" });
+  assert.equal(status.percentLeft, 100);
+  assert.equal(status.rateLimitFiveHour, 62);
+  assert.equal(status.rateLimitWeekly, 29);
+  assert.equal(contextPercentage(status.percentLeft, "used").value, "0% used");
+  assert.equal(contextPercentage(undefined, "remaining"), null);
+  assert.equal(codexFooter(["› Context 88% left"]).percentLeft, undefined);
+  assert.deepEqual(codexMeterArgs(["context-used","five-hour-limit","weekly-limit","git-branch"]), []);
+  assert.ok(codexMeterArgs(["custom"])[1].includes("'custom'"));
+  assert.deepEqual(codexMeterArgs(["--bad"]), []);
+});
+
+test("account usage is independent of a conversation window and preserves zero", () => {
+  assert.deepEqual(quotaFields("codex", "0|0||0|27|||".split("|")), {rateLimitFiveHour:0,rateLimitWeekly:27});
+  assert.deepEqual(quotaFields("claude", "0|0||::87".split("|")), {rateLimitFiveHour:null,rateLimitWeekly:87});
+});
+
+test("Antigravity work stays in chat while actual dialogs still hand off", () => {
+  for (const hint of ["Working… (esc to cancel)", "Esc to cancel"]) {
+    assert.equal(inspectDialog([hint], "agy").kind, "none");
+    assert.equal(inspectDialog([hint], "codex").kind, "terminal");
+    for (const menu of [["Run tool?", "> Allow", "Deny"], ["Press Enter to continue"], ["> 1. Run"]]) {
+      assert.equal(inspectDialog([...menu, hint], "agy").kind, "terminal");
+    }
+  }
+});
+
+import { browserChoice, loginArgs, loginPrompt, providerUrl } from "../src/lib/cli-login.ts";
+
+test("each CLI offers browser login only from a recognizable sign-in screen", () => {
+  const agy = ["Welcome to the Antigravity CLI. You are currently not signed in.",
+    "Select login method:", "> 1. Continue with Google", "2. Use enterprise SSO", "↑/↓ Navigate · enter Select"];
+  const codex = ["Welcome to Codex", "> 1. Sign in with ChatGPT", "2. Sign in with Device Code", "Press enter to continue"];
+  const claude = ["Select login method:", "❯ 1. Claude account with subscription", "2. Anthropic Console account"];
+  for (const [cli, lines, choice] of [["agy",agy,"Google"], ["codex",codex,"ChatGPT"], ["claude",claude,"Claude"]]) {
+    assert.ok(loginPrompt(cli, lines));
+    assert.equal(browserChoice(cli, lines), choice);
+    assert.equal(loginPrompt(cli, ["› How do I sign in with Google?", "Usage limits"]), false);
+    assert.equal(loginPrompt(cli, [...lines, "›"]), false);
+  }
+  assert.equal(browserChoice("agy", ["> 2. Use enterprise SSO"]), undefined);
+  assert.equal(loginPrompt("claude", ["Not logged in · Please run /login"]), true);
+  assert.deepEqual(loginArgs("codex", true), ["login", "--device-auth"]);
+  assert.deepEqual(loginArgs("claude", false), ["auth", "login"]);
+  assert.deepEqual(loginArgs("agy", true), ["login", "--no-browser"]);
+});
+
+test("only provider-owned HTTPS sign-in links are actionable", () => {
+  for (const link of ["http://accounts.google.com/test","https://accounts.google.com.bad.example/",
+    "https://someone@accounts.google.com/","https://accounts.google.com:1234/", "https://auth.openai.com/"]) {
+    assert.equal(providerUrl("agy",[link]),undefined);
+  }
+  assert.equal(providerUrl("agy",["Open https://accounts.google.com/authorize"]), "https://accounts.google.com/authorize");
+});
+
+test("Antigravity effort is explicit and usage buckets retain their identity", () => {
+  assert.deepEqual(launchModel("agy", {id:"agent1",effort:"max"}, [], false).args, ["--model","agent1","--effort","max"]);
+  assert.deepEqual(launchModel("agy", {id:"agent1",effort:"ultra"}, [], false).args, ["--model","agent1"]);
+  assert.deepEqual(usageLines("agy", {rateLimitWeekly:17,rateLimitFiveHour:0}).map(l=>l.percent),[83,100]);
+  assert.equal(usageLines("agy", {rateLimitWeekly:null,rateLimitFiveHour:null,rateLimitPool:30})[0].label,"Model quota");
+});
+
+test("a trust dialog or a new chat prompt ends an attached login challenge", () => {
+  const menu = ["Select login method:", "> 1. Continue with Google", "2. Use enterprise SSO"];
+  assert.equal(loginPrompt("agy", [...menu, "Do you trust this folder?", "Press enter to continue"], true), false);
+  assert.equal(loginPrompt("agy", ["Press Enter to confirm"], true), false);
+  assert.equal(loginPrompt("agy", [...menu, "› Ask anything", "Context 0% used"], true), false);
+  assert.equal(loginPrompt("codex", menu), false);
+  assert.equal(loginPrompt("claude", ["Paste code here if prompted >"], true), true);
+  assert.equal(loginPrompt("agy", ["Continue with Google", "Use enterprise SSO"]), false);
 });

@@ -1,3 +1,4 @@
+import { ownsSession } from "../lib/session-ownership";
 import type { StateCreator } from "zustand";
 import type { ProjectSession, TerminalType } from "../types";
 
@@ -44,7 +45,7 @@ export interface SessionSlice {
   /** Jira: move a ticket row to/from the archived rail section. */
   setProjectSessionArchived: (projectPath: string, sessionId: string, archived: boolean) => void;
   updateProjectSessionAutoName: (projectPath: string, sessionId: string, name: string) => void;
-  pruneProjectSessions: (projectPath: string, liveIds: string[], minAgeMs: number) => void;
+  pruneProjectSessions: (projectPath: string, liveIds: string[], minAgeMs: number, scope: string) => void;
   getProjectSessionsByType: (projectPath: string, type: TerminalType) => ProjectSession[];
 }
 
@@ -62,12 +63,13 @@ export const createSessionSlice: StateCreator<
       const existing = state.projectSessions[key] ?? [];
       const idx = existing.findIndex((s) => s.id === session.id);
       if (idx >= 0) {
-        // Upsert: only preserve old name if user explicitly renamed in MADE.
-        // Auto-names from old sessions must NOT carry over to new panes.
+        // A renderer remount may re-register the same id with a blank name.
         const prev = existing[idx];
-        if (prev.isRenamed) return state;
+        if (prev.isRenamed && !session.madeBinding) return state;
         const updated = [...existing];
-        updated[idx] = { ...prev, ...session, name: session.name, isRenamed: false };
+        updated[idx] = prev.isRenamed
+          ? { ...prev, madeBinding: session.madeBinding }
+          : { ...prev, ...session, name: session.name || prev.name, createdAt: prev.createdAt };
         return { projectSessions: { ...state.projectSessions, [key]: updated } };
       }
       return { projectSessions: { ...state.projectSessions, [key]: [...existing, session] } };
@@ -191,7 +193,7 @@ export const createSessionSlice: StateCreator<
    *  - callers must pass a POSITIVE read (a non-empty `liveIds`). An empty list
    *    means "could not look", and pruning on that would wipe the registry.
    */
-  pruneProjectSessions: (projectPath, liveIds, minAgeMs) => {
+  pruneProjectSessions: (projectPath, liveIds, minAgeMs, scope) => {
     if (!liveIds.length) return;
     set((state) => {
       const target = canonicalPath(projectPath);
@@ -202,7 +204,7 @@ export const createSessionSlice: StateCreator<
       const live = new Set(liveIds);
       const cutoff = Date.now() - minAgeMs;
       const kept = existing.filter(
-        (s) => s.type !== "claude" || live.has(s.id) || s.createdAt > cutoff
+        (s) => s.type !== "claude" || !ownsSession(s, scope) || live.has(s.id) || s.createdAt > cutoff
       );
       if (kept.length === existing.length) return state;
       return { projectSessions: { ...state.projectSessions, [key]: kept } };

@@ -74,7 +74,7 @@ export interface TabSlice {
   /** Jira project: switch which ticket's pane pair the canvas shows. */
   setSelectedJiraTicket: (tabId: string, ticket: string | undefined) => void;
   /** Atomically update a pane's sessionResumeId inside set() to avoid read-modify-write races. */
-  updatePaneSessionResumeId: (tabId: string, terminalId: string, sessionResumeId: string | undefined) => void;
+  updatePaneSessionResumeId: (tabId: string, terminalId: string, sessionResumeId: string | undefined, binding?: string) => void;
   togglePinTab: (tabId: string) => void;
   renameTab: (tabId: string, name: string) => void;
   /** Replace the tab's BASE name (`name`), not the user's rename
@@ -267,11 +267,11 @@ export const createTabSlice: StateCreator<TabSlice, [], [], TabSlice> = (
     }));
   },
 
-  updatePaneSessionResumeId: (tabId, terminalId, sessionResumeId) => {
+  updatePaneSessionResumeId: (tabId, terminalId, sessionResumeId, binding) => {
     set((state) => ({
       tabs: state.tabs.map((t) =>
         t.id === tabId && t.layout
-          ? { ...t, layout: setSessionResumeIdInLayout(t.layout, terminalId, sessionResumeId) }
+          ? { ...t, layout: setSessionResumeIdInLayout(t.layout, terminalId, sessionResumeId, binding) }
           : t
       ),
     }));

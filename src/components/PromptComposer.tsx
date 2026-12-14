@@ -1,3 +1,6 @@
+import { loginPrompt } from "../lib/cli-login";
+import { isAiCli } from "../lib/cli-catalog";
+import { requestCliInstall } from "../lib/cli-install-modal";
 import { useRef, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { Terminal } from "@xterm/xterm";
@@ -31,7 +34,8 @@ import { FaAngleRight, FaExpand, FaBug } from "react-icons/fa";
 import { open } from "@tauri-apps/plugin-dialog";
 import { LuImages, LuArrowUp, LuEllipsis, LuLoaderCircle, LuMic, LuPlus, LuWandSparkles } from "react-icons/lu";
 import ComposerMeter from "./ComposerMeter";
-import { contextLine, usageLines, type AccountUsage } from "../lib/composer-usage";
+import { codexFooter } from "../lib/cli-statusline";
+import { contextLine, contextPercentage, usageLines, type AccountUsage } from "../lib/composer-usage";
 import { isImagePath, readImageDataUri } from "../lib/screenshots";
 import { nativeTermFocusKeyboard } from "../lib/native-term-bridge";
 import { useComposerFocus, useComposerScreen } from "../hooks/useComposerScreen";
@@ -234,9 +238,6 @@ export default function PromptComposer({
   const [attachmentError, setAttachmentError] = useState("");
   const contextMode = useAppStore(s => s.composerContextMode);
   const usageMode = useAppStore(s => s.composerUsageMode);
-  // A reused pane may still carry the previous CLI's last context snapshot.
-  const tokens = terminalType === "agy" ? null : contextLine(context, contextMode);
-  const usage = usageLines(terminalType, accountUsage ?? context, usageMode);
   function showTerminal() {
     state.setTerminal(true);
     requestAnimationFrame(() => {
@@ -273,12 +274,50 @@ export default function PromptComposer({
   const [topOffset, setTopOffset] = useState<number>(-9999);
   const [measuredHeight, setCellHeight] = useState(0);
   const cellHeight = nativeCellHeight ?? measuredHeight;
-  const { screen, offset, read } = useComposerScreen(nativeId, xterm, isTabActive, docked, chat, nativeCellHeight, containerRef, composerRef);
+  const { screen, offset, read } = useComposerScreen(nativeId, xterm, isTabActive, docked, chat, nativeCellHeight, containerRef, composerRef, terminalType);
+  const live = docked && state.ready && terminalType === "codex" ? codexFooter(screen.lines) : null;
+  const agy = terminalType === "agy" && state.ready ? state.agyReading : undefined;
+  const tokens = (terminalType === "agy" ? null : contextLine(context, contextMode))
+    ?? contextPercentage(agy?.percentLeft ?? live?.percentLeft ?? accountUsage?.percentLeft, contextMode);
+  const account = terminalType === "agy" ? agy : accountUsage ?? context;
+  const usage = usageLines(terminalType, {
+    rateLimitWeekly: live?.rateLimitWeekly ?? account?.rateLimitWeekly ?? null,
+    rateLimitFiveHour: live?.rateLimitFiveHour ?? account?.rateLimitFiveHour ?? null,
+    rateLimitPool: agy?.rateLimitPool,
+  }, usageMode);
   const nativeInline = nativeId != null && !docked;
-  const waiting = chat && inspectDialog(screen.lines).kind !== "none";
+  const [loginOpen, setLoginOpen] = useState(false);
+  const loginRequested = docked && state.ready && screen.bottom && loginPrompt(terminalType, screen.lines);
+  const signingIn = loginOpen || loginRequested;
+  const authDialog = useRef<AbortController | null>(null);
+  const offered = useRef(false);
+  function openSignIn() {
+    if (!isAiCli(terminalType) || !state.isCurrent() || fullscreenModalOpen()) return;
+    offered.current = true;
+    authDialog.current?.abort();
+    const controller = new AbortController();
+    authDialog.current = controller;
+    setLoginOpen(true);
+    requestCliInstall({ cli: terminalType, backend, serverId, signIn: true,
+      attached: { read, write, current: state.isCurrent, signal: controller.signal,
+        onDismiss: () => setLoginOpen(false) } });
+  }
+  useEffect(() => {
+    if (!loginRequested) { offered.current = false; return; }
+    if (loginOpen) return;
+    if (!isTabActive || !isActive || offered.current) return;
+    const timer = setTimeout(openSignIn, 180);
+    return () => clearTimeout(timer);
+  }, [loginRequested, loginOpen, isTabActive, isActive, state.isCurrent, read]);
+  useEffect(() => {
+    setLoginOpen(false);
+    offered.current = false;
+    return () => { authDialog.current?.abort(); };
+  }, [state.isCurrent]);
+  const waiting = signingIn || (chat && inspectDialog(screen.lines, terminalType).kind !== "none");
   const [hidden, setHidden] = useState(false);
   const hiddenRef = useRef(false);
-  const visible = docked || (nativeInline ? offset != null : !hidden);
+  const visible = !signingIn && (docked || (nativeInline ? offset != null : !hidden));
   useComposerFocus(isActive && isTabActive, visible, nativeId, textareaRef, !suppressAutoFocus && (chat || !docked));
   const resizingUntilRef = useRef(0); // timestamp until which auto-hide is suppressed (resize transition)
   // Silent by default. Enable with `window.__ezyComposerDebug = true` in DevTools
@@ -1729,7 +1768,7 @@ export default function PromptComposer({
       if (!text.trim() || !textareaRef.current?.isConnected) return;
       if (docked || nativeInline) {
         const live = await read().catch(() => null);
-        if (!live || !textareaRef.current?.isConnected || inspectDialog(live.lines).kind !== "none") {
+        if (!live || !textareaRef.current?.isConnected || inspectDialog(live.lines, terminalType).kind !== "none") {
           if (chat) showTerminal();
           return;
         }
@@ -2243,7 +2282,15 @@ export default function PromptComposer({
 
   return (
     <>
-    {docked && <ComposerChat key={sessionId || terminalId} {...{ sessionId, backend, terminalId, terminalType, context, state, workingDir, screen, read, write, sent }}
+    {signingIn && (
+      <div className="mc-chat" style={{ display: "grid", placeItems: "center", padding: 18 }}>
+        <button type="button" onClick={openSignIn}
+          style={{ padding: "10px 18px", background: "#e5e5e5", color: "#171717", borderRadius: 9 }}>
+          Continue sign-in
+        </button>
+      </div>
+    )}
+    {docked && !signingIn && <ComposerChat key={sessionId || terminalId} {...{ sessionId, backend, terminalId, terminalType, context, state, workingDir, screen, read, write, sent }}
       visible={isTabActive && chat} openTerminal={showTerminal} setSent={setSent}
       sentImages={imageSession.current && imageSession.current !== mediaKey ? [] : sentImages} onImageCount={setImageCount} showImages={showImages} setShowImages={setShowImages}/>}
     <div
@@ -2253,7 +2300,7 @@ export default function PromptComposer({
       data-ctx-surface={docked ? "composer-chat" : undefined}
       className={docked ? "mc-dock" : undefined}
       onMouseDownCapture={() => { if (!isActive) onActivate(); }}
-      style={docked ? undefined : {
+      style={signingIn ? { display: "none" } : docked ? undefined : {
         position: "absolute",
         ...positionStyle,
         left: cardLeft,
@@ -2977,7 +3024,7 @@ export default function PromptComposer({
           : docked ? <LuWandSparkles size={15}/> : <FaWandMagicSparkles size={16}/>}
       </button>
       {docked ? <>
-        {usage.length > 0 && <ComposerMeter kind="usage" lines={usage}/>}
+        <ComposerMeter kind="usage" lines={usage}/>
         {chat && imageCount > 0 && <button className="mc-image-count" aria-label="Session images"
           data-tooltip="Session images" onClick={() => setShowImages(true)}>
           <LuImages size={13}/>{imageCount}
@@ -2985,8 +3032,8 @@ export default function PromptComposer({
         {hasExtraTools && <button aria-label="More prompt tools" data-tooltip="More prompt tools"
           aria-expanded={tools} onClick={() => setTools(!tools)}><LuEllipsis size={15}/></button>}
         <div className="mc-send-tools">
-          <ComposerPicker key={terminalType} {...{ sessionId, backend, terminalId, terminalType, context, state }}/>
-          {tokens && <ComposerMeter kind="context" lines={[tokens]}/>}
+          <ComposerPicker key={terminalType} liveModel={agy?.model ?? live?.model} {...{ sessionId, backend, terminalId, terminalType, context, state }}/>
+          <ComposerMeter kind="context" lines={tokens ? [tokens] : []}/>
           <button className="mc-voice" aria-label="Voice typing" data-tooltip="Use Windows voice typing (Win+H)" onClick={() => {
             textareaRef.current?.focus(); setAttachmentError("Press Win+H to dictate into the message field.");
           }}><LuMic size={15}/></button>

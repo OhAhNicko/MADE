@@ -1,3 +1,5 @@
+import { paneSessionScope, sessionInUse } from "./session-dedup";
+import { sessionBinding, ownsSession } from "./session-ownership";
 /**
  * Jira project orchestration — creating the project, and opening a ticket in it.
  *
@@ -35,7 +37,7 @@ import {
 } from "../components/NewJiraTicketModal";
 import { buildJiraPrompt, buildTicketUrl, DEFAULT_JIRA_PROMPT } from "./jira";
 import { jiraCliOfSession, type JiraCli } from "./jira-mcp";
-import { makeJiraVirtualDir } from "./jira-virtual-dir";
+import { makeJiraVirtualDir, cachedHomeDir, jiraFsCwd } from "./jira-virtual-dir";
 import { useJiraNotifyStore } from "../store/jiraNotifyStore";
 
 /** The remembered new-ticket model for a CLI. Claude's is a tier alias; the
@@ -260,20 +262,21 @@ export function openJiraTicket(tabId: string, opts: OpenTicketOptions): void {
   const instance = opts.instance && opts.instance > 1 ? opts.instance : undefined;
   const instKey = jiraInstanceKey(opts.ticket, instance);
   const terminalId = generateTerminalId();
-  const resuming = !!opts.resumeId;
-  const fork = opts.forkFromSessionId
+  const sourceId = opts.resumeId ?? opts.forkFromSessionId;
+  const row = sourceId
+    ? store.projectSessions[tab.workingDir.replace(/\\/g, "/")]?.find(s => s.id === sourceId && s.ticket === opts.ticket)
+    : undefined;
+  const spawnCwd = opts.cwd ?? row?.cwd ?? undefined;
+  const cwd = jiraFsCwd(spawnCwd ?? tab.workingDir, store.projectsDir?.trim() || cachedHomeDir());
+  const scope = paneSessionScope(cli, cwd, tab.backend, tab.serverId);
+  // Notification and pasted-ticket paths can supply ids without a manual
+  // picker choice. Never turn a legacy Jira row into new evidence.
+  const verified = row?.type === cli && ownsSession(row, scope);
+  const resume = verified && opts.resumeId && !sessionInUse(opts.resumeId, terminalId)
+    ? opts.resumeId : undefined;
+  const fork = verified && cli === "claude" && opts.forkFromSessionId
     ? { sourceSessionId: opts.forkFromSessionId, newSessionId: crypto.randomUUID() }
     : undefined;
-  const row = opts.resumeId
-    ? (store.projectSessions[tab.workingDir.replace(/\\/g, "/")] ?? []).find(
-        (s) => s.id === opts.resumeId,
-      )
-    : undefined;
-  // The pane's REAL spawn folder: an explicitly chosen group, else (resumes)
-  // wherever the conversation originally ran — `claude --resume` only finds
-  // the transcript under that folder's slug. Null/absent = tab's workingDir,
-  // which terminalSlice translates for virtual dirs.
-  const spawnCwd = opts.cwd ?? (resuming ? row?.cwd : undefined) ?? undefined;
 
   // Everything the spawn needs must be parked BEFORE the pane is asked for:
   // the spawn reads it, and it can begin as soon as the pane mounts.
@@ -282,8 +285,8 @@ export function openJiraTicket(tabId: string, opts: OpenTicketOptions): void {
   // investigation, and a second copy would just make Claude start over. It also
   // needs no ticket parking, because its session id is already known here.
   // A fork carries the source conversation, so it gets no prompt either.
-  if (!resuming) {
-    if (!opts.noPrompt && !fork) {
+  if (!resume) {
+    if (!opts.noPrompt && !sourceId) {
       setPendingPrompt(
         terminalId,
         buildJiraPrompt(
@@ -345,7 +348,8 @@ export function openJiraTicket(tabId: string, opts: OpenTicketOptions): void {
   }
 
   store.addTerminal(terminalId, cli, spawnCwd ?? tab.workingDir, tab.serverId);
-  const term = buildJiraTermLeaf(instKey, terminalId, opts.resumeId, cli, spawnCwd);
+  const term = buildJiraTermLeaf(instKey, terminalId, resume, cli, spawnCwd);
+  if (resume) term.sessionBinding = sessionBinding(scope, resume);
   const basePair = findJiraPair(tab.layout, opts.ticket);
   if (basePair && tab.layout) {
     // The ticket is already on the canvas — nest this instance's pane next to
@@ -370,9 +374,9 @@ export function openJiraTicket(tabId: string, opts: OpenTicketOptions): void {
 
   // A reopened ticket's session id is already known, so name it now. A fresh
   // one is named by the spawn, which mints the id (see jira-session.ts).
-  if (opts.resumeId) {
+  if (resume) {
     store.registerProjectSession(tab.workingDir, {
-      id: opts.resumeId,
+      id: resume,
       name: parkedTicketName({ ticket: opts.ticket, instance }),
       type: cli,
       createdAt: Date.now(),

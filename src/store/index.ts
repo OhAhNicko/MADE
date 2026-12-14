@@ -1,3 +1,4 @@
+import { liveSessionIds, sanitizeSessions } from "../lib/session-ownership";
 import { migrateAntigravity } from "../lib/migrate-antigravity";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
@@ -83,6 +84,7 @@ export const useAppStore = create<AppStore>()(
         cliFontSizes: state.cliFontSizes,
         cliYolo: state.cliYolo,
         promptComposerV2: state.promptComposerV2,
+        composerModels: state.composerModels,
         composerContextMode: state.composerContextMode,
         composerUsageMode: state.composerUsageMode,
         promptComposerEnabled: state.promptComposerEnabled,
@@ -285,6 +287,12 @@ export const useAppStore = create<AppStore>()(
             : state.tabs.filter((tab) => isSystemTab(tab) || tab.isPinned)
           : current.tabs;
 
+        // Keep old history for manual recovery. Bare ids may be guesses.
+        const restored = new Set<string>();
+        for (const tab of filteredTabs) sanitizeSessions(tab.layout, restored);
+        for (const project of state.recentProjects ?? []) sanitizeSessions(project.lastLayout);
+        for (const config of state.launchConfigs ?? []) sanitizeSessions(config.layout);
+
         // Ensure system tabs always exist (may be missing from old persisted state)
         for (const sysTab of current.tabs.filter(isSystemTab)) {
           if (!filteredTabs.some((t) => t.id === sysTab.id)) {
@@ -345,7 +353,7 @@ export const useAppStore = create<AppStore>()(
         // is the path that's been working for users for months.
         if (state.recentProjects && Array.isArray(state.recentProjects)) {
           state.recentProjects = state.recentProjects.map((p) => {
-            if (p.preferredBackend !== "windows") return p;
+            if (p.preferredBackend !== "windows" || liveSessionIds([{ layout: p.lastLayout }]).size) return p;
             const { preferredBackend, ...rest } = p;
             void preferredBackend;
             return rest;
@@ -414,7 +422,7 @@ export const useAppStore = create<AppStore>()(
           }
         }
         filteredTabs = filteredTabs.map((t) => {
-          if (t.backend !== "windows") return t;
+          if (t.backend !== "windows" || liveSessionIds([t]).size) return t;
           const { backend, ...rest } = t;
           void backend;
           return rest as typeof t;

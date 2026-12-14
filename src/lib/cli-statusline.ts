@@ -73,3 +73,35 @@ export function findStatuslineContext(
   }
   return null;
 }
+
+
+/** Read the footer from this pane's live screen. The CLI can publish
+ * percentages here before a single token event exists on disk. */
+export function codexFooter(lines: string[]) {
+  let end = lines.length;
+  while (end && !lines[end - 1].trim()) end--;
+  const footer = lines.slice(Math.max(0, end - 3), end).map(line => line.trim());
+  let prompt = footer.length - 1;
+  while (prompt >= 0 && !/^[›❯>]/.test(footer[prompt])) prompt--;
+  // Ignore prompt text and transcript prose containing percentage examples.
+  const status = footer.slice(prompt < 0 ? -1 : prompt + 1).join(" ");
+  const parts = status.split(/\s+[·•│]\s+/).map(item => item.trim());
+  const reading = (name: RegExp) => {
+    for (const part of parts) {
+      const match = name.exec(part);
+      if (!match) continue;
+      const n = Number(match[1]);
+      if (n >= 0 && n <= 100) return match[2].toLowerCase() === "left" ? 100 - n : n;
+    }
+    return null;
+  };
+  const ctx = parts.find(part => /^(?:context\s+\d|[\d.]+%\s+context)/i.test(part));
+  const percentLeft = ctx ? parseStatuslineContext(ctx)?.percentLeft : undefined;
+  const rateLimitWeekly = reading(/^weekly\s+([\d.]+)%\s+(left|used)\b/i);
+  const rateLimitFiveHour = reading(/^5h\s+([\d.]+)%\s+(left|used)\b/i);
+  const model = parts.map(part => /^(gpt-[a-z\d.-]+|o\d[a-z\d.-]*)\s*(minimal|low|medium|high|xhigh|max|ultra|persistent)?$/i.exec(part)).find(Boolean);
+  return {
+    percentLeft, rateLimitWeekly, rateLimitFiveHour,
+    model: model ? { id: model[1], effort: model[2] } : undefined,
+  };
+}

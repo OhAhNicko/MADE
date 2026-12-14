@@ -5588,69 +5588,124 @@ for r in rows:
     )
 }
 
-/// Python body: this project's Codex threads as a `SessionIndexEntry[]` JSON
-/// array, newest first, capped at 30 — the same shape `build_sessions_list`
-/// produces for Claude, so the session picker needs no per-CLI branch.
-///
-/// Degrades in tiers rather than failing: rich columns with the user filter,
-/// rich without it, then id + `updated_at` only. An old `state_5.sqlite` has
-/// neither the metadata columns nor any agent threads to hide, so the lean
-/// tier is the honest answer there rather than an empty list.
-fn codex_sessions_index_py(db_expr: &str) -> String {
-    format!(
-        r#"import sqlite3,os,sys,json,time
-db={db_expr}
-if not os.path.exists(db):
-    print('[]'); sys.exit(0)
-c=sqlite3.connect(db)
-path=sys.argv[1]
-F="{filter}"
-RICH="id,COALESCE(title,''),COALESCE(first_user_message,''),COALESCE(updated_at,0),COALESCE(created_at,0),COALESCE(git_branch,'')"
-LEAN="id,'','',COALESCE(updated_at,0),0,''"
-def q(cols,filt,where,args):
-    return c.execute('SELECT '+cols+' FROM threads WHERE '+where+' '+filt+' ORDER BY updated_at DESC LIMIT 30',args).fetchall()
-def rows_for(where,args):
-    for cols,filt in ((RICH,F),(RICH,''),(LEAN,F),(LEAN,'')):
-        try: return q(cols,filt,where,args)
-        except sqlite3.Error: continue
-    return []
-rows=rows_for('lower(cwd)=lower(?)',(path,))
+/// One read-only reader serves the picker, a fresh PTY's title and exact-id
+/// resume checks on every backend. Old Codex schemas may lack one or more
+/// child markers. Keep every available check even if a different one is absent.
+const CODEX_SESSION_LOOKUP: &str = r#"import json, os, re, sqlite3, sys, time
+from pathlib import Path
+mode, project, target = sys.argv[1:4]
+root = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
+db = root / 'state_5.sqlite'
+sessions = root / 'sessions'
+uuid = re.compile(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}', re.I)
+def done(result):
+    print(result)
+    sys.exit(0)
+
+def normalize(path):
+    if not isinstance(path, str) or not path: return ''
+    path = os.path.normcase(os.path.normpath(path))
+    if os.name == 'nt' and path.startswith('\\\\?\\'): path = path[4:]
+    return path
+
+want = normalize(project)
+def same_project(path):
+    path = normalize(path)
+    if not path or not want: return False
+    if path == want: return True
+    # Codex sometimes lowercases a Windows path on WSL. Require filesystem
+    # identity before accepting a case difference on a POSIX host.
+    if path.casefold() == want.casefold():
+        try: return os.path.samefile(path, want)
+        except OSError: pass
+    return False
+
+def user_thread(row):
+    source = row.get('source')
+    if isinstance(source, dict) or 'subagent' in str(source).lower(): return False
+    return (not row.get('archived') and row.get('thread_source') in (None, 'user')
+            and row.get('agent_role') is None and not row.get('parent_thread_id')
+            and not row.get('child') and same_project(row.get('cwd')))
+
 def iso(s):
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(s)) if s else ''
-print(json.dumps([{{
-  "sessionId": r[0], "summary": r[1][:100], "customTitle": "",
-  "firstPrompt": r[2][:100], "messageCount": 0,
-  "created": iso(r[4]), "modified": iso(r[3]),
-  "gitBranch": r[5], "isSidechain": False,
-}} for r in rows]))
-"#,
-        db_expr = db_expr,
-        filter = CODEX_USER_THREAD_FILTER,
+
+def query(c):
+    c.row_factory = sqlite3.Row
+    cols = {r[1] for r in c.execute('PRAGMA table_info(threads)')}
+    fields = ['id','cwd']
+    fields += [name for name in ('archived','thread_source','agent_role','source','parent_thread_id',
+        'rollout_path','title','first_user_message','created_at','updated_at','git_branch') if name in cols]
+    if c.execute("SELECT 1 FROM sqlite_master WHERE name='thread_spawn_edges'").fetchone():
+        fields.append('EXISTS(SELECT 1 FROM thread_spawn_edges WHERE child_thread_id=threads.id) AS child')
+    sql = 'SELECT ' + ','.join(fields) + ' FROM threads'
+    if mode == 'exists':
+        row = c.execute(sql + ' WHERE id=?', (target,)).fetchone()
+        if row is not None: done(int(user_thread(dict(row)) and has_rollout(dict(row))))
+        return
+    if target:
+        # A clipped title must resolve uniquely in the entire database before
+        # applying project/CLI filters.
+        if len(target) not in (29, 36) or not uuid.fullmatch(target.ljust(36,'0')): done('[]')
+        rows = c.execute(sql + ' WHERE id GLOB ? LIMIT 2', (target + '*',)).fetchall()
+        if len(rows) != 1 or ('source' in cols and rows[0]['source'] != 'cli'): done('[]')
+    else:
+        c.create_function('same_project', 1, same_project)
+        rows = c.execute(sql + ' WHERE same_project(cwd)' + (' ORDER BY updated_at DESC' if 'updated_at' in cols else ''))
+    entries = []
+    for row in rows:
+        row = dict(row)
+        if not uuid.fullmatch(row['id'] or '') or not user_thread(row) or not has_rollout(row): continue
+        entries.append(dict(sessionId=row['id'], summary=(row.get('title') or '')[:100], customTitle='',
+            firstPrompt=(row.get('first_user_message') or '')[:100], messageCount=0,
+            created=iso(row.get('created_at')), modified=iso(row.get('updated_at')),
+            gitBranch=row.get('git_branch') or '', isSidechain=False))
+    done(json.dumps(entries))
+
+def has_rollout(row):
+    path = row.get('rollout_path')
+    return not path or os.path.isfile(path)
+
+if mode == 'exists' and not uuid.fullmatch(target): done(0)
+looked = False
+if db.is_file():
+    try:
+        with sqlite3.connect(db.resolve().as_uri()+'?mode=ro', uri=True, timeout=0.3) as c:
+            query(c)
+            looked = True
+    except sqlite3.Error:
+        done('[]' if mode == 'index' else '')
+if mode == 'index': done('[]')
+# Pre-SQLite rollouts have no threads row. Require exact identity, project
+# and user metadata in the first record, even if the filename looks right.
+if sessions.is_dir():
+    for path in sessions.rglob('rollout-*-' + target + '.jsonl'):
+        try:
+            with path.open(encoding='utf-8') as f: meta = json.loads(f.readline())
+        except OSError: done('')
+        except ValueError: done(0)
+        payload = meta.get('payload') if isinstance(meta, dict) else None
+        done(int(isinstance(payload, dict) and meta.get('type') == 'session_meta'
+            and payload.get('id') == target and user_thread(payload)))
+    looked = True
+done(0 if looked else '')
+"#;
+
+fn codex_guest_lookup(mode: &str, project: &str, target: &str) -> String {
+    format!(
+        "python3 - {mode} {} {} <<'MADE_CODEX_PY'\n{CODEX_SESSION_LOOKUP}MADE_CODEX_PY\n",
+        shell_escape(project),
+        shell_escape(target),
     )
 }
 
-/// Newest Codex rollout whose `session_meta` names `project_path` as its cwd.
-///
-/// The `__latest__` read — what a pane uses before it has locked a session id —
-/// used to take the newest rollout on the machine, unfiltered. A fresh pane
-/// therefore showed a DIFFERENT project's model, context percentage and session
-/// name for the first few seconds, which is worse than showing nothing.
-fn find_codex_rollout_for_cwd(
-    sessions_dir: &std::path::Path,
-    project_path: &str,
-) -> Option<std::path::PathBuf> {
-    let mut files: Vec<(std::path::PathBuf, std::time::SystemTime)> = Vec::new();
-    walk_jsonl(sessions_dir, &mut files);
-    files.sort_by(|a, b| b.1.cmp(&a.1));
-    for (path, _) in files.iter().take(60) {
-        use std::io::BufRead;
-        let Ok(file) = std::fs::File::open(path) else { continue };
-        let Some(Ok(first)) = std::io::BufReader::new(file).lines().next() else { continue };
-        if rollout_line_has_cwd(&first, project_path) && rollout_line_is_user_thread(&first) {
-            return Some(path.clone());
-        }
+fn codex_local_lookup(mode: &str, project: &str, target: &str, try_python_alias: bool) -> std::io::Result<std::process::Output> {
+    let run = |cmd: &str| Command::new(cmd).args(["-c", CODEX_SESSION_LOOKUP, mode, project, target]).output();
+    let result = run("python3");
+    if try_python_alias && !result.as_ref().is_ok_and(|o| o.status.success()) {
+        return run("python");
     }
-    None
+    result
 }
 
 /// Collect every `*.jsonl` under `dir`, recursively, with its mtime.
@@ -5685,19 +5740,6 @@ fn walk_jsonl(dir: &std::path::Path, out: &mut Vec<(std::path::PathBuf, std::tim
 fn rollout_line_is_user_thread(first_line: &str) -> bool {
     !first_line.contains("\"thread_source\":\"subagent\"")
         && !first_line.contains("\"thread_source\": \"subagent\"")
-}
-
-/// Does this rollout's `session_meta` line name `project_path` as its cwd?
-///
-/// Case-insensitive on purpose. Codex lowercases the cwd it records for some
-/// rollouts — a pane in `/mnt/c/Users/nikla/Documents/projects/CS 16` is filed
-/// under `/mnt/c/users/nikla/documents/projects/cs 16` — so an exact compare
-/// silently misses them. `aa73e00` fixed this for the SQLite queries and left
-/// the file scanners behind.
-fn rollout_line_has_cwd(first_line: &str, project_path: &str) -> bool {
-    let line = first_line.to_ascii_lowercase();
-    let p = project_path.to_ascii_lowercase();
-    line.contains(&format!("\"cwd\":\"{}\"", p)) || line.contains(&format!("\"cwd\": \"{}\"", p))
 }
 
 /// Find the most recent Codex session ID for a given project.
@@ -6001,6 +6043,35 @@ fn claude_usage_field(status: &serde_json::Value, now: u64) -> String {
     ].map(|value| value.map(|v| v.to_string()).unwrap_or_default()).join(":")
 }
 
+// Only the account-level rate limits may come from another pane. Validate
+// the id inside the report as well as the filename before using its context.
+fn claude_status_report(dir: &std::path::Path, stem: &str, session_id: &str) -> serde_json::Value {
+    let read = |name: String| -> Option<serde_json::Value> {
+        let data = std::fs::read_to_string(dir.join(name)).ok()?;
+        serde_json::from_str(data.trim_start_matches('\u{feff}')).ok()
+    };
+    let global = read(format!("{stem}.json")).unwrap_or_default();
+    let mut report = serde_json::json!({});
+    if session_id != "__latest__" && is_uuid_or_latest(session_id) {
+        if let Some(own) = read(format!("{stem}-{session_id}.json")).filter(|v| v["session_id"] == session_id) {
+            report = own;
+        } else if global["session_id"] == session_id {
+            return global;
+        }
+    }
+    if global["rate_limits"].is_object() {
+        report["rate_limits"] = global["rate_limits"].clone();
+    }
+    report
+}
+
+fn claude_measured_input(status: &serde_json::Value) -> Option<u64> {
+    let usage = &status["context_window"]["current_usage"];
+    Some(usage["input_tokens"].as_u64()?
+        .saturating_add(usage["cache_creation_input_tokens"].as_u64().unwrap_or(0))
+        .saturating_add(usage["cache_read_input_tokens"].as_u64().unwrap_or(0)))
+}
+
 fn codex_quota_snapshot(line: &str, now: u64) -> Option<(String, String)> {
     if !line.contains("\"rate_limits\"") || !line.contains("\"used_percent\"") {
         return None;
@@ -6028,19 +6099,77 @@ fn codex_quota_snapshot(line: &str, now: u64) -> Option<(String, String)> {
     recognized.then_some(result)
 }
 
-fn codex_account_usage(dir: &std::path::Path) -> (String, String) {
-    let now = quota_now();
+/// Both native backends use the same file format. An unbound pane can
+/// show account limits, but only its verified rollout can supply token data.
+fn codex_context(home: &str, session_id: &str, project: &str) -> String {
+    let root = std::env::var_os("CODEX_HOME").map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| std::path::Path::new(home).join(".codex"));
+    codex_context_from_root(&root, session_id, project)
+}
+
+fn codex_context_from_root(root: &std::path::Path, session_id: &str, project: &str) -> String {
     let mut files = Vec::new();
-    walk_jsonl(dir, &mut files);
+    walk_jsonl(&root.join("sessions"), &mut files);
     files.sort_by_key(|(_, time)| std::cmp::Reverse(*time));
-    for (path, _) in files.iter().take(15) {
-        if let Ok(data) = std::fs::read_to_string(path) {
-            if let Some(snapshot) = data.lines().rev().find_map(|line| codex_quota_snapshot(line, now)) {
-                return snapshot;
-            }
+    let now = quota_now();
+    let mut quota = None;
+    let mut context = None;
+    let suffix = format!("-{session_id}.jsonl");
+    let bound = is_uuid_stem(session_id) && !project.is_empty();
+    for (i, (path, _)) in files.iter().enumerate() {
+        let need_usage = quota.is_none() && i < 15;
+        if !need_usage && (!bound || context.is_some()) { break; }
+        let own = bound && path.file_name().and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("rollout-") && n.ends_with(&suffix));
+        if !own && !need_usage { continue; }
+        let Ok(data) = std::fs::read_to_string(path) else { continue };
+        if need_usage {
+            quota = data.lines().rev().find_map(|line| codex_quota_snapshot(line, now));
+        }
+        if own && data.lines().next().is_some_and(|line| codex_rollout_matches(line, session_id, project)) {
+            context = codex_turn_context(&data);
         }
     }
-    Default::default()
+
+    let (short, week) = quota.unwrap_or_default();
+    let Some((used, window, model, effort, mode)) = context else {
+        return format!("0|0||{short}|{week}|||");
+    };
+    let title: String = rusqlite::Connection::open_with_flags(
+        root.join("state_5.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ).and_then(|db| db.query_row("SELECT title FROM threads WHERE id=?1", [session_id], |row| row.get(0)))
+        .unwrap_or_default();
+    format!("{used}|{window}|{model}|{short}|{week}|{effort}|{mode}|{title}")
+}
+
+/// A token_count follows its turn_context in the log. Scan independently
+/// so encountering usage first cannot hide the model on Windows or macOS.
+fn codex_turn_context(data: &str) -> Option<(u64, u64, String, String, String)> {
+    let mut tokens = None;
+    let mut turn = None;
+    for line in data.lines().rev() {
+        if !line.contains("\"model_context_window\"") && !line.contains("\"turn_context\"") { continue; }
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        let payload = &event["payload"];
+        if tokens.is_none() && event["type"] == "event_msg" && payload["type"] == "token_count" {
+            let info = &payload["info"];
+            if let Some(window) = info["model_context_window"].as_u64().filter(|n| *n > 0) {
+                tokens = Some((info["last_token_usage"]["total_tokens"].as_u64().unwrap_or(0), window));
+            }
+        }
+        if turn.is_none() && event["type"] == "turn_context" {
+            turn = Some((
+                payload["model"].as_str().unwrap_or_default().to_owned(),
+                payload["effort"].as_str().unwrap_or_default().to_owned(),
+                payload["collaboration_mode"]["mode"].as_str().unwrap_or_default().to_owned(),
+            ));
+        }
+        if turn.is_some() && tokens.is_some() { break; }
+    }
+    let (used, window) = tokens?;
+    let (model, effort, mode) = turn.unwrap_or_default();
+    Some((used, window, model, effort, mode))
 }
 
 #[cfg(test)]
@@ -6060,6 +6189,85 @@ mod quota_tests {
         assert_eq!(codex_quota_snapshot(&both, 100), Some(("0.00".into(), "13.60".into())));
         assert_eq!(codex_quota_snapshot(&both, 120), Some(("".into(), "13.60".into())));
         assert_eq!(codex_quota_snapshot(&event(serde_json::json!({"limit_id":"other","primary":short})), 100), None);
+    }
+
+    #[test]
+    fn codex_usage_survives_without_a_bound_rollout_or_token_data() {
+        let root = std::env::temp_dir().join(format!("made-context-{}", uuid::Uuid::new_v4()));
+        let sessions = root.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let id = "12345678-9abc-4def-8123-456789abcdef";
+        let other = "12345678-9abc-4def-8123-456789abcdee";
+        let path = sessions.join(format!("rollout-first-{id}.jsonl"));
+        let external = sessions.join(format!("rollout-other-{other}.jsonl"));
+        let meta = |sid: &str| serde_json::json!({
+            "type":"session_meta","payload":{"id":sid,"source":"cli","cwd":"/repo"}
+        });
+        let event = serde_json::json!({"type":"event_msg","payload":{
+            "type":"token_count","info":{"model_context_window":250000,"last_token_usage":{"total_tokens":9100}},
+            "rate_limits":{"primary":{"used_percent":13.6,"window_minutes":10080}}
+        }});
+        std::fs::write(&external, format!("{}\n{event}\n", meta(other))).unwrap();
+        let usage = "0|0|||13.60|||";
+        assert_eq!(codex_context_from_root(&root, "__latest__", "/repo"), usage);
+        assert_eq!(codex_context_from_root(&root, id, "/repo"), usage);
+        let turn = serde_json::json!({"type":"turn_context","payload":{
+            "model":"fixture","effort":"high","collaboration_mode":{"mode":"plan"}
+        }});
+        std::fs::write(&path, format!("{}\n{turn}\n", meta(id))).unwrap();
+        assert_eq!(codex_context_from_root(&root, id, "/repo"), usage);
+        std::fs::write(&path, format!("{}\n{turn}\n{event}\n", meta(id))).unwrap();
+        assert_eq!(codex_context_from_root(&root, id, "/different"), usage);
+        assert_eq!(codex_context_from_root(&root, id, "/repo"), "9100|250000|fixture||13.60|high|plan|");
+        std::fs::remove_file(&external).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&sessions).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
+    fn codex_turn_and_usage_are_read_independently() {
+        let rows = concat!(
+            "{\"type\":\"turn_context\",\"payload\":{\"model\":\"old\",\"effort\":\"low\"}}\n",
+            "{\"type\":\"turn_context\",\"payload\":{\"model\":\"current\",\"effort\":\"medium\"}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"model_context_window\":45000,\"last_token_usage\":{\"total_tokens\":200}}}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":null}}\n",
+        );
+        assert_eq!(codex_turn_context(rows), Some((200, 45000, "current".into(), "medium".into(), "".into())));
+    }
+
+
+    #[test]
+    fn claude_status_only_reads_session_values_from_matching_reports() {
+        let root = std::env::temp_dir().join(format!("made-claude-context-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let id = "12345678-9abc-4def-8123-456789abcdef";
+        let other = "12345678-9abc-4def-8123-456789abcdee";
+        let global = root.join("claude-statusline.json");
+        let own = root.join(format!("claude-statusline-{id}.json"));
+        let foreign = serde_json::json!({"session_id":other,"context_window":{"context_window_size":200000,
+            "used_percentage":42},"model":{"display_name":"other"},"rate_limits":{"seven_day":{"used_percentage":0}}});
+        std::fs::write(&global, foreign.to_string()).unwrap();
+        std::fs::write(&own, foreign.to_string()).unwrap();
+        let read = |sid: &str| local_session_context(
+            "claude".into(), sid.into(), String::new(), root.to_string_lossy().to_string(), &root, "claude-statusline",
+        ).unwrap();
+        assert_eq!(read("__latest__"), "0|0||::0");
+        assert_eq!(read(id), "0|0||::0");
+        let report = serde_json::json!({"session_id":id,"model":{"display_name":"sonnet"},
+            "context_window":{"used_percentage":0}});
+        std::fs::write(&own, report.to_string()).unwrap();
+        assert_eq!(read(id), "0|0|sonnet|0::0|||");
+        std::fs::remove_file(&own).unwrap();
+        let report = serde_json::json!({"session_id":id,"model":{"display_name":"sonnet"},
+            "context_window":{"used_percentage":8,"context_window_size":200000,"current_usage":{
+                "input_tokens":8500,"cache_creation_input_tokens":5000,"cache_read_input_tokens":2000,"output_tokens":1200}},
+            "rate_limits":{"five_hour":{"used_percentage":3.5}}});
+        std::fs::write(&global, report.to_string()).unwrap();
+        assert_eq!(read(id), "15500|200000|sonnet|8:3.5:|||");
+        assert_eq!(read(other), "0|0||:3.5:");
+        std::fs::remove_file(&global).unwrap();
+        std::fs::remove_dir(&root).unwrap();
     }
 
     #[test]
@@ -6085,38 +6293,49 @@ async fn read_session_context_windows(
         return Ok(String::new());
     }
     let home = std::env::var("USERPROFILE").map_err(|_| "USERPROFILE not set".to_string())?;
-    let is_latest = session_id == "__latest__";
+    let status_dir = std::path::Path::new(&home).join(".made");
+    local_session_context(terminal_type, session_id, project_path, home, &status_dir, "claude-statusline")
+}
 
+fn local_session_context(
+    terminal_type: String,
+    session_id: String,
+    project_path: String,
+    home: String,
+    status_dir: &std::path::Path,
+    stem: &str,
+) -> Result<String, String> {
+    if !is_uuid_or_latest(&session_id) {
+        return Ok(String::new());
+    }
     match terminal_type.as_str() {
         "claude" => {
-            // Read statusline JSON if available
-            let sl_path = std::path::Path::new(&home).join(".made").join("claude-statusline.json");
-            let mut sl_window: Option<u64> = None;
-            let mut sl_model: Option<String> = None;
-            let mut used_pct_str = String::new();
-            let mut sl_cost: Option<f64> = None;
-            let mut sl_duration: Option<u64> = None;
-            let mut sl_version: Option<String> = None;
-            let mut sl_session_id: Option<String> = None;
-            if let Ok(content) = std::fs::read_to_string(&sl_path) {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
-                    sl_window = v.pointer("/context_window/context_window_size").and_then(|v| v.as_u64());
-                    sl_model = v.pointer("/model/display_name").and_then(|v| v.as_str()).map(|s| s.to_string());
-                    used_pct_str = claude_usage_field(&v, quota_now());
-                    sl_cost = v.pointer("/cost/total_cost_usd").and_then(|v| v.as_f64());
-                    sl_duration = v.pointer("/cost/total_duration_ms").and_then(|v| v.as_u64());
-                    sl_version = v.pointer("/version").and_then(|v| v.as_str()).map(|s| s.to_string());
-                    sl_session_id = v.pointer("/session_id").and_then(|v| v.as_str()).map(|s| s.to_string());
-                    // Cache per-session cost from statusline
-                    if let (Some(ref sid), Some(cost)) = (&sl_session_id, sl_cost) {
-                        let cache_path = std::env::temp_dir().join(format!("made-claude-cost-{}.txt", sid));
-                        let dur_str = sl_duration.map(|d| d.to_string()).unwrap_or_default();
-                        let _ = std::fs::write(&cache_path, format!("{:.6}|{}", cost, dur_str));
-                    }
-                }
+            let report = claude_status_report(status_dir, stem, &session_id);
+            let sl_window = report["context_window"]["context_window_size"].as_u64().unwrap_or(0);
+            let sl_input = claude_measured_input(&report);
+            let sl_model = report["model"]["display_name"].as_str().unwrap_or_default();
+            let used_pct_str = claude_usage_field(&report, quota_now());
+            let sl_cost = report["cost"]["total_cost_usd"].as_f64();
+            let sl_duration = report["cost"]["total_duration_ms"].as_u64();
+            let ver_str = report["version"].as_str().unwrap_or_default();
+            let sl_session_id = report["session_id"].as_str().map(str::to_owned);
+            if let Some(cost) = sl_cost {
+                let cache = std::env::temp_dir().join(format!("made-claude-cost-{session_id}.txt"));
+                let duration = sl_duration.map(|d| d.to_string()).unwrap_or_default();
+                let _ = std::fs::write(cache, format!("{cost:.6}|{duration}"));
             }
-
-            let ver_str = sl_version.unwrap_or_default();
+            // An account reading can arrive before Claude writes a transcript.
+            let status_only = || {
+                if !report["context_window"]["used_percentage"].is_number() && sl_input.is_none() {
+                    return if used_pct_str == "::" { String::new() } else { format!("0|0||{used_pct_str}") };
+                }
+                let cost = sl_cost.map(|c| format!("{c:.6}")).unwrap_or_default();
+                let duration = sl_duration.map(|d| d.to_string()).unwrap_or_default();
+                format!("{}|{sl_window}|{sl_model}|{used_pct_str}|{cost}|{duration}|{ver_str}", sl_input.unwrap_or(0))
+            };
+            if session_id == "__latest__" {
+                return Ok(status_only());
+            }
 
             // Read effortLevel from ~/.claude/settings.json
             let effort_level: String = {
@@ -6126,14 +6345,6 @@ async fn read_session_context_windows(
                     .and_then(|v| v.get("effortLevel").and_then(|v| v.as_str()).map(|s| s.to_string()))
                     .unwrap_or_default()
             };
-
-            if is_latest {
-                // 0|window|model|used_pct|||version|||||effort
-                if let Some(w) = sl_window {
-                    return Ok(format!("0|{}|{}|{}|||{}|||||{}", w, sl_model.as_deref().unwrap_or(""), used_pct_str, ver_str, effort_level));
-                }
-                return Ok(String::new());
-            }
 
             // Find session file
             let claude_dir = std::path::Path::new(&home).join(".claude").join("projects");
@@ -6153,12 +6364,13 @@ async fn read_session_context_windows(
 
             let f = match session_file {
                 Some(f) => f,
-                None => return Ok(String::new()),
+                None => return Ok(status_only()),
             };
 
-            // Read last usage line + extract service_tier/speed
-            let content = std::fs::read_to_string(&f).map_err(|e| e.to_string())?;
+            // Keep a valid status report if the transcript is still being written.
+            let Ok(content) = std::fs::read_to_string(&f) else { return Ok(status_only()) };
             let mut total: u64 = 0;
+            let mut model_str = sl_model.to_owned();
             let mut service_tier = String::new();
             let mut speed = String::new();
             for line in content.lines().rev() {
@@ -6168,8 +6380,10 @@ async fn read_session_context_windows(
                             let input = usage.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                             let cache_create = usage.get("cache_creation_input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                             let cache_read = usage.get("cache_read_input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let output = usage.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                            total = input + cache_create + cache_read + output;
+                            total = input + cache_create + cache_read;
+                            if model_str.is_empty() {
+                                model_str = v["message"]["model"].as_str().unwrap_or_default().to_owned();
+                            }
                             if let Some(st) = usage.get("service_tier").and_then(|v| v.as_str()) {
                                 service_tier = st.to_string();
                             }
@@ -6266,118 +6480,15 @@ async fn read_session_context_windows(
             let dur_str = sess_duration.map(|d| d.to_string()).unwrap_or_default();
             let proj_str = proj_cost.map(|c| format!("{:.6}", c)).unwrap_or_default();
 
-            if total == 0 {
-                if let Some(w) = sl_window {
-                    // 0|window|model|used_pct|cost|dur|version|||compact|proj|effort|custom_title
-                    return Ok(format!("0|{}|{}|{}|{}|{}|{}|||{}|{}|{}|{}", w, sl_model.as_deref().unwrap_or(""), used_pct_str, cost_str, dur_str, ver_str, compact_count, proj_str, effort_level, custom_title));
-                }
-                return Ok(String::new());
+            let total = sl_input.unwrap_or(total);
+            if total == 0 && !report["context_window"]["used_percentage"].is_number() {
+                return Ok(status_only());
             }
-
-            let window = sl_window.unwrap_or(200000);
-            let model_str = sl_model.unwrap_or_default();
+            let window = sl_window;
             // total|window|model|used_pct|cost|dur|version|tier|speed|compact|proj|effort|custom_title
             Ok(format!("{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}", total, window, model_str, used_pct_str, cost_str, dur_str, ver_str, service_tier, speed, compact_count, proj_str, effort_level, custom_title))
         },
-        "codex" => {
-            let sessions_dir = std::path::Path::new(&home).join(".codex").join("sessions");
-            if !sessions_dir.exists() {
-                return Ok(String::new());
-            }
-
-            // Find session file
-            let target_file: Option<std::path::PathBuf>;
-            if is_latest {
-                // Scoped to THIS project — see find_codex_rollout_for_cwd.
-                target_file = find_codex_rollout_for_cwd(&sessions_dir, &project_path);
-            } else {
-                // Search for file containing the session UUID
-                fn walk2(dir: &std::path::Path, uuid: &str) -> Option<std::path::PathBuf> {
-                    if let Ok(entries) = std::fs::read_dir(dir) {
-                        for entry in entries.filter_map(|e| e.ok()) {
-                            let path = entry.path();
-                            if path.is_dir() {
-                                if let Some(found) = walk2(&path, uuid) { return Some(found); }
-                            } else if path.file_name().map_or(false, |n| n.to_string_lossy().contains(uuid)) {
-                                return Some(path);
-                            }
-                        }
-                    }
-                    None
-                }
-                target_file = walk2(&sessions_dir, &session_id);
-            }
-
-            let f = match target_file {
-                Some(f) => f,
-                None => return Ok(String::new()),
-            };
-
-            let content = std::fs::read_to_string(&f).map_err(|e| e.to_string())?;
-            let mut used: Option<u64> = None;
-            let mut window: Option<u64> = None;
-            let mut model: String = String::new();
-            let mut effort: String = String::new();
-            let mut collab_mode: String = String::new();
-
-            for line in content.lines().rev() {
-                if window.is_some() && (used.is_some() || is_latest) { break; }
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                    if window.is_none() {
-                        if let Some(w) = v.pointer("/payload/info/model_context_window").and_then(|v| v.as_u64()) {
-                            if w > 0 { window = Some(w); }
-                        }
-                        if used.is_none() && !is_latest {
-                            if let Some(u) = v.pointer("/payload/info/last_token_usage/total_tokens").and_then(|v| v.as_u64()) {
-                                if u > 0 { used = Some(u); }
-                            }
-                        }
-                    }
-                    if model.is_empty() {
-                        if let Some(m) = v.pointer("/payload/model").and_then(|v| v.as_str()) {
-                            model = m.to_string();
-                        }
-                    }
-                    if effort.is_empty() {
-                        if let Some(e) = v.pointer("/payload/effort").and_then(|v| v.as_str()) {
-                            effort = e.to_string();
-                        }
-                    }
-                    if collab_mode.is_empty() {
-                        if let Some(cm) = v.pointer("/payload/collaboration_mode/mode").and_then(|v| v.as_str()) {
-                            collab_mode = cm.to_string();
-                        }
-                    }
-                }
-            }
-
-            if is_latest { used = None; }
-            let used_val = used.unwrap_or(0);
-            let window_val = match window {
-                Some(w) => w,
-                None => return Ok(String::new()),
-            };
-
-            // Rate limits: account-level — search all sessions (newest first)
-            let (rl5h_str, rlweek_str) = codex_account_usage(&sessions_dir);
-
-            // Read session title from SQLite
-            let mut title = String::new();
-            if !is_latest {
-                let db_path = std::path::Path::new(&home).join(".codex").join("state_5.sqlite");
-                if db_path.exists() {
-                    let py = format!(
-                        r#"import sqlite3,sys;c=sqlite3.connect(r'{}');r=c.execute('SELECT title FROM threads WHERE id=?',(sys.argv[1],)).fetchone();print(r[0] if r else '')"#,
-                        db_path.display()
-                    );
-                    if let Ok(out) = std::process::Command::new("python3").args(["-c", &py, &session_id]).output() {
-                        title = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    }
-                }
-            }
-
-            Ok(format!("{}|{}|{}|{}|{}|{}|{}|{}", used_val, window_val, model, rl5h_str, rlweek_str, effort, collab_mode, title))
-        },
+        "codex" => Ok(codex_context(&home, &session_id, &project_path)),
         _ => Ok(String::new()),
     }
 }
@@ -6899,9 +7010,7 @@ async fn install_statusline_wrapper(distro: Option<String>) -> Result<String, St
 /// Running the SAME script makes parity structural instead of aspirational.
 ///
 /// None for a terminal type that has no context to read.
-/// `project_path` scopes the `__latest__` reads. Without it, a pane that had
-/// not yet locked a session showed whichever session was touched last ANYWHERE
-/// on the machine — another project's model, context percentage and name.
+/// Codex checks the bound rollout against this project. A fresh pane gets only account limits.
 fn context_script(terminal_type: &str, session_id: &str, project_path: &str) -> Option<String> {
     Some(match terminal_type {
         "claude" => format!(
@@ -6919,58 +7028,50 @@ if [ -f "$SETTINGS" ]; then
   effort_level=$(jq -r '.effortLevel // empty' "$SETTINGS" 2>/dev/null)
 fi
 
-# Read statusline JSON (if available). Prefer THIS session's own copy: the
-# global file holds whichever session rendered last, so two panes sharing a
-# host would otherwise read each other's model, window and cost.
+# Account limits follow the latest render. All session fields, including
+# model and used percentage, require this pane's exact session id.
 SID='{session_id}'
-SL="/tmp/made-claude-statusline.json"
-if [ "$SID" != "__latest__" ] && [ -f "/tmp/made-claude-statusline-$SID.json" ]; then
-  SL="/tmp/made-claude-statusline-$SID.json"
-fi
-sl_window=""
-sl_model=""
-sl_used_pct=""
-sl_cost=""
-sl_duration=""
-sl_version=""
-sl_session_id=""
-if [ -f "$SL" ]; then
-  sl_window=$(jq -r '.context_window.context_window_size // empty' "$SL" 2>/dev/null)
-  sl_model=$(jq -r '.model.display_name // empty' "$SL" 2>/dev/null)
-  sl_used_pct=$(jq -r '
+SL=/tmp/made-claude-statusline
+status=$(
+  (
+    [ ! -f "$SL.json" ] || jq -c . "$SL.json" 2>/dev/null
+    [ "$SID" = "__latest__" ] || [ ! -f "$SL-$SID.json" ] || jq -c . "$SL-$SID.json" 2>/dev/null
+  ) | jq -sr --arg sid "$SID" '
     def used: if (.resets_at // (now+1)) > now then (.used_percentage // "") else "" end;
-    [.context_window.used_percentage // "", (.rate_limits.five_hour | used),
-     (.rate_limits.seven_day | used)] | join(":")' "$SL" 2>/dev/null)
-  sl_cost=$(jq -r '.cost.total_cost_usd // empty' "$SL" 2>/dev/null)
-  sl_duration=$(jq -r '.cost.total_duration_ms // empty' "$SL" 2>/dev/null)
-  sl_version=$(jq -r '.version // empty' "$SL" 2>/dev/null)
-  sl_session_id=$(jq -r '.session_id // empty' "$SL" 2>/dev/null)
-  # Cache per-session cost from statusline
-  if [ -n "$sl_session_id" ] && [ -n "$sl_cost" ]; then
-    echo "$sl_cost|$sl_duration" > "/tmp/made-claude-cost-$sl_session_id.txt"
+    (map(select($sid != "__latest__" and .session_id == $sid)) | last // {{}}) as $s |
+    (.[0].rate_limits // $s.rate_limits) as $limits |
+    $s.context_window.current_usage as $u |
+    [($s.context_window.context_window_size // 0), ($s.model.display_name // ""),
+     ([$s.context_window.used_percentage // "", ($limits.five_hour | used),
+       ($limits.seven_day | used)] | join(":")),
+     ($s.cost.total_cost_usd // ""), ($s.cost.total_duration_ms // ""), ($s.version // ""),
+     ($s.session_id // ""), (if $u.input_tokens != null then
+        $u.input_tokens + ($u.cache_creation_input_tokens // 0) + ($u.cache_read_input_tokens // 0)
+      else "" end)] | join("|")'
+)
+IFS='|' read -r sl_window sl_model sl_used_pct sl_cost sl_duration sl_version sl_session_id sl_input <<MADE_STATUS
+$status
+MADE_STATUS
+_status_only() {{
+  if [ -n "$sl_input" ] || [ -n "${{sl_used_pct%%:*}}" ]; then
+    echo "${{sl_input:-0}}|$sl_window|$sl_model|$sl_used_pct|$sl_cost|$sl_duration|$sl_version"
+  elif [ -n "$sl_used_pct" ] && [ "$sl_used_pct" != "::" ]; then
+    echo "0|0||$sl_used_pct"
   fi
-fi
+}}
+if [ "$SID" = "__latest__" ]; then _status_only; exit 0; fi
 
-# Read precise token counts from JSONL session file
-SID='{session_id}'
-if [ "$SID" = "__latest__" ]; then
-  # No specific session (new pane) — no per-session cost yet.
-  if [ -n "$sl_window" ]; then
-    echo "0|$sl_window|$sl_model|$sl_used_pct|||$sl_version|||||$effort_level"
-  fi
-  exit 0
-else
-  CACHE="/tmp/made-sessionpath-$SID"
-  if [ -f "$CACHE" ]; then
-    f=$(cat "$CACHE")
-    [ ! -f "$f" ] && rm -f "$CACHE" && f=""
-  fi
-  if [ -z "$f" ]; then
-    f=$(find ~/.claude/projects/ -name "$SID.jsonl" -type f 2>/dev/null | head -1)
-    [ -n "$f" ] && echo "$f" > "$CACHE"
-  fi
+CACHE="/tmp/made-sessionpath-$SID"
+f=""
+if [ -f "$CACHE" ]; then
+  f=$(cat "$CACHE")
+  if [ ! -f "$f" ] || [ "${{f##*/}}" != "$SID.jsonl" ]; then f=""; fi
 fi
-[ -z "$f" ] && exit 0
+if [ -z "$f" ]; then
+  f=$(find ~/.claude/projects/ -name "$SID.jsonl" -type f 2>/dev/null | head -1)
+  [ -n "$f" ] && echo "$f" > "$CACHE"
+fi
+if [ -z "$f" ]; then _status_only; exit 0; fi
 
 # Per-session cost: use statusline if session matches, else cached
 sess_cost=""
@@ -7012,19 +7113,16 @@ if [ -z "$custom_title" ]; then
 fi
 
 line=$(_rev "$f" 2>/dev/null | grep '"message"' | grep '"usage"' | head -1)
-if [ -z "$line" ]; then
-  if [ -n "$sl_window" ]; then
-    echo "0|$sl_window|$sl_model|$sl_used_pct|$sess_cost|$sess_duration|$sl_version|||0|$proj_cost|$effort_level|$custom_title"
-  fi
-  exit 0
+total="$sl_input"
+if [ -z "$total" ] && [ -n "$line" ]; then
+  total=$(echo "$line" | jq '((.message.usage.input_tokens // 0) + (.message.usage.cache_creation_input_tokens // 0) + (.message.usage.cache_read_input_tokens // 0))' 2>/dev/null)
 fi
-total=$(echo "$line" | jq '((.message.usage.input_tokens // 0) + (.message.usage.cache_creation_input_tokens // 0) + (.message.usage.cache_read_input_tokens // 0) + (.message.usage.output_tokens // 0))' 2>/dev/null)
-[ -z "$total" ] || [ "$total" = "null" ] || [ "$total" = "0" ] && exit 0
+if [ -z "$total" ] || [ "$total" = "0" ]; then _status_only; exit 0; fi
 service_tier=$(echo "$line" | jq -r '.message.usage.service_tier // empty' 2>/dev/null)
 speed=$(echo "$line" | jq -r '.message.usage.speed // empty' 2>/dev/null)
-window="${{sl_window:-200000}}"
+window="${{sl_window:-0}}"
 model="${{sl_model:-$(echo "$line" | jq -r '.message.model // empty' 2>/dev/null)}}"
-compact_count=$(grep -c 'compact_boundary' "$f" 2>/dev/null || echo 0)
+compact_count=$(grep -c 'compact_boundary' "$f" 2>/dev/null || true)
 echo "$total|$window|$model|$sl_used_pct|$sess_cost|$sess_duration|$sl_version|$service_tier|$speed|$compact_count|$proj_cost|$effort_level|$custom_title"
 "#,
             session_id = session_id
@@ -7032,87 +7130,20 @@ echo "$total|$window|$model|$sl_used_pct|$sess_cost|$sess_duration|$sl_version|$
         "codex" => format!(
             r#"
 command -v jq >/dev/null 2>&1 || exit 0
-
-# tac is GNU-only; macOS/BSD spells it `tail -r`. These scripts now run on
-# remote hosts too, where either may be the case.
 _rev() {{ tac "$1" 2>/dev/null || tail -r "$1" 2>/dev/null; }}
 SID='{session_id}'
 PROJDIR={project_dir}
-if [ "$SID" = "__latest__" ]; then
-  # No specific session — newest rollout FOR THIS PROJECT. Scoped by the cwd
-  # recorded in each rollout's session_meta first line; taking the newest file
-  # outright showed another project's context in a pane that had just opened.
-  f=""
-  # -i because Codex lowercases the cwd it records for some rollouts, and skip
-  # its own sub-agent rollouts — they carry the pane's cwd too, so an unfiltered
-  # match shows the header a conversation nobody opened.
-  for rf in $(find ~/.codex/sessions/ -name '*.jsonl' -type f 2>/dev/null | xargs ls -1t 2>/dev/null | head -60); do
-    _l=$(head -1 "$rf" 2>/dev/null)
-    printf '%s' "$_l" | grep -qiF "\"cwd\":\"$PROJDIR\"" || continue
-    printf '%s' "$_l" | grep -qF '"thread_source":"subagent"' && continue
-    f="$rf" && break
-  done
-else
-  CACHE="/tmp/made-sessionpath-$SID"
-  if [ -f "$CACHE" ]; then
-    f=$(cat "$CACHE")
-    [ ! -f "$f" ] && rm -f "$CACHE" && f=""
-  fi
-  if [ -z "$f" ]; then
-    f=$(find ~/.codex/sessions/ -name "*$SID*.jsonl" -type f 2>/dev/null | head -1)
-    [ -n "$f" ] && echo "$f" > "$CACHE"
-  fi
-fi
-[ -z "$f" ] && exit 0
+root="$CODEX_HOME"
+[ -n "$root" ] || root="$HOME/.codex"
+sessions="$root/sessions"
 
-# Try current session first for token data
-line=$(_rev "$f" 2>/dev/null | grep '"model_context_window"' | head -1)
-used=""
-window=""
-model=""
-if [ -n "$line" ]; then
-  used=$(echo "$line" | jq '.payload.info.last_token_usage.total_tokens // 0' 2>/dev/null)
-  window=$(echo "$line" | jq '.payload.info.model_context_window // 0' 2>/dev/null)
-  [ "$used" = "null" ] || [ "$used" = "0" ] && used=""
-  [ "$window" = "null" ] || [ "$window" = "0" ] && window=""
-fi
-tc_line=$(_rev "$f" 2>/dev/null | grep -m1 'turn_context')
-model=$(echo "$tc_line" | jq -r '.payload.model // empty' 2>/dev/null)
-effort=$(echo "$tc_line" | jq -r '.payload.effort // empty' 2>/dev/null)
-collab_mode=$(echo "$tc_line" | jq -r '.payload.collaboration_mode.mode // empty' 2>/dev/null)
-
-# __latest__ mode = new pane — never use another session's token count.
-[ "$SID" = "__latest__" ] && used=""
-
-# Fallback: if current session has no window/model, get from recent sessions.
-# NEVER use another session's 'used' — context % is session-specific.
-if [ -z "$window" ]; then
-  for rf in $(find ~/.codex/sessions/ -name '*.jsonl' -type f 2>/dev/null | xargs ls -1t 2>/dev/null | head -10); do
-    [ "$rf" = "$f" ] && continue
-    fb_line=$(_rev "$rf" 2>/dev/null | grep '"model_context_window"' | head -1)
-    [ -z "$fb_line" ] && continue
-    fb_window=$(echo "$fb_line" | jq '.payload.info.model_context_window // 0' 2>/dev/null)
-    [ -z "$fb_window" ] || [ "$fb_window" = "null" ] || [ "$fb_window" = "0" ] && continue
-    window="$fb_window"
-    if [ -z "$model" ]; then
-      fb_tc=$(_rev "$rf" 2>/dev/null | grep -m1 'turn_context')
-      model=$(echo "$fb_tc" | jq -r '.payload.model // empty' 2>/dev/null)
-      [ -z "$effort" ] && effort=$(echo "$fb_tc" | jq -r '.payload.effort // empty' 2>/dev/null)
-      [ -z "$collab_mode" ] && collab_mode=$(echo "$fb_tc" | jq -r '.payload.collaboration_mode.mode // empty' 2>/dev/null)
-    fi
-    break
-  done
-fi
-
-# New session with no token data yet = 0 used (100% remaining)
-[ -z "$used" ] && used=0
-[ -z "$window" ] && exit 0
-
-# Read the newest matching account bucket. A weekly-only account may
-# report that window as primary. Keep both windows from a single snapshot.
+# Account limits are independent of whether the current pane has a turn.
+# Rank only the quota snapshots. Never use recency to select a conversation.
+recent=$(find "$sessions" -type f -name '*.jsonl' -exec ls -1t {{}} + 2>/dev/null | head -15)
 rl_pair=""
-for rf in $(find ~/.codex/sessions/ -name '*.jsonl' -type f 2>/dev/null | xargs ls -1t 2>/dev/null | head -15); do
-  rl_pair=$(_rev "$rf" 2>/dev/null | grep '"rate_limits"' | grep '"used_percent"' | jq -Rr --unbuffered '
+while IFS= read -r rf; do
+  [ -f "$rf" ] || continue
+  rl_pair=$(_rev "$rf" | grep '"rate_limits"' | grep '"used_percent"' | jq -Rr --unbuffered '
     fromjson? | select(.type == "event_msg" and .payload.type == "token_count")
     | .payload.rate_limits | select((.limit_id // "codex") == "codex")
     | [.primary, .secondary] | map(select(.window_minutes | type == "number"))
@@ -7121,15 +7152,38 @@ for rf in $(find ~/.codex/sessions/ -name '*.jsonl' -type f 2>/dev/null | xargs 
       [window(285;315), window(9576;10584)]
     | select(any(. != null)) | map(used) | join("|")' 2>/dev/null | head -n1)
   [ -n "$rl_pair" ] && break
-done
+done <<MADE_CODEX_FILES
+$recent
+MADE_CODEX_FILES
 [ -n "$rl_pair" ] || rl_pair="|"
-# Read session title from SQLite
+_usage_only() {{ printf '0|0||%s|||\n' "$rl_pair"; exit 0; }}
+[ "$SID" = "__latest__" ] && _usage_only
+
+# Only this pane's exact, top-level rollout can supply conversation fields.
+f=$(find "$sessions" -type f -name "rollout-*-$SID.jsonl" -print 2>/dev/null | head -1)
+[ -f "$f" ] || _usage_only
+cwd=$(head -1 "$f" | jq -r --arg sid "$SID" '
+  select(.type == "session_meta") | .payload
+  | select(.id == $sid and (.thread_source // "user") == "user" and
+      .parent_thread_id == null and .agent_role == null and (.archived | not)
+      and (.source | type != "object") and (.source // "" | contains("subagent") | not))
+  | .cwd // empty' 2>/dev/null)
+[ -n "$cwd" ] && {{ [ "$cwd" = "$PROJDIR" ] || [ "$cwd" -ef "$PROJDIR" ]; }} || _usage_only
+tokens=$(_rev "$f" | grep '"model_context_window"' | jq -Rr --unbuffered '
+  fromjson? | select(.type == "event_msg" and .payload.type == "token_count")
+  | .payload.info | select(.model_context_window > 0)
+  | [.last_token_usage.total_tokens // 0, .model_context_window] | join("|")' 2>/dev/null | head -1)
+[ -n "$tokens" ] || _usage_only
+turn=$(_rev "$f" | grep '"turn_context"' | jq -Rr --unbuffered '
+  fromjson? | select(.type == "turn_context") | .payload
+  | [.model // "", .effort // "", .collaboration_mode.mode // ""] | join("|")' 2>/dev/null | head -1)
+model=$(printf '%s' "$turn" | cut -d'|' -f1)
+rest=$(printf '%s' "$turn" | cut -d'|' -f2-)
+[ -n "$rest" ] || rest="|"
+db="$root/state_5.sqlite"
 title=""
-if [ "$SID" != "__latest__" ]; then
-  db="$HOME/.codex/state_5.sqlite"
-  [ -f "$db" ] && title=$(python3 -c "import sqlite3,sys;c=sqlite3.connect(sys.argv[1]);r=c.execute('SELECT title FROM threads WHERE id=?',(sys.argv[2],)).fetchone();print(r[0] if r else '')" "$db" "$SID" 2>/dev/null)
-fi
-echo "$used|$window|$model|$rl_pair|$effort|$collab_mode|$title"
+[ -f "$db" ] && title=$(python3 -c "import sqlite3,sys;from pathlib import Path;c=sqlite3.connect(Path(sys.argv[1]).resolve().as_uri()+'?mode=ro',uri=True);r=c.execute('SELECT title FROM threads WHERE id=?',(sys.argv[2],)).fetchone();print(r[0] if r else '')" "$db" "$SID" 2>/dev/null)
+printf '%s|%s|%s|%s|%s\n' "$tokens" "$model" "$rl_pair" "$rest" "$title"
 "#,
             session_id = session_id,
             project_dir = shell_escape(project_path)
@@ -7145,15 +7199,10 @@ async fn read_session_context(
     project_path: String,
     distro: Option<String>,
 ) -> Result<String, String> {
-    if session_id.is_empty() {
+    if !is_uuid_or_latest(&session_id) {
         return Ok(String::new());
     }
 
-    // Build a bash script that:
-    // 1. Locates the session file (cached after first lookup)
-    // 2. Reads the last usage/token_count entry
-    // 3. Calculates remaining context percentage
-    // ("__latest__" = no specific session yet; the script handles that itself.)
     let script = match context_script(&terminal_type, &session_id, &project_path) {
         Some(s) => s,
         None => return Ok(String::new()),
@@ -7405,299 +7454,7 @@ async fn read_session_context_native(
     }
     let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
 
-    // Delegate to the same logic as Windows, just using $HOME
-    // We reuse the read_session_context_windows logic by setting USERPROFILE temporarily
-    // Actually, let's just inline the same pattern with $HOME
-
-    let is_latest = session_id == "__latest__";
-
-    match terminal_type.as_str() {
-        "claude" => {
-            // Read statusline JSON if available
-            let sl_path = std::path::Path::new(&home).join(".made").join("claude-statusline.json");
-            let mut sl_window: Option<u64> = None;
-            let mut sl_model: Option<String> = None;
-            let mut used_pct_str = String::new();
-            let mut sl_cost: Option<f64> = None;
-            let mut sl_duration: Option<u64> = None;
-            let mut sl_version: Option<String> = None;
-            let mut sl_session_id: Option<String> = None;
-            if let Ok(content) = std::fs::read_to_string(&sl_path) {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
-                    sl_window = v.pointer("/context_window/context_window_size").and_then(|v| v.as_u64());
-                    sl_model = v.pointer("/model/display_name").and_then(|v| v.as_str()).map(|s| s.to_string());
-                    used_pct_str = claude_usage_field(&v, quota_now());
-                    sl_cost = v.pointer("/cost/total_cost_usd").and_then(|v| v.as_f64());
-                    sl_duration = v.pointer("/cost/total_duration_ms").and_then(|v| v.as_u64());
-                    sl_version = v.pointer("/version").and_then(|v| v.as_str()).map(|s| s.to_string());
-                    sl_session_id = v.pointer("/session_id").and_then(|v| v.as_str()).map(|s| s.to_string());
-                    if let (Some(ref sid), Some(cost)) = (&sl_session_id, sl_cost) {
-                        let cache_path = std::env::temp_dir().join(format!("made-claude-cost-{}.txt", sid));
-                        let dur_str = sl_duration.map(|d| d.to_string()).unwrap_or_default();
-                        let _ = std::fs::write(&cache_path, format!("{:.6}|{}", cost, dur_str));
-                    }
-                }
-            }
-
-            let ver_str = sl_version.unwrap_or_default();
-
-            // Read effortLevel from ~/.claude/settings.json
-            let effort_level: String = {
-                let settings_path = std::path::Path::new(&home).join(".claude").join("settings.json");
-                std::fs::read_to_string(&settings_path).ok()
-                    .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
-                    .and_then(|v| v.get("effortLevel").and_then(|v| v.as_str()).map(|s| s.to_string()))
-                    .unwrap_or_default()
-            };
-
-            if is_latest {
-                if let Some(w) = sl_window {
-                    return Ok(format!("0|{}|{}|{}|||{}|||||{}", w, sl_model.as_deref().unwrap_or(""), used_pct_str, ver_str, effort_level));
-                }
-                return Ok(String::new());
-            }
-
-            // Find session file
-            let claude_dir = std::path::Path::new(&home).join(".claude").join("projects");
-            let mut session_file: Option<std::path::PathBuf> = None;
-            if claude_dir.exists() {
-                if let Ok(projects) = std::fs::read_dir(&claude_dir) {
-                    for proj in projects.filter_map(|e| e.ok()) {
-                        let candidate = proj.path().join(format!("{}.jsonl", session_id));
-                        if candidate.exists() {
-                            session_file = Some(candidate);
-                            break;
-                        }
-                    }
-                }
-            }
-
-            let f = match session_file {
-                Some(f) => f,
-                None => return Ok(String::new()),
-            };
-
-            // Read last usage line + extract service_tier/speed
-            let content = std::fs::read_to_string(&f).map_err(|e| e.to_string())?;
-            let mut total: u64 = 0;
-            let mut service_tier = String::new();
-            let mut speed = String::new();
-            for line in content.lines().rev() {
-                if line.contains("\"message\"") && line.contains("\"usage\"") {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                        if let Some(usage) = v.pointer("/message/usage") {
-                            let input = usage.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let cache_create = usage.get("cache_creation_input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let cache_read = usage.get("cache_read_input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let output = usage.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                            total = input + cache_create + cache_read + output;
-                            if let Some(st) = usage.get("service_tier").and_then(|v| v.as_str()) {
-                                service_tier = st.to_string();
-                            }
-                            if let Some(sp) = usage.get("speed").and_then(|v| v.as_str()) {
-                                speed = sp.to_string();
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-
-            // Count context compactions + extract custom title
-            let compact_count = content.lines().filter(|l| l.contains("compact_boundary")).count();
-            let mut custom_title = String::new();
-            for line in content.lines().rev() {
-                if line.contains("\"custom-title\"") {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                        if let Some(t) = v.get("customTitle").and_then(|v| v.as_str()) {
-                            custom_title = t.to_string();
-                            break;
-                        }
-                    }
-                }
-            }
-            // Fallback: read session name from ~/.claude/sessions/*.json (Claude CLI v2.1+)
-            if custom_title.is_empty() {
-                let sessions_dir = std::path::Path::new(&home).join(".claude").join("sessions");
-                if sessions_dir.is_dir() {
-                    if let Ok(entries) = std::fs::read_dir(&sessions_dir) {
-                        for entry in entries.filter_map(|e| e.ok()) {
-                            let path = entry.path();
-                            if path.extension().map_or(false, |ext| ext == "json") {
-                                if let Ok(data) = std::fs::read_to_string(&path) {
-                                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&data) {
-                                        if v.get("sessionId").and_then(|v| v.as_str()) == Some(&session_id) {
-                                            if let Some(n) = v.get("name").and_then(|v| v.as_str()) {
-                                                if !n.is_empty() {
-                                                    custom_title = n.to_string();
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            let (sess_cost, sess_duration): (Option<f64>, Option<u64>) =
-                if sl_session_id.as_deref() == Some(&session_id) {
-                    (sl_cost, sl_duration)
-                } else {
-                    let cache_path = std::env::temp_dir().join(format!("made-claude-cost-{}.txt", session_id));
-                    if let Ok(cached) = std::fs::read_to_string(&cache_path) {
-                        let parts: Vec<&str> = cached.trim().split('|').collect();
-                        let c = parts.first().and_then(|s| s.parse::<f64>().ok());
-                        let d = parts.get(1).and_then(|s| s.parse::<u64>().ok());
-                        (c, d)
-                    } else {
-                        (None, None)
-                    }
-                };
-
-            let proj_cost: Option<f64> = {
-                let proj_dir = f.parent();
-                if let Some(dir) = proj_dir {
-                    let mut total_cost: f64 = 0.0;
-                    let mut found_any = false;
-                    if let Ok(entries) = std::fs::read_dir(dir) {
-                        for entry in entries.filter_map(|e| e.ok()) {
-                            let path = entry.path();
-                            if path.extension().map_or(true, |ext| ext != "jsonl") { continue; }
-                            let sid = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                            let sc = if sl_session_id.as_deref() == Some(&sid) {
-                                sl_cost
-                            } else {
-                                let cp = std::env::temp_dir().join(format!("made-claude-cost-{}.txt", sid));
-                                std::fs::read_to_string(&cp).ok()
-                                    .and_then(|c| c.trim().split('|').next().and_then(|s| s.parse::<f64>().ok()))
-                            };
-                            if let Some(c) = sc { total_cost += c; found_any = true; }
-                        }
-                    }
-                    if found_any { Some(total_cost) } else { None }
-                } else { None }
-            };
-
-            let cost_str = sess_cost.map(|c| format!("{:.6}", c)).unwrap_or_default();
-            let dur_str = sess_duration.map(|d| d.to_string()).unwrap_or_default();
-            let proj_str = proj_cost.map(|c| format!("{:.6}", c)).unwrap_or_default();
-
-            if total == 0 {
-                if let Some(w) = sl_window {
-                    // 0|window|model|used_pct|cost|dur|version|||compact|proj|effort|custom_title
-                    return Ok(format!("0|{}|{}|{}|{}|{}|{}|||{}|{}|{}|{}", w, sl_model.as_deref().unwrap_or(""), used_pct_str, cost_str, dur_str, ver_str, compact_count, proj_str, effort_level, custom_title));
-                }
-                return Ok(String::new());
-            }
-
-            let window = sl_window.unwrap_or(200000);
-            let model_str = sl_model.unwrap_or_default();
-            // total|window|model|used_pct|cost|dur|version|tier|speed|compact|proj|effort|custom_title
-            Ok(format!("{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}", total, window, model_str, used_pct_str, cost_str, dur_str, ver_str, service_tier, speed, compact_count, proj_str, effort_level, custom_title))
-        },
-        "codex" => {
-            let sessions_dir = std::path::Path::new(&home).join(".codex").join("sessions");
-            if !sessions_dir.exists() {
-                return Ok(String::new());
-            }
-
-            let target_file: Option<std::path::PathBuf>;
-            if is_latest {
-                // Scoped to THIS project. Taking the newest rollout on the
-                // machine meant a pane that had not yet locked a session showed
-                // another project's model, context percentage and session name.
-                target_file = find_codex_rollout_for_cwd(&sessions_dir, &project_path);
-            } else {
-                fn walk_n2(dir: &std::path::Path, uuid: &str) -> Option<std::path::PathBuf> {
-                    if let Ok(entries) = std::fs::read_dir(dir) {
-                        for entry in entries.filter_map(|e| e.ok()) {
-                            let path = entry.path();
-                            if path.is_dir() {
-                                if let Some(found) = walk_n2(&path, uuid) { return Some(found); }
-                            } else if path.file_name().map_or(false, |n| n.to_string_lossy().contains(uuid)) {
-                                return Some(path);
-                            }
-                        }
-                    }
-                    None
-                }
-                target_file = walk_n2(&sessions_dir, &session_id);
-            }
-
-            let f = match target_file {
-                Some(f) => f,
-                None => return Ok(String::new()),
-            };
-
-            let content = std::fs::read_to_string(&f).map_err(|e| e.to_string())?;
-            let mut used: Option<u64> = None;
-            let mut window: Option<u64> = None;
-            let mut model = String::new();
-            let mut effort = String::new();
-            let mut collab_mode = String::new();
-
-            for line in content.lines().rev() {
-                if window.is_some() && (used.is_some() || is_latest) { break; }
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                    if window.is_none() {
-                        if let Some(w) = v.pointer("/payload/info/model_context_window").and_then(|v| v.as_u64()) {
-                            if w > 0 { window = Some(w); }
-                        }
-                        if used.is_none() && !is_latest {
-                            if let Some(u) = v.pointer("/payload/info/last_token_usage/total_tokens").and_then(|v| v.as_u64()) {
-                                if u > 0 { used = Some(u); }
-                            }
-                        }
-                    }
-                    if model.is_empty() {
-                        if let Some(m) = v.pointer("/payload/model").and_then(|v| v.as_str()) {
-                            model = m.to_string();
-                        }
-                    }
-                    if effort.is_empty() {
-                        if let Some(e) = v.pointer("/payload/effort").and_then(|v| v.as_str()) {
-                            effort = e.to_string();
-                        }
-                    }
-                    if collab_mode.is_empty() {
-                        if let Some(cm) = v.pointer("/payload/collaboration_mode/mode").and_then(|v| v.as_str()) {
-                            collab_mode = cm.to_string();
-                        }
-                    }
-                }
-            }
-
-            if is_latest { used = None; }
-            let used_val = used.unwrap_or(0);
-            let window_val = match window {
-                Some(w) => w,
-                None => return Ok(String::new()),
-            };
-
-            let (rl5h_str, rlweek_str) = codex_account_usage(&sessions_dir);
-
-            // Read session title from SQLite
-            let mut title = String::new();
-            if !is_latest {
-                let db_path = std::path::Path::new(&home).join(".codex").join("state_5.sqlite");
-                if db_path.exists() {
-                    let py = format!(
-                        r#"import sqlite3,sys;c=sqlite3.connect(r'{}');r=c.execute('SELECT title FROM threads WHERE id=?',(sys.argv[1],)).fetchone();print(r[0] if r else '')"#,
-                        db_path.display()
-                    );
-                    if let Ok(out) = std::process::Command::new("python3").args(["-c", &py, &session_id]).output() {
-                        title = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    }
-                }
-            }
-
-            Ok(format!("{}|{}|{}|{}|{}|{}|{}|{}", used_val, window_val, model, rl5h_str, rlweek_str, effort, collab_mode, title))
-        },
-        _ => Ok(String::new()),
-    }
+    local_session_context(terminal_type, session_id, project_path, home, std::path::Path::new("/tmp"), "made-claude-statusline")
 }
 
 /// Shared helper: find a project's sessions directory with case-insensitive fallback.
@@ -7765,10 +7522,7 @@ fn is_uuid_stem(s: &str) -> bool {
 /// EVERY session id this project has a transcript for — uncapped, no file
 /// reads, just the directory listing.
 ///
-/// Separate from build_sessions_list because that one truncates to the 30 most
-/// recent for display. Using a truncated list to decide what is dead would
-/// delete real sessions from the registry: this machine has a project with 59
-/// transcripts, so 29 live sessions would have looked absent.
+/// The pruning pass needs only file names, including entries without titles.
 fn list_session_ids(dir: &std::path::Path) -> Vec<String> {
     let read_dir = match std::fs::read_dir(dir) {
         Ok(r) => r,
@@ -7877,17 +7631,13 @@ fn build_sessions_list(dir: &std::path::Path) -> Result<String, String> {
     }
 
     rows.sort_by(|a, b| b.0.cmp(&a.0));
-    rows.truncate(30);
     let items: Vec<serde_json::Value> = rows.into_iter().map(|(_, v)| v).collect();
     serde_json::to_string(&items).map_err(|e| e.to_string())
 }
 
 /// Parse a `sessions-index.json` payload already loaded into memory.
 ///
-/// SSH-only. Local backends use build_sessions_list, which enumerates the
-/// transcripts themselves; over SSH we cannot cheaply stat a directory and read
-/// each file's first prompt, so remote projects still depend on the index and
-/// will list nothing when the remote Claude no longer writes one.
+/// SSH-only. The remote helper supplies the entries from its project directory.
 fn parse_sessions_index_from_content(content: &str) -> Result<String, String> {
     if content.trim().is_empty() {
         return Ok("[]".to_string());
@@ -7917,13 +7667,12 @@ fn parse_sessions_index_from_content(content: &str) -> Result<String, String> {
         })
         .collect();
 
-    // Sort by modified desc, limit to 30
+    // The header pages results after splitting MADE and external history.
     items.sort_by(|a, b| {
         let ma = a.get("modified").and_then(|v| v.as_str()).unwrap_or("");
         let mb = b.get("modified").and_then(|v| v.as_str()).unwrap_or("");
         mb.cmp(ma)
     });
-    items.truncate(30);
 
     serde_json::to_string(&items).map_err(|e| e.to_string())
 }
@@ -8264,16 +8013,13 @@ fn resolve_wsl_project_dir(project_path: &str, distro: Option<&str>) -> Option<s
 async fn read_cli_sessions_index_native(
     terminal_type: String,
     project_path: String,
+    session_prefix: Option<String>,
 ) -> Result<String, String> {
     let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
     match terminal_type.as_str() {
-        "codex" => {
-            let db = std::path::Path::new(&home).join(".codex").join("state_5.sqlite");
-            if !db.exists() { return Ok("[]".to_string()); }
-            let py = codex_sessions_index_py(&format!("r'{}'", db.display()));
-            let out = Command::new("python3").args(["-c", &py, &project_path]).output();
-            Ok(session_index_stdout(out))
-        }
+        "codex" => Ok(session_index_stdout(codex_local_lookup(
+            "index", &project_path, session_prefix.as_deref().unwrap_or(""), false,
+        ))),
         "agy" => agy_sessions::list(&home, &project_path),
         _ => Ok("[]".to_string()),
     }
@@ -8284,20 +8030,13 @@ async fn read_cli_sessions_index_native(
 async fn read_cli_sessions_index_windows(
     terminal_type: String,
     project_path: String,
+    session_prefix: Option<String>,
 ) -> Result<String, String> {
     let home = std::env::var("USERPROFILE").map_err(|_| "USERPROFILE not set".to_string())?;
     match terminal_type.as_str() {
-        "codex" => {
-            let db = std::path::Path::new(&home).join(".codex").join("state_5.sqlite");
-            if !db.exists() { return Ok("[]".to_string()); }
-            let py = codex_sessions_index_py(&format!("r'{}'", db.display()));
-            // Windows often ships `python` without `python3`.
-            let out = Command::new("python3")
-                .args(["-c", &py, &project_path])
-                .output()
-                .or_else(|_| Command::new("python").args(["-c", &py, &project_path]).output());
-            Ok(session_index_stdout(out))
-        }
+        "codex" => Ok(session_index_stdout(codex_local_lookup(
+            "index", &project_path, session_prefix.as_deref().unwrap_or(""), true,
+        ))),
         "agy" => agy_sessions::list(&home, &project_path),
         _ => Ok("[]".to_string()),
     }
@@ -8309,17 +8048,11 @@ async fn read_cli_sessions_index(
     terminal_type: String,
     project_path: String,
     distro: Option<String>,
+    session_prefix: Option<String>,
 ) -> Result<String, String> {
     match terminal_type.as_str() {
         "codex" => {
-            // Quoted heredoc: the body carries both quote characters, and a
-            // quoted delimiter disables every shell expansion (same contract as
-            // get_codex_session_id).
-            let script = format!(
-                "python3 - '{}' <<'MADE_CODEX_PY'\n{}MADE_CODEX_PY\n",
-                project_path.replace('\'', "'\\''"),
-                codex_sessions_index_py("os.path.expanduser('~/.codex/state_5.sqlite')"),
-            );
+            let script = codex_guest_lookup("index", &project_path, session_prefix.as_deref().unwrap_or(""));
             let out = wsl_command_in(distro.as_deref())
                 .args(["--", "bash", "-lic", &script])
                 .output();
@@ -8333,74 +8066,6 @@ async fn read_cli_sessions_index(
         }
         _ => Ok("[]".to_string()),
     }
-}
-
-/// Python body: print `1` if `argv[1]` is a resumable Codex session, `0` if it
-/// is definitely gone, and NOTHING if the question could not be answered.
-///
-/// Two sources, and a hit in EITHER counts. The threads table is authoritative
-/// for Codex ≥0.113, but a rollout written by an older version has no row there
-/// while `codex resume` still finds it by file — answering from SQLite alone
-/// reports a live session as deleted, and the caller's response to "deleted" is
-/// to discard the id and start fresh. That is real work lost, so the file check
-/// is not optional.
-///
-/// `argv[2]` is the cwd the caller EXPECTS this session to belong to, or empty
-/// to skip that half of the question.
-///
-/// This used to be deliberately unfiltered, on the reasoning that an agent
-/// thread still exists and the question was only "will `codex resume <id>` find
-/// something". That let ids adopted by the old unanchored drift check survive
-/// forever: nothing prunes Codex rows, so a pane pointed at a sub-agent thread
-/// — or at another project's — resumed it on every launch. A positively
-/// identified sub-agent, or a thread whose recorded cwd is a different project,
-/// is now answered `0` so the caller drops it and starts fresh.
-///
-/// Everything else keeps the fail-open contract intact. A rollout that exists
-/// on disk with NO threads row still answers `1` (an older Codex wrote it and
-/// `codex resume` still finds it by file), and "could not look" still prints
-/// nothing so it can never collapse into "definitely absent".
-fn codex_session_exists_py(db_expr: &str, sessions_expr: &str) -> String {
-    format!(
-        r#"import sqlite3,os,sys
-sid=sys.argv[1]
-def _norm(p): return (p or '').replace('\\','/').rstrip('/').lower()
-want=_norm(sys.argv[2] if len(sys.argv)>2 else '')
-db={db_expr}
-sessions={sessions_expr}
-looked=False
-if os.path.exists(db):
-    try:
-        c=sqlite3.connect(db)
-        try:
-            row=c.execute('SELECT cwd,thread_source,agent_role FROM threads WHERE id=?',(sid,)).fetchone()
-        except sqlite3.Error:
-            row=c.execute('SELECT NULL,NULL,NULL FROM threads WHERE id=?',(sid,)).fetchone()
-        if row:
-            if (row[1] is not None and row[1]!='user') or row[2] is not None:
-                print(0); sys.exit(0)
-            if want and _norm(row[0]) and _norm(row[0])!=want:
-                print(0); sys.exit(0)
-            print(1); sys.exit(0)
-        looked=True
-    except sqlite3.Error:
-        pass
-if os.path.isdir(sessions):
-    for root,_dirs,files in os.walk(sessions):
-        for n in files:
-            if sid in n and n.endswith('.jsonl'):
-                try:
-                    with open(os.path.join(root,n),encoding='utf-8',errors='replace') as fh:
-                        first=fh.readline()
-                except OSError:
-                    first=''
-                print(0 if '"thread_source":"subagent"' in first else 1); sys.exit(0)
-    looked=True
-print(0 if looked else '')
-"#,
-        db_expr = db_expr,
-        sessions_expr = sessions_expr,
-    )
 }
 
 /// Is a Codex/Antigravity session still resumable? (macOS/Linux)
@@ -8441,15 +8106,7 @@ async fn cli_session_exists(
 ) -> Result<SessionFileCheck, String> {
     match terminal_type.as_str() {
         "codex" => {
-            let script = format!(
-                "python3 - '{}' '{}' <<'MADE_CODEX_PY'\n{}MADE_CODEX_PY\n",
-                session_id.replace('\'', "'\\''"),
-                project_path.unwrap_or_default().replace('\'', "'\\''"),
-                codex_session_exists_py(
-                    "os.path.expanduser('~/.codex/state_5.sqlite')",
-                    "os.path.expanduser('~/.codex/sessions')",
-                ),
-            );
+            let script = codex_guest_lookup("exists", project_path.as_deref().unwrap_or(""), &session_id);
             let out = wsl_command_in(distro.as_deref())
                 .args(["--", "bash", "-lic", &script])
                 .output();
@@ -8489,36 +8146,25 @@ fn cli_session_exists_local(
 ) -> SessionFileCheck {
     match terminal_type {
         "codex" => {
-            let codex_dir = std::path::Path::new(home).join(".codex");
-            let db = codex_dir.join("state_5.sqlite");
-            if db.exists() {
-                let py = codex_session_exists_py(
-                    &format!("r'{}'", db.display()),
-                    &format!("r'{}'", codex_dir.join("sessions").display()),
-                );
-                let out = Command::new("python3").args(["-c", &py, session_id, expected_cwd]).output();
-                let out = if try_python_alias {
-                    out.or_else(|_| Command::new("python").args(["-c", &py, session_id, expected_cwd]).output())
-                } else {
-                    out
-                };
-                if let Ok(o) = out {
-                    let text = String::from_utf8_lossy(&o.stdout);
-                    match text.lines().map(|l| l.trim()).find(|l| *l == "0" || *l == "1") {
-                        Some("1") => return SessionFileCheck { exists: true, checked: true },
-                        // The python consulted BOTH the threads table and the
-                        // rollout files before answering, so 0 is final here.
-                        Some("0") => return SessionFileCheck { exists: false, checked: true },
-                        _ => {}
-                    }
+            let result = codex_local_lookup("exists", expected_cwd, session_id, try_python_alias);
+            if let Ok(o) = result.as_ref() {
+                if o.status.success() {
+                    let verdict = String::from_utf8_lossy(&o.stdout);
+                    let exists = match verdict.trim() {
+                        "1" => Some(true),
+                        "0" => Some(false),
+                        _ => None,
+                    };
+                    return SessionFileCheck { exists: exists.unwrap_or(false), checked: exists.is_some() };
                 }
             }
-            // No database, or python could not answer — fall back to the files.
-            let sessions_dir = codex_dir.join("sessions");
-            if !sessions_dir.is_dir() {
+            // Python may be unavailable on native Windows.
+            let codex_dir = std::env::var_os("CODEX_HOME").map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::Path::new(home).join(".codex"));
+            if !codex_dir.join("sessions").is_dir() {
                 return SessionFileCheck { exists: false, checked: false };
             }
-            SessionFileCheck { exists: codex_rollout_exists(&codex_dir, session_id), checked: true }
+            SessionFileCheck { exists: codex_rollout_exists(&codex_dir, session_id, expected_cwd), checked: true }
         }
         "agy" => {
             let result = agy_sessions::exists(home, session_id);
@@ -8528,14 +8174,60 @@ fn cli_session_exists_local(
     }
 }
 
-/// Is there a rollout file whose NAME carries this session id? Codex names them
-/// `rollout-<timestamp>-<uuid>.jsonl`, so the id is in the filename.
-fn codex_rollout_exists(codex_dir: &std::path::Path, session_id: &str) -> bool {
-    let mut files: Vec<(std::path::PathBuf, std::time::SystemTime)> = Vec::new();
+/// Native fallback when Python is unavailable. The exact filename, metadata
+/// id, cwd and thread kind must agree before the file counts as resumable.
+fn codex_rollout_exists(codex_dir: &std::path::Path, session_id: &str, expected_cwd: &str) -> bool {
+    use std::io::BufRead;
+    if !is_uuid_stem(session_id) || expected_cwd.is_empty() {
+        return false;
+    }
+    let mut files = Vec::new();
     walk_jsonl(&codex_dir.join("sessions"), &mut files);
-    files
-        .iter()
-        .any(|(p, _)| p.file_name().map_or(false, |n| n.to_string_lossy().contains(session_id)))
+    let suffix = format!("-{session_id}.jsonl");
+    files.into_iter().any(|(path, _)| {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+        if !name.starts_with("rollout-") || !name.ends_with(&suffix) { return false; }
+        let Ok(file) = std::fs::File::open(path) else { return false };
+        let Some(Ok(first)) = std::io::BufReader::new(file).lines().next() else { return false };
+        codex_rollout_matches(&first, session_id, expected_cwd)
+    })
+}
+
+fn codex_rollout_matches(line: &str, session_id: &str, expected_cwd: &str) -> bool {
+    let Ok(meta) = serde_json::from_str::<serde_json::Value>(line) else { return false };
+    let p = &meta["payload"];
+    let Some(cwd) = p["cwd"].as_str() else { return false };
+    #[cfg(windows)]
+    let same_project = cwd.replace('/', "\\").trim_start_matches(r"\\?\").trim_end_matches('\\')
+        .eq_ignore_ascii_case(expected_cwd.replace('/', "\\").trim_start_matches(r"\\?\").trim_end_matches('\\'));
+    #[cfg(not(windows))]
+    let same_project = std::path::Path::new(cwd) == std::path::Path::new(expected_cwd);
+    same_project && meta["type"] == "session_meta" && p["id"] == session_id
+        && (p["thread_source"].is_null() || p["thread_source"] == "user")
+        && p["agent_role"].is_null() && p["parent_thread_id"].is_null()
+        && !p["source"].is_object() && !p["source"].as_str().unwrap_or("").contains("subagent")
+        && !p["archived"].as_bool().unwrap_or(false)
+}
+
+#[cfg(test)]
+mod codex_session_tests {
+    use super::*;
+
+    #[test]
+    fn rollout_resume_requires_the_right_project_id_and_top_level_thread() {
+        let id = "12345678-9abc-4def-8123-456789abcdef";
+        let mut meta = serde_json::json!({"type":"session_meta","payload":{"cwd":"/work/project","id":id,"source":"cli"}});
+        assert!(codex_rollout_matches(&meta.to_string(), id, "/work/project"));
+        assert!(!codex_rollout_matches(&meta.to_string(), id, "/work/other"));
+        assert!(!codex_rollout_matches(&meta.to_string(), "other", "/work/project"));
+        #[cfg(not(windows))]
+        assert!(!codex_rollout_matches(&meta.to_string(), id, "/work/Project"));
+        meta["payload"]["source"] = serde_json::json!({"subagent":{"other":"guardian"}});
+        assert!(!codex_rollout_matches(&meta.to_string(), id, "/work/project"));
+        meta["payload"]["source"] = serde_json::json!("cli");
+        meta["payload"]["thread_source"] = serde_json::json!("subagent");
+        assert!(!codex_rollout_matches(&meta.to_string(), id, "/work/project"));
+    }
 }
 
 /// Keep only a JSON array from the helper's stdout. Anything else — a python
@@ -10179,8 +9871,7 @@ async fn read_session_context_ssh(
     // not need it — the shared script locates the transcript by session id
     // (`find ~/.claude/projects -name "$SID.jsonl"`), which also sidesteps the
     // encoded-project-key case-sensitivity problem the old bespoke reader had.
-    // Codex needs it to scope the `__latest__` read to this
-    // project instead of the newest session anywhere on that host.
+    // Codex checks the exact rollout's project before returning context.
     if session_id.is_empty() {
         return Ok(String::new());
     }
@@ -10198,7 +9889,36 @@ async fn read_session_context_ssh(
         .unwrap_or_default())
 }
 
-/// Fetch sessions-index.json from a remote host and parse it.
+/// Preflight a header choice before replacing the current remote process.
+#[tauri::command]
+async fn session_file_exists_ssh(
+    host: String,
+    username: String,
+    identity_file: Option<String>,
+    remote_project_path: String,
+    terminal_type: String,
+    session_id: String,
+) -> Result<SessionFileCheck, String> {
+    if !is_uuid_stem(&session_id) || remote_project_path.is_empty() {
+        return Err("invalid session or project".into());
+    }
+    let script = match terminal_type.as_str() {
+        "codex" => codex_guest_lookup("exists", &remote_project_path, &session_id),
+        "agy" => agy_sessions::guest_exists_script(&session_id),
+        "claude" => {
+            let key = encode_remote_project_key(&remote_project_path);
+            if !is_safe_shell_identifier(&key) { return Err("invalid project".into()); }
+            format!(r#"if [ -f "$HOME/.claude/projects/{key}/{session_id}.jsonl" ]; then echo 1; else echo 0; fi"#)
+        }
+        _ => return Err("unsupported CLI".into()),
+    };
+    let output = ssh_exec_internal(&host, &username, identity_file.as_deref(), &script).await?;
+    let result = output.lines().last().map(str::trim);
+    Ok(SessionFileCheck { checked: matches!(result, Some("0" | "1")), exists: result == Some("1") })
+}
+
+/// Current Claude versions may only write transcripts. Build metadata on
+/// the remote machine, keeping full conversations off the event bridge.
 /// Returns the same JSON array shape as `read_sessions_index_native`.
 #[tauri::command]
 async fn read_sessions_index_ssh(
@@ -10211,11 +9931,46 @@ async fn read_sessions_index_ssh(
     if !is_safe_shell_identifier(&key) {
         return Err("invalid remote_project_path".to_string());
     }
-    // Fetch with case-insensitive directory fallback. `key` is pre-validated.
-    let cmd = format!(
-        r#"DIR="$HOME/.claude/projects/{key}"; if [ ! -d "$DIR" ]; then enc_lower=$(echo '{key}' | tr '[:upper:]' '[:lower:]'); for d in $HOME/.claude/projects/*/; do base=$(basename "$d"); if [ "$(echo "$base" | tr '[:upper:]' '[:lower:]')" = "$enc_lower" ]; then DIR="$d"; break; fi; done; fi; cat "$DIR/sessions-index.json" 2>/dev/null || true"#,
-        key = key
-    );
+    let cmd = r#"DIR="$HOME/.claude/projects/__KEY__"
+if command -v python3 >/dev/null 2>&1; then
+python3 - "$DIR" <<'MADE_CLAUDE_LIST'
+import json, re, sys, time
+from pathlib import Path
+root = Path(sys.argv[1])
+try:
+    meta = json.loads((root / 'sessions-index.json').read_text(encoding='utf-8'))
+    saved = {e['sessionId']: e for e in meta['entries'] if isinstance(e, dict) and 'sessionId' in e}
+except (ValueError, KeyError, TypeError, OSError):
+    saved = {}
+rows = []
+for f in root.glob('*.jsonl'):
+    if not re.fullmatch(r'[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}', f.stem): continue
+    e = dict(saved.get(f.stem, {}))
+    if e.get('isSidechain'): continue
+    try:
+        e.update(sessionId=f.stem, modified=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(f.stat().st_mtime)))
+        if not e.get('firstPrompt'):
+            with f.open(encoding='utf-8', errors='replace') as stream:
+                for line in stream:
+                    try: message = json.loads(line)
+                    except ValueError: continue
+                    if not isinstance(message,dict) or message.get('type') != 'user': continue
+                    if message.get('isSidechain'):
+                        e = None
+                        break
+                    content = (message.get('message') or {}).get('content')
+                    if isinstance(content,list):
+                        content = ' '.join(x['text'] for x in content if isinstance(x,dict) and isinstance(x.get('text'),str))
+                    if isinstance(content,str) and content:
+                        e['firstPrompt'] = content[:100]
+                        break
+        if e: rows.append(e)
+    except (OSError, AttributeError): continue
+print(json.dumps(dict(entries=rows)))
+MADE_CLAUDE_LIST
+else
+  cat "$DIR/sessions-index.json" 2>/dev/null || true
+fi"#.replace("__KEY__", &key);
     let raw = ssh_exec_internal(&host, &username, identity_file.as_deref(), &cmd).await?;
     parse_sessions_index_from_content(&raw)
 }
@@ -10335,6 +10090,21 @@ async fn get_codex_session_id_ssh(
     Ok(None)
 }
 
+/// Same query and title-prefix checks as the local and WSL Codex backends.
+#[tauri::command]
+async fn read_codex_sessions_index_ssh(
+    host: String,
+    username: String,
+    identity_file: Option<String>,
+    remote_project_path: String,
+    session_prefix: Option<String>,
+) -> Result<String, String> {
+    let script = codex_guest_lookup("index", &remote_project_path, session_prefix.as_deref().unwrap_or(""));
+    let list = ssh_exec_internal(&host, &username, identity_file.as_deref(), &script).await?;
+    Ok(list.lines().map(str::trim).find(|line| line.starts_with('[') && line.ends_with(']'))
+        .unwrap_or("[]").to_string())
+}
+
 /// Query on the remote host. Only the workspace-scoped index crosses SSH.
 #[tauri::command]
 async fn read_agy_sessions_index_ssh(
@@ -10444,7 +10214,7 @@ pub fn run() {
         )
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
-        .invoke_handler(tauri::generate_handler![ssh_ls, ssh_mkdir, ssh_forward_port_start, ssh_forward_port_stop, ssh_test_connection, ssh_unlock_keychain, ssh_ensure_key, ssh_forget_host, ssh_detect_cli_shells, ssh_list_keys, ssh_read_file, ssh_read_image_data_uri, ssh_write_file, ssh_upload_file_bytes, ssh_grep, read_file, write_file, read_image_data_uri, create_project, list_dir, search_in_files, git_is_repo, git_status, git_diff, git_branches, git_diff_stats, git_switch_branch, git_create_branch, git_revert_hunk, git_discard_file, git_add, git_reset_files, git_commit, git_push, git_pull, git_fetch, git_ahead_behind, git_overview, git_is_repo_ssh, git_status_ssh, git_branches_ssh, git_diff_ssh, git_diff_stats_ssh, git_ahead_behind_ssh, git_run_typecheck, git_run_lint, git_run_tests, gh_status, gh_create_repo, gh_release_create, gh_pr_status, gh_pr_create, git_commits_between, git_remote_info, detect_manifests, is_tauri_project, release_bump, updater_install_version, wsl_resolve_cli_env, wsl_list_distros, wsl_default_distro, windows_resolve_cli_env, native_resolve_cli_env, composer_chat::composer_chat_read, composer_chat::composer_codex_models, cli_install::cli_probe, cli_install::cli_install_start, cli_install::cli_install_cancel, get_claude_session_id, get_codex_session_id, get_claude_session_id_windows, get_codex_session_id_windows, get_claude_session_id_native, get_codex_session_id_native, get_claude_session_id_by_spawn, get_claude_session_id_by_spawn_windows, get_claude_session_id_by_spawn_native, read_session_context_windows, read_session_context_native, save_clipboard_image, save_annotated_image, cleanup_clipboard_images, poll_clipboard_image, launch_snipping_tool, reveal_in_explorer, open_folder, copy_image_to_clipboard, set_window_corners, set_app_icon_variant, install_statusline_wrapper, read_session_context, read_sessions_index, read_sessions_index_windows, read_sessions_index_native, read_cli_sessions_index, read_cli_sessions_index_windows, read_cli_sessions_index_native, cli_session_exists, cli_session_exists_windows, cli_session_exists_native, read_session_first_prompt, read_session_first_prompt_windows, read_session_first_prompt_native, claude_session_file_exists, claude_session_file_exists_windows, claude_session_file_exists_native, claude_session_ids, claude_session_ids_windows, claude_session_ids_native, read_session_prompts, read_session_prompts_windows, read_session_prompts_native, read_session_last_assistant_text, read_session_last_assistant_text_windows, read_session_last_assistant_text_native, set_claude_notif_channel, set_claude_notif_channel_windows, set_claude_notif_channel_native, jira_mcp_status, jira_mcp_status_windows, jira_mcp_status_native, jira_mcp_status_ssh, jira_mcp_install, jira_mcp_install_direct, jira_mcp_install_ssh, jira_mcp_login, jira_mcp_login_direct, jira_mcp_auth_probe, jira_mcp_auth_probe_direct, jira_poll::jira_poll, jira_poll::jira_test_auth, jira_poll::jira_search_queue, jira_poll::jira_assign_issue, jira_poll::jira_site_meta, jira_poll::jira_list_projects, jira_poll::jira_list_request_types, read_session_context_ssh, read_sessions_index_ssh, read_session_first_prompt_ssh, get_claude_session_id_ssh, get_codex_session_id_ssh, read_agy_sessions_index_ssh, install_statusline_wrapper_ssh, minimize_from_maximized, toast_window_place, toast_window_hide, main_window_restore_focus, port_check, preview_proxy_port, preview_proxy_set_target, open_devtools, debug_log_line, pty::pty_spawn, pty::pty_spawn_pooled, pty::pty_pool_warm, pty::pty_write, pty::pty_resize, pty::pty_kill, native_term::native_term_create, native_term::native_term_destroy, native_term::native_term_reap_all, native_term::native_term_gpu_info, native_term::native_term_show, native_term::native_term_hide, native_term::native_term_resize, native_term::native_term_set_region, native_term::native_term_frame_sync, native_term::native_term_attach_pty, native_term::native_term_detach_pty, native_term::native_term_propose_dimensions, native_term::native_term_set_theme, native_term::native_term_set_font, native_term::native_term_set_render_opts, native_term::native_term_list_mono_fonts, native_term::native_term_set_cursor_style, native_term::native_term_set_focused, native_term::native_term_set_hover_link, native_term::native_term_get_metrics, native_term::native_term_set_composer_enabled, native_term::native_term_set_copy_on_select, native_term::native_term_copy_selection, native_term::native_term_paste_clipboard, native_term::native_term_focus_keyboard, native_term::native_term_debug_inject_bytes, native_term::native_term_debug_stats, native_term::native_term_get_buffer_lines, native_term::native_term_get_viewport_state, native_term::native_term_get_selection, native_term::native_term_scroll_to_bottom, native_term::native_term_scroll_to_line, native_term::native_term_clear, native_term::native_term_reset, native_term::native_term_search, native_term::native_term_search_clear, native_term::native_term_set_search_highlights, native_term::native_term_tui_scroll, native_term::native_term_set_wheel_acceleration, native_term::native_term_set_prompt_nav, native_term::native_term_set_prompt_jump, browser_view::browser_view_create, browser_view::browser_view_destroy, browser_view::browser_view_reap_all, browser_view::browser_view_show, browser_view::browser_view_hide, browser_view::browser_view_set_bounds, browser_view::browser_view_navigate, browser_view::browser_view_back, browser_view::browser_view_forward, browser_view::browser_view_reload, browser_view::browser_view_hard_reload, browser_view::browser_view_focus, browser_view::browser_view_url, browser_view::browser_view_eval, browser_view::browser_view_enable_devtools, browser_view::browser_view_allow_download, browser_view::browser_view_deny_download, browser_view::browser_view_set_prompt_downloads, overlay::overlay_set_region, overlay::overlay_set_focusable, file_watch::watch_file, file_watch::unwatch_file, screenshots::screenshots_resolve_folder, screenshots::screenshots_list_recent, screenshots::screenshots_find_original, screenshots::screenshots_delete, screenshots::screenshots_watch_start, screenshots::screenshots_watch_stop, screenshots::screenshots_overwrite, fs_ops::fs_rename, fs_ops::fs_delete_to_trash, fs_ops::fs_create_file, fs_ops::fs_create_dir, wsl_health::wsl_ensure_memory_reclaim, wsl_health::wsl_pane_activity, wsl_health::claude_session_activity_mtime, wsl_health::wsl_shutdown, knowledge::knowledge_status, knowledge::knowledge_open, knowledge::knowledge_close, knowledge::knowledge_remove, knowledge::knowledge_world, knowledge::knowledge_set_timezone, knowledge::knowledge_rescan, knowledge::knowledge_list_notes, knowledge::knowledge_get_note, knowledge::knowledge_create_note, knowledge::knowledge_update_note, knowledge::knowledge_archive_note, knowledge::knowledge_restore_note, knowledge::knowledge_rename_note, knowledge::knowledge_search, knowledge::knowledge_resolve_refs, knowledge::knowledge_history, knowledge::knowledge_get_revision, knowledge::knowledge_restore_revision, knowledge::knowledge_list_conflicts, knowledge::knowledge_get_conflict, knowledge::knowledge_resolve_conflict, knowledge::knowledge_update_state, knowledge::knowledge_add_decision, knowledge::knowledge_add_learning, knowledge::knowledge_create_handoff, knowledge::knowledge_list_handoffs, knowledge::knowledge_latest_handoff, knowledge::knowledge_consume_handoff, knowledge::knowledge_list_tasks, knowledge::knowledge_create_task, knowledge::knowledge_update_task, knowledge::knowledge_backlinks, knowledge::knowledge_link_entities, knowledge::knowledge_recent_changes, knowledge::knowledge_set_policy, knowledge::knowledge_append_gitignore, knowledge::knowledge_agent_instructions_status, knowledge::knowledge_append_agent_instructions, knowledge::knowledge_mark_own_edit, knowledge::knowledge_pane_update, knowledge::knowledge_mcp_connections, knowledge::knowledge_respond_approval, knowledge::knowledge_adapter_path, knowledge::knowledge_record_context, knowledge::knowledge_mcp_status, knowledge::knowledge_mcp_status_windows, knowledge::knowledge_mcp_status_native, knowledge::knowledge_mcp_install, knowledge::knowledge_mcp_install_direct, knowledge::knowledge_mcp_remove, knowledge::knowledge_mcp_remove_direct])
+        .invoke_handler(tauri::generate_handler![ssh_ls, ssh_mkdir, ssh_forward_port_start, ssh_forward_port_stop, ssh_test_connection, ssh_unlock_keychain, ssh_ensure_key, ssh_forget_host, ssh_detect_cli_shells, ssh_list_keys, ssh_read_file, ssh_read_image_data_uri, ssh_write_file, ssh_upload_file_bytes, ssh_grep, read_file, write_file, read_image_data_uri, create_project, list_dir, search_in_files, git_is_repo, git_status, git_diff, git_branches, git_diff_stats, git_switch_branch, git_create_branch, git_revert_hunk, git_discard_file, git_add, git_reset_files, git_commit, git_push, git_pull, git_fetch, git_ahead_behind, git_overview, git_is_repo_ssh, git_status_ssh, git_branches_ssh, git_diff_ssh, git_diff_stats_ssh, git_ahead_behind_ssh, git_run_typecheck, git_run_lint, git_run_tests, gh_status, gh_create_repo, gh_release_create, gh_pr_status, gh_pr_create, git_commits_between, git_remote_info, detect_manifests, is_tauri_project, release_bump, updater_install_version, wsl_resolve_cli_env, wsl_list_distros, wsl_default_distro, windows_resolve_cli_env, native_resolve_cli_env, composer_chat::composer_chat_read, composer_chat::composer_codex_models, composer_chat::composer_model_defaults, cli_install::cli_probe, cli_install::cli_auth_status, cli_install::cli_install_start, cli_install::cli_install_cancel, get_claude_session_id, get_codex_session_id, get_claude_session_id_windows, get_codex_session_id_windows, get_claude_session_id_native, get_codex_session_id_native, get_claude_session_id_by_spawn, get_claude_session_id_by_spawn_windows, get_claude_session_id_by_spawn_native, read_session_context_windows, read_session_context_native, save_clipboard_image, save_annotated_image, cleanup_clipboard_images, poll_clipboard_image, launch_snipping_tool, reveal_in_explorer, open_folder, copy_image_to_clipboard, set_window_corners, set_app_icon_variant, install_statusline_wrapper, read_session_context, read_sessions_index, read_sessions_index_windows, read_sessions_index_native, read_cli_sessions_index, read_cli_sessions_index_windows, read_cli_sessions_index_native, cli_session_exists, cli_session_exists_windows, cli_session_exists_native, read_session_first_prompt, read_session_first_prompt_windows, read_session_first_prompt_native, claude_session_file_exists, claude_session_file_exists_windows, claude_session_file_exists_native, claude_session_ids, claude_session_ids_windows, claude_session_ids_native, read_session_prompts, read_session_prompts_windows, read_session_prompts_native, read_session_last_assistant_text, read_session_last_assistant_text_windows, read_session_last_assistant_text_native, set_claude_notif_channel, set_claude_notif_channel_windows, set_claude_notif_channel_native, jira_mcp_status, jira_mcp_status_windows, jira_mcp_status_native, jira_mcp_status_ssh, jira_mcp_install, jira_mcp_install_direct, jira_mcp_install_ssh, jira_mcp_login, jira_mcp_login_direct, jira_mcp_auth_probe, jira_mcp_auth_probe_direct, jira_poll::jira_poll, jira_poll::jira_test_auth, jira_poll::jira_search_queue, jira_poll::jira_assign_issue, jira_poll::jira_site_meta, jira_poll::jira_list_projects, jira_poll::jira_list_request_types, read_session_context_ssh, read_sessions_index_ssh, session_file_exists_ssh, read_session_first_prompt_ssh, get_claude_session_id_ssh, get_codex_session_id_ssh, read_codex_sessions_index_ssh, read_agy_sessions_index_ssh, install_statusline_wrapper_ssh, minimize_from_maximized, toast_window_place, toast_window_hide, main_window_restore_focus, port_check, preview_proxy_port, preview_proxy_set_target, open_devtools, debug_log_line, pty::pty_spawn, pty::pty_spawn_pooled, pty::pty_pool_warm, pty::pty_write, pty::pty_resize, pty::pty_kill, native_term::native_term_create, native_term::native_term_destroy, native_term::native_term_reap_all, native_term::native_term_gpu_info, native_term::native_term_show, native_term::native_term_hide, native_term::native_term_resize, native_term::native_term_set_region, native_term::native_term_frame_sync, native_term::native_term_attach_pty, native_term::native_term_detach_pty, native_term::native_term_propose_dimensions, native_term::native_term_set_theme, native_term::native_term_set_font, native_term::native_term_set_render_opts, native_term::native_term_list_mono_fonts, native_term::native_term_set_cursor_style, native_term::native_term_set_focused, native_term::native_term_set_hover_link, native_term::native_term_get_metrics, native_term::native_term_set_composer_enabled, native_term::native_term_set_copy_on_select, native_term::native_term_copy_selection, native_term::native_term_paste_clipboard, native_term::native_term_focus_keyboard, native_term::native_term_debug_inject_bytes, native_term::native_term_debug_stats, native_term::native_term_get_buffer_lines, native_term::native_term_get_viewport_state, native_term::native_term_get_selection, native_term::native_term_scroll_to_bottom, native_term::native_term_scroll_to_line, native_term::native_term_clear, native_term::native_term_reset, native_term::native_term_search, native_term::native_term_search_clear, native_term::native_term_set_search_highlights, native_term::native_term_tui_scroll, native_term::native_term_set_wheel_acceleration, native_term::native_term_set_prompt_nav, native_term::native_term_set_prompt_jump, browser_view::browser_view_create, browser_view::browser_view_destroy, browser_view::browser_view_reap_all, browser_view::browser_view_show, browser_view::browser_view_hide, browser_view::browser_view_set_bounds, browser_view::browser_view_navigate, browser_view::browser_view_back, browser_view::browser_view_forward, browser_view::browser_view_reload, browser_view::browser_view_hard_reload, browser_view::browser_view_focus, browser_view::browser_view_url, browser_view::browser_view_eval, browser_view::browser_view_enable_devtools, browser_view::browser_view_allow_download, browser_view::browser_view_deny_download, browser_view::browser_view_set_prompt_downloads, overlay::overlay_set_region, overlay::overlay_set_focusable, file_watch::watch_file, file_watch::unwatch_file, screenshots::screenshots_resolve_folder, screenshots::screenshots_list_recent, screenshots::screenshots_find_original, screenshots::screenshots_delete, screenshots::screenshots_watch_start, screenshots::screenshots_watch_stop, screenshots::screenshots_overwrite, fs_ops::fs_rename, fs_ops::fs_delete_to_trash, fs_ops::fs_create_file, fs_ops::fs_create_dir, wsl_health::wsl_ensure_memory_reclaim, wsl_health::wsl_pane_activity, wsl_health::claude_session_activity_mtime, wsl_health::wsl_shutdown, knowledge::knowledge_status, knowledge::knowledge_open, knowledge::knowledge_close, knowledge::knowledge_remove, knowledge::knowledge_world, knowledge::knowledge_set_timezone, knowledge::knowledge_rescan, knowledge::knowledge_list_notes, knowledge::knowledge_get_note, knowledge::knowledge_create_note, knowledge::knowledge_update_note, knowledge::knowledge_archive_note, knowledge::knowledge_restore_note, knowledge::knowledge_rename_note, knowledge::knowledge_search, knowledge::knowledge_resolve_refs, knowledge::knowledge_history, knowledge::knowledge_get_revision, knowledge::knowledge_restore_revision, knowledge::knowledge_list_conflicts, knowledge::knowledge_get_conflict, knowledge::knowledge_resolve_conflict, knowledge::knowledge_update_state, knowledge::knowledge_add_decision, knowledge::knowledge_add_learning, knowledge::knowledge_create_handoff, knowledge::knowledge_list_handoffs, knowledge::knowledge_latest_handoff, knowledge::knowledge_consume_handoff, knowledge::knowledge_list_tasks, knowledge::knowledge_create_task, knowledge::knowledge_update_task, knowledge::knowledge_backlinks, knowledge::knowledge_link_entities, knowledge::knowledge_recent_changes, knowledge::knowledge_set_policy, knowledge::knowledge_append_gitignore, knowledge::knowledge_agent_instructions_status, knowledge::knowledge_append_agent_instructions, knowledge::knowledge_mark_own_edit, knowledge::knowledge_pane_update, knowledge::knowledge_mcp_connections, knowledge::knowledge_respond_approval, knowledge::knowledge_adapter_path, knowledge::knowledge_record_context, knowledge::knowledge_mcp_status, knowledge::knowledge_mcp_status_windows, knowledge::knowledge_mcp_status_native, knowledge::knowledge_mcp_install, knowledge::knowledge_mcp_install_direct, knowledge::knowledge_mcp_remove, knowledge::knowledge_mcp_remove_direct])
         .setup(|app| {
             // A3: build the shared wgpu Instance+Adapter on a background thread
             // NOW, so the one-time driver/DXGI enumeration (~534ms measured on

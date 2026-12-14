@@ -1,5 +1,5 @@
 import { AntigravityIcon } from "./AntigravityIcon";
-import { useState, useEffect, useRef, useMemo, useCallback, type CSSProperties } from "react";
+import { useId, useState, useEffect, useRef, useMemo, useCallback, type CSSProperties } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useOverlayMenu } from "../lib/useOverlayMenu";
 import { useOverlayPopupAnchor } from "../native-term/useOverlayPopupAnchor";
@@ -7,6 +7,9 @@ import type { TerminalType, TerminalBackend, ProjectSession, SessionIndexEntry }
 import type { ContextInfo } from "../lib/context-parser";
 import { TERMINAL_CONFIGS, toWslPath } from "../lib/terminal-config";
 import { getPlatform } from "../lib/platform";
+import { paneSessionScope, sessionInUse } from "../lib/session-dedup";
+import { liveSessionIds, ownsSession, validSessionId } from "../lib/session-ownership";
+import { sessionStillExists } from "../lib/session-exists";
 import { supportsSessionResume } from "../lib/session-resume";
 import { readSessionsIndex, resolveSessionName, readSessionFirstPrompt, slugify } from "../lib/sessions-index";
 import { truncateSessionTitle } from "../lib/session-title";
@@ -100,8 +103,6 @@ interface TerminalHeaderProps {
   workingDir?: string;
   backend?: TerminalBackend;
   sessionResumeId?: string;
-  /** True when sessionResumeId came from restore/explicit switch; false when detected from disk (may be stale). */
-  sessionTrusted?: boolean;
   onSwitchSession?: (sessionId: string | undefined) => void;
   /** May be async: the native renderer reads its prompt lines over IPC. */
   getPromptEntries?: () => PromptEntry[] | Promise<PromptEntry[]>;
@@ -199,7 +200,7 @@ function truncateForTip(text: string): string {
 interface MergedSession {
   id: string;
   name: string;
-  isFromStore: boolean;  // true = opened in current MADE session
+  isFromStore: boolean;  // verified MADE origin for this launch target
   isCurrent: boolean;
   isRenamed: boolean;
   modified?: string;     // ISO datetime for historical entries
@@ -207,7 +208,8 @@ interface MergedSession {
 
 /** Session picker dropdown — lists saved sessions for current project + CLI type */
 function SessionPicker({
-  sessions,
+  terminalId,
+  sessions: registry,
   currentSessionId,
   contextSessionName,
   anchorRef,
@@ -221,6 +223,7 @@ function SessionPicker({
   onNew,
   onClose,
 }: {
+  terminalId: string;
   sessions: ProjectSession[];
   currentSessionId?: string;
   /** Live session name from contextInfo — used as fallback for current session display */
@@ -229,34 +232,55 @@ function SessionPicker({
   workingDir?: string;
   backend?: TerminalBackend;
   serverId?: string;
-  terminalType?: TerminalType;
+  terminalType: TerminalType;
   onSelect: (sessionId: string) => void;
   onRename: (sessionId: string, newName: string) => void;
   onRemove: (sessionId: string) => void;
   onNew: () => void;
   onClose: () => void;
 }) {
+  const popupId = useId();
+  const [external, setExternal] = useState(false);
+  const [limit, setLimit] = useState(30);
+  const [loading, setLoading] = useState(false);
+  const [confirmId, setConfirmId] = useState<string>();
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
+  const checking = useRef(false);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const scope = paneSessionScope(terminalType, workingDir ?? "", backend, serverId);
+  const sessions = useMemo(() => registry.filter(s => ownsSession(s, scope)), [registry, scope]);
+  const tabs = useAppStore(s => s.tabs);
+  const inUse = useMemo(() => liveSessionIds(tabs, terminalId), [tabs, terminalId]);
   const [indexEntries, setIndexEntries] = useState<SessionIndexEntry[]>([]);
   // Fallback slugs from direct JSONL reads, for sessions with no index entry.
   const [fallbackSlugs, setFallbackSlugs] = useState<Record<string, string>>({});
   const fallbackFetchedRef = useRef<Set<string>>(new Set());
 
-  // Fetch sessions-index on mount, then poll every 30s while the dropdown is
-  // open so newly created Claude Code sessions appear without reopening.
+  // Enumerate external history only on request.
   useEffect(() => {
-    if (!workingDir || !terminalType || !LISTABLE_CLIS.includes(terminalType)) return;
+    if (!external || !workingDir || !terminalType || !LISTABLE_CLIS.includes(terminalType)) return;
     const isSsh = !!serverId;
     const effectiveBackend: TerminalBackend = isSsh
       ? "ssh"
       : (backend ?? (useAppStore.getState().terminalBackend as TerminalBackend | undefined) ?? "wsl");
     // WSL backend needs a Unix path; SSH workingDir is already remote Unix.
     const pathForBackend = effectiveBackend === "wsl" ? toWslPath(workingDir) : workingDir;
-    const fetch = () =>
-      readSessionsIndex(pathForBackend, effectiveBackend, serverId, terminalType).then(setIndexEntries);
+    let active = true;
+    const fetch = async () => {
+      const entries = await readSessionsIndex(pathForBackend, effectiveBackend, serverId, terminalType);
+      if (!active) return;
+      setIndexEntries(entries.filter(row => validSessionId(row.sessionId) && !row.isSidechain));
+      setLoading(false);
+    };
     fetch();
     const interval = setInterval(fetch, 30_000);
-    return () => clearInterval(interval);
-  }, [workingDir, backend, terminalType, serverId]);
+    return () => { active = false; clearInterval(interval); };
+  }, [external, workingDir, backend, terminalType, serverId]);
 
   // Fetch first-prompt slugs for sessions that lack an index entry AND a store name.
   // This covers the common v2.1.109 case where sessions-index.json doesn't exist.
@@ -298,11 +322,12 @@ function SessionPicker({
   // Merge store sessions with index entries
   const mergedSessions = useMemo((): MergedSession[] => {
     const storeIds = new Set(sessions.map((s) => s.id));
+    const index = new Map(indexEntries.map(entry => [entry.sessionId, entry]));
     const merged: MergedSession[] = [];
 
     // Store sessions first (current MADE session)
     for (const s of sessions) {
-      const indexEntry = indexEntries.find((e) => e.sessionId === s.id);
+      const indexEntry = index.get(s.id);
       const autoName = indexEntry ? resolveSessionName(indexEntry) : undefined;
       const fallbackSlug = fallbackSlugs[s.id];
       merged.push({
@@ -338,19 +363,57 @@ function SessionPicker({
       return 0;
     });
 
-    return merged;
-  }, [sessions, indexEntries, currentSessionId, contextSessionName, fallbackSlugs]);
+    return merged.filter(row => row.isFromStore !== external);
+  }, [sessions, indexEntries, currentSessionId, contextSessionName, fallbackSlugs, external]);
+
+  // Keep the current process intact until this exact choice checks out.
+  const pick = async (id: string, confirmed: boolean) => {
+    if (checking.current || id === currentSessionId || !validSessionId(id) || !workingDir) return;
+    if (!mergedSessions.slice(0, limit).some(row => row.id === id)) return;
+    if (confirmed && (!external || id !== confirmId)) return;
+    if (external && !confirmed) {
+      setNotice("");
+      setConfirmId(id);
+      return;
+    }
+    checking.current = true;
+    setBusy(true);
+    setNotice("");
+    const target = serverId ? "ssh" : backend ?? useAppStore.getState().terminalBackend ?? "wsl";
+    try {
+      const project = target === "wsl" ? toWslPath(workingDir) : workingDir;
+      const listed = !external || (await readSessionsIndex(project, target, serverId, terminalType))
+        .some(row => !row.isSidechain && row.sessionId === id);
+      const exists = listed && await sessionStillExists(terminalType, id, workingDir, target, serverId, "switch");
+      if (!mounted.current || scope !== paneSessionScope(terminalType, workingDir, backend, serverId)) return;
+      if (!exists) {
+        setNotice("Session unavailable. Your current session is still open.");
+      } else if (sessionInUse(id, terminalId)) {
+        setNotice("Already open in another pane.");
+      } else {
+        onSelect(id);
+        onClose();
+      }
+    } finally {
+      checking.current = false;
+      setBusy(false);
+      setConfirmId(undefined);
+    }
+  };
 
   // Overlay-rendered (kind "session-picker", focus handoff for the inline
   // rename input). All data logic above stays here; the overlay renders the
   // rows and bounces pick/rename/new back.
   useOverlayPopupAnchor({
-    id: "terminal-header-session-picker",
+    id: `session-picker-${terminalId}-${popupId}`,
     kind: "session-picker",
     open: true, // component only mounts while the picker is open
     anchorRef: anchorRef ?? NULL_ANCHOR_REF,
     payload: {
-      sessions: mergedSessions.map((m) => ({
+      external, busy, notice, confirmId, loading,
+      more: mergedSessions.length > limit,
+      sessions: mergedSessions.slice(0, limit).map((m) => ({
+        inUse: inUse.has(m.id),
         id: m.id,
         name: m.name,
         isFromStore: m.isFromStore,
@@ -363,25 +426,42 @@ function SessionPicker({
         case "__dismiss__":
           onClose();
           break;
+        case "scope":
+          if (checking.current) break;
+          setConfirmId(undefined);
+          setNotice("");
+          if (external !== (data === "external")) {
+            setLimit(30);
+            setLoading(data === "external");
+            setExternal(data === "external");
+          }
+          break;
+        case "more":
+          setLimit(count => count + 30);
+          break;
+        case "cancel":
+          setConfirmId(undefined);
+          break;
+        case "confirm-external":
         case "pick": {
           const id = (data as { id?: string } | undefined)?.id;
-          if (id) onSelect(id);
-          onClose();
+          if (id) void pick(id, action === "confirm-external");
           break;
         }
         case "rename": {
           const d = data as { id?: string; name?: string } | undefined;
-          if (d?.id && d?.name) onRename(d.id, d.name);
+          if (!external && d?.name && d.id && sessions.some(s => s.id === d.id)) onRename(d.id, d.name);
           break;
         }
         case "remove": {
           const id = (data as { id?: string } | undefined)?.id;
           // Stays open: removing is usually one of several tidy-ups, and the
           // list re-renders one row shorter without losing the user's place.
-          if (id) onRemove(id);
+          if (!external && id && id !== currentSessionId && !inUse.has(id) && sessions.some(s => s.id === id)) onRemove(id);
           break;
         }
         case "new":
+          if (checking.current) break;
           onNew();
           onClose();
           break;
@@ -444,7 +524,6 @@ export default function TerminalHeader({
   workingDir,
   backend,
   sessionResumeId,
-  sessionTrusted = false,
   onSwitchSession,
   getPromptEntries,
   onScrollToPromptLine,
@@ -723,18 +802,15 @@ export default function TerminalHeader({
 
   // Current session's custom name from registry
   const currentSession = sessions.find((s) => s.id === sessionResumeId);
-  // For untrusted sessions (detected from disk — may be stale), only show the name
-  // if the user explicitly renamed it. Auto-detected names come from old session files.
-  // For trusted sessions (restored from persist or explicit switch), show everything.
   // `contextInfo.sessionName` is the CLI's own title, read straight off the
   // transcript — it reaches this component UNCAPPED (the registry copy is
   // capped on the way in, see useSessionContext). Cap it here too, or a pane
   // that has not registered its session yet still renders a full raw prompt.
   const contextName = contextInfo?.sessionName;
   const cappedContextName = contextName ? truncateSessionTitle(contextName) : null;
-  const sessionDisplayName = sessionTrusted
-    ? (currentSession?.name || cappedContextName || (sessionResumeId ? sessionResumeId.slice(0, 8) : null))
-    : ((currentSession?.isRenamed ? currentSession.name : null) || cappedContextName || (sessionResumeId ? sessionResumeId.slice(0, 8) : null));
+  const sessionDisplayName = sessionResumeId
+    ? currentSession?.name || cappedContextName || sessionResumeId.slice(0, 8)
+    : null;
 
   useEffect(() => {
     if (inlineRenaming && inlineInputRef.current) {
@@ -1251,6 +1327,105 @@ export default function TerminalHeader({
         </div>
       )}
 
+      {/* Independent of token usage. Jira tickets use the ticket rail. */}
+      {sl("sessionPicker") && isResumable && !jiraOwner && (
+        <div ref={sessionNameRef} style={{ minWidth: 48, flexShrink: 1, maxWidth: SESSION_NAME_MAX_PX }}>
+          {inlineRenaming ? (
+            <input
+              ref={inlineInputRef}
+              value={inlineRenameValue}
+              onChange={(e) => setInlineRenameValue(e.target.value)}
+              onBlur={submitInlineRename}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") submitInlineRename();
+                if (e.key === "Escape") setInlineRenaming(false);
+                e.stopPropagation();
+              }}
+              style={{
+                fontSize: "calc(var(--ezy-font-scale, 1) * 9px)",
+                lineHeight: 1.2,
+                fontFamily: "inherit",
+                backgroundColor: "var(--ezy-bg)",
+                border: "1px solid var(--ezy-accent)",
+                borderRadius: "calc(var(--ezy-radius-scale, 1) * 3px)",
+                color: "var(--ezy-text)",
+                outline: "none",
+                padding: "1px 4px",
+                width: 120,
+              }}
+            />
+          ) : (
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 3,
+                cursor: "pointer",
+                borderRadius: "calc(var(--ezy-radius-scale, 1) * 3px)",
+                padding: "1px 4px",
+                margin: "-1px -4px",
+              }}
+              role="button"
+              tabIndex={0}
+              aria-label="Resume session"
+              aria-expanded={showSessionPicker}
+              onKeyDown={e => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  setShowSessionPicker(v => !v);
+                }
+              }}
+              onClick={() => setShowSessionPicker((v) => !v)}
+              onDoubleClick={() => {
+                if (sessionResumeId) {
+                  // Capped: the input is 120px wide, and seeding it with a
+                  // raw first message would make the user delete a
+                  // paragraph before they can type a name.
+                  setInlineRenameValue(currentSession?.name || cappedContextName || "");
+                  setShowSessionPicker(false);
+                  setInlineRenaming(true);
+                }
+              }}
+              onMouseEnter={(e) => e.currentTarget.style.backgroundColor = "var(--ezy-border)"}
+              onMouseLeave={(e) => e.currentTarget.style.backgroundColor = "transparent"}
+              // Tooltip carries the FULL name — the row shows the capped
+              // one, so hovering has to be how you read the rest.
+              data-tooltip={sessionDisplayName ? currentSession?.name || contextName || sessionDisplayName : "Resume session"}
+              data-tooltip-hint={sessionDisplayName ? "Click to switch sessions · double-click to rename" : "Click to switch sessions"}
+            >
+              <span
+                className="ezy-pane-header-text"
+                style={{
+                  fontSize: "calc(var(--ezy-font-scale, 1) * 9px)",
+                  color: "var(--ezy-text-muted)",
+                  whiteSpace: "nowrap",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  minWidth: 0,
+                }}
+              >
+                {sessionDisplayName || "Resume"}
+              </span>
+              {/* Green dot = sessionId detected (session will persist on restart) */}
+              {sessionResumeId && (
+                <span
+                  data-tooltip="Session saved — will resume on restart"
+                  style={{
+                    width: 5,
+                    height: 5,
+                    borderRadius: "50%",
+                    backgroundColor: "var(--ezy-accent)",
+                    flexShrink: 0,
+                    opacity: 0.7,
+                  }}
+                />
+              )}
+              <FaChevronDown size={6} color="var(--ezy-text-muted)" style={{ flexShrink: 0 }} />
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Model name + context usage indicator — CLI panes only (collapses when pane is narrow) */}
       {contextPercent != null && contextInfo && (
         <div
@@ -1336,103 +1511,6 @@ export default function TerminalHeader({
             >
               C:{contextInfo.compactCount}
             </span>
-          )}
-          {/* Session picker — always visible for resumable CLIs, shows name when
-              available. SESSION_NAME_MAX_PX caps the name on a WIDE pane, where
-              flex leftover is generous enough that a long title would run the
-              whole header. On a narrow pane flexShrink still does the work and
-              the name gives up space before this cap is reached.
-
-              NOT on Jira ticket panes (`!jiraOwner`). Such a pane's identity IS
-              its ticket: the rail names it, the rail's menu renames it, and
-              swapping the session underneath would leave the pane pointing at a
-              conversation that has nothing to do with the ticket beside it —
-              breaking the pair invariant Workspace maintains. */}
-          {sl("sessionPicker") && isResumable && !jiraOwner && (
-            <div ref={sessionNameRef} style={{ minWidth: 0, flexShrink: 1, maxWidth: SESSION_NAME_MAX_PX }}>
-              {inlineRenaming ? (
-                <input
-                  ref={inlineInputRef}
-                  value={inlineRenameValue}
-                  onChange={(e) => setInlineRenameValue(e.target.value)}
-                  onBlur={submitInlineRename}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") submitInlineRename();
-                    if (e.key === "Escape") setInlineRenaming(false);
-                    e.stopPropagation();
-                  }}
-                  style={{
-                    fontSize: "calc(var(--ezy-font-scale, 1) * 9px)",
-                    lineHeight: 1.2,
-                    fontFamily: "inherit",
-                    backgroundColor: "var(--ezy-bg)",
-                    border: "1px solid var(--ezy-accent)",
-                    borderRadius: "calc(var(--ezy-radius-scale, 1) * 3px)",
-                    color: "var(--ezy-text)",
-                    outline: "none",
-                    padding: "1px 4px",
-                    width: 120,
-                  }}
-                />
-              ) : (
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 3,
-                    cursor: "pointer",
-                    borderRadius: "calc(var(--ezy-radius-scale, 1) * 3px)",
-                    padding: "1px 4px",
-                    margin: "-1px -4px",
-                  }}
-                  onClick={() => setShowSessionPicker((v) => !v)}
-                  onDoubleClick={() => {
-                    if (sessionResumeId) {
-                      // Capped: the input is 120px wide, and seeding it with a
-                      // raw first message would make the user delete a
-                      // paragraph before they can type a name.
-                      setInlineRenameValue(currentSession?.name || cappedContextName || "");
-                      setInlineRenaming(true);
-                    }
-                  }}
-                  onMouseEnter={(e) => e.currentTarget.style.backgroundColor = "var(--ezy-border)"}
-                  onMouseLeave={(e) => e.currentTarget.style.backgroundColor = "transparent"}
-                  // Tooltip carries the FULL name — the row shows the capped
-                  // one, so hovering has to be how you read the rest.
-                  data-tooltip={currentSession?.name || contextName || "Session"}
-                  data-tooltip-hint={sessionDisplayName ? "Click to switch sessions · double-click to rename" : "Click to switch sessions"}
-                >
-                  <span
-                    className="ezy-pane-header-text"
-                    style={{
-                      fontSize: "calc(var(--ezy-font-scale, 1) * 9px)",
-                      color: "var(--ezy-text-muted)",
-                      whiteSpace: "nowrap",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      minWidth: 0,
-                    }}
-                  >
-                    {sessionDisplayName || "New"}
-                  </span>
-                  {/* Green dot = sessionId detected (session will persist on restart) */}
-                  {sessionResumeId && (
-                    <span
-                      data-tooltip="Session saved — will resume on restart"
-                      style={{
-                        width: 5,
-                        height: 5,
-                        borderRadius: "50%",
-                        backgroundColor: "var(--ezy-accent)",
-                        flexShrink: 0,
-                        opacity: 0.7,
-                      }}
-                    />
-                  )}
-                  <FaChevronDown size={6} color="var(--ezy-text-muted)" style={{ flexShrink: 0 }} />
-                </div>
-              )}
-            </div>
           )}
           {/* Fallback: show session name for non-resumable or when no sessions yet.
               Tooltip carries the FULL text — the cap is display only. */}
@@ -1647,6 +1725,8 @@ export default function TerminalHeader({
           Jira pane must not re-open it. */}
       {showSessionPicker && isResumable && !jiraOwner && (
         <SessionPicker
+          key={JSON.stringify([terminalId, terminalType, sessionResumeId, workingDir, backend, serverId])}
+          terminalId={terminalId}
           sessions={sessions}
           currentSessionId={sessionResumeId}
           contextSessionName={cappedContextName ?? undefined}

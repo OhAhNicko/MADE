@@ -1,3 +1,4 @@
+import type { ModelChoice } from "../lib/composer-models";
 import type { StateCreator } from "zustand";
 import type { MeterMode } from "../lib/composer-usage";
 import type { TerminalType, TerminalBackend, CommitMsgMode, ShadowAiCli, ComposerExpansion, PaneLayout, Tab } from "../types";
@@ -426,6 +427,8 @@ export interface RecentProjectsSlice {
   cliFontSizes: CliFontSizes;
   cliYolo: Partial<Record<TerminalType, boolean>>;
   promptComposerV2: boolean;
+  composerModels: Partial<Record<TerminalType, ModelChoice>>;
+  rememberComposerModel: (cli: TerminalType, choice: ModelChoice) => void;
   composerContextMode: MeterMode;
   composerUsageMode: MeterMode;
   promptComposerEnabled: boolean;
@@ -964,6 +967,10 @@ export const createRecentProjectsSlice: StateCreator<
   cliFontSizes: {},
   cliYolo: {},
   promptComposerV2: true,
+  composerModels: {},
+  rememberComposerModel: (cli, choice) => set(state => ({
+    composerModels: { ...state.composerModels, [cli]: choice },
+  })),
   composerContextMode: "used",
   composerUsageMode: "remaining",
   promptComposerEnabled: false,

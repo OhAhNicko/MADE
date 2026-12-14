@@ -1,3 +1,4 @@
+import { sessionScope } from "./session-ownership";
 import { invoke } from "@tauri-apps/api/core";
 import { getCachedDistro } from "./wsl-cache";
 import { useAppStore } from "../store";
@@ -5,12 +6,11 @@ import { truncateSessionTitle } from "./session-title";
 import type { TerminalBackend, SessionIndexEntry, TerminalType } from "../types";
 
 /**
- * List a project's Claude sessions, newest first, capped at 30.
+ * List a project's Claude sessions, newest first.
  *
  * Named for `sessions-index.json`, but local backends no longer depend on it:
- * Claude stopped writing that file in early 2026, so the backend enumerates the
- * `<project>/*.jsonl` transcripts and uses a surviving index only to enrich a
- * row. SSH is the exception — it still needs the remote index.
+ * Claude stopped writing that file in early 2026. Enumerate the surviving
+ * transcripts, using the index only to enrich their metadata.
  *
  * Returns [] if the project has no session directory, or on any error.
  *
@@ -29,27 +29,28 @@ export async function readSessionsIndex(
    * registered and a session started outside MADE was unresumable.
    */
   terminalType: TerminalType = "claude",
+  sessionPrefix?: string,
 ): Promise<SessionIndexEntry[]> {
   try {
     let raw: string;
     if (terminalType === "codex" || terminalType === "agy") {
       if (backend === "ssh") {
-        if (terminalType !== "agy") return [];
         const server = useAppStore.getState().servers.find(s => s.id === serverId);
         if (!server?.sshKeyPath || server.authMethod !== "ssh-key") return [];
-        raw = await invoke<string>("read_agy_sessions_index_ssh", {
+        raw = await invoke<string>(terminalType === "agy" ? "read_agy_sessions_index_ssh" : "read_codex_sessions_index_ssh", {
+          sessionPrefix,
           host: server.host, username: server.username, identityFile: server.sshKeyPath,
           remoteProjectPath: projectPath,
         });
         return JSON.parse(raw) as SessionIndexEntry[];
       }
       if (backend === "native") {
-        raw = await invoke<string>("read_cli_sessions_index_native", { terminalType, projectPath });
+        raw = await invoke<string>("read_cli_sessions_index_native", { terminalType, projectPath, sessionPrefix });
       } else if (backend === "windows") {
-        raw = await invoke<string>("read_cli_sessions_index_windows", { terminalType, projectPath });
+        raw = await invoke<string>("read_cli_sessions_index_windows", { terminalType, projectPath, sessionPrefix });
       } else {
         const distro = getCachedDistro();
-        raw = await invoke<string>("read_cli_sessions_index", { terminalType, projectPath, distro: distro || null });
+        raw = await invoke<string>("read_cli_sessions_index", { terminalType, projectPath, sessionPrefix, distro: distro || null });
       }
       if (!raw || raw === "[]") return [];
       return JSON.parse(raw) as SessionIndexEntry[];
@@ -96,13 +97,11 @@ const PRUNE_MIN_AGE_MS = 10 * 60_000;
 /**
  * Drop registry rows whose transcript is gone.
  *
- * Deliberately asks for the COMPLETE id list rather than reusing the entries
- * above: those are capped at the 30 most recent for display, and treating a
- * truncated list as "everything that exists" would delete real sessions from
- * projects with more than 30 of them.
+ * Use the directory inventory independently of visibility in the picker.
  */
 async function pruneDeadSessions(projectPath: string, backend: TerminalBackend): Promise<void> {
   try {
+    const scope = sessionScope("claude", backend, projectPath, backend === "wsl" ? getCachedDistro() ?? "" : "");
     let ids: string[];
     if (backend === "native") {
       ids = await invoke<string[]>("claude_session_ids_native", { projectPath });
@@ -114,7 +113,7 @@ async function pruneDeadSessions(projectPath: string, backend: TerminalBackend):
     }
     // An empty list means "could not look" as often as "nothing there", so the
     // store action treats it as a no-op rather than a licence to wipe.
-    useAppStore.getState().pruneProjectSessions(projectPath, ids, PRUNE_MIN_AGE_MS);
+    useAppStore.getState().pruneProjectSessions(projectPath, ids, PRUNE_MIN_AGE_MS, scope);
   } catch {
     // Never let registry hygiene break the session list.
   }

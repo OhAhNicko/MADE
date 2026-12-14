@@ -171,7 +171,7 @@ const tabProvider: MenuProvider<"tab"> = {
               s.addTabWithLayout(
                 `${t.customName ?? t.name} copy`,
                 t.workingDir,
-                cloneLayoutWithFreshIds(t.layout).layout,
+                cloneLayoutWithFreshIds(t.layout, { stripResume: true }).layout,
                 t.serverId,
               );
             },

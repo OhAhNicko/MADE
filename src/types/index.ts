@@ -141,6 +141,8 @@ export interface PaneLeaf {
   terminalId: string;
   terminalType?: TerminalType;
   sessionResumeId?: string;
+  /** Exact target + id assigned by this pane or deliberately selected in MADE. */
+  sessionBinding?: string;
   /** Per-pane renderer choice. Absent => follow the global
    * `useNativeTerminalRenderer` setting. Persisted with the layout, so a pane
    * opened as native comes back native. See TerminalPane.tsx for precedence. */
@@ -154,6 +156,8 @@ export interface PaneLeaf {
 }
 
 export interface ProjectSession {
+  /** Only a session proven to have originated in this MADE target gets this marker. */
+  madeBinding?: string;
   id: string;          // session resume ID (UUID)
   name: string;        // user-given name or auto-detected from CLI
   type: TerminalType;  // claude | codex | agy
@@ -194,7 +198,7 @@ export interface SessionIndexEntry {
   messageCount: number;
   created: string;   // ISO datetime
   modified: string;  // ISO datetime
-  updatedMs?: number; // Antigravity conversation activity, for fresh pane detection
+  updatedMs?: number; // Antigravity conversation activity, for display
   gitBranch: string;
   isSidechain: boolean;
 }

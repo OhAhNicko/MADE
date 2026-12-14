@@ -498,17 +498,18 @@ export function countLeafPanes(layout: PaneLayout): number {
 export function setSessionResumeIdInLayout(
   layout: PaneLayout,
   terminalId: string,
-  sessionResumeId: string | undefined
+  sessionResumeId: string | undefined,
+  sessionBinding?: string,
 ): PaneLayout {
   if (layout.type === "terminal" && layout.terminalId === terminalId) {
-    return { ...layout, sessionResumeId };
+    return { ...layout, sessionResumeId, sessionBinding };
   }
   if (layout.type === "split") {
     return {
       ...layout,
       children: [
-        setSessionResumeIdInLayout(layout.children[0], terminalId, sessionResumeId),
-        setSessionResumeIdInLayout(layout.children[1], terminalId, sessionResumeId),
+        setSessionResumeIdInLayout(layout.children[0], terminalId, sessionResumeId, sessionBinding),
+        setSessionResumeIdInLayout(layout.children[1], terminalId, sessionResumeId, sessionBinding),
       ] as [PaneLayout, PaneLayout],
     };
   }
@@ -764,6 +765,8 @@ export function cloneLayoutWithFreshIds(
           terminalId: newId,
           terminalType: node.terminalType,
           sessionResumeId: resumeId,
+          sessionBinding: resumeId ? node.sessionBinding : undefined,
+          cwd: node.cwd,
           // Carry the per-pane renderer choice into the clone, so duplicating a
           // tab reproduces its native/xterm mix.
           renderer: node.renderer,

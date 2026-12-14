@@ -723,6 +723,89 @@ pub async fn composer_chat_read(
     .map_err(|e| e.to_string())?
 }
 
+// Read only simple scalar defaults. An unresolved model is left to the
+// CLI's banner. The full config (possibly containing secrets) stays in Rust.
+fn model_defaults(cli: &str, text: &str) -> Value {
+    let safe = |s: &str| !s.is_empty() && s.len() <= 101 &&
+        s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'));
+    if cli != "codex" {
+        let config: Value = serde_json::from_str(text).unwrap_or_default();
+        let model = config["model"].as_str().filter(|s| safe(s));
+        let effort = config["effortLevel"].as_str().filter(|s| safe(s));
+        return json!({ "model": model, "effort": effort, "hasStatusLine": config.get("statusLine").is_some() });
+    }
+
+    let mut section = "";
+    let mut profile = None;
+    let mut values = HashMap::new();
+    let mut status = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            section = line.split('#').next().unwrap_or("").trim();
+            continue;
+        }
+        let Some((key, raw)) = line.split_once('=') else { continue };
+        let key = key.trim();
+        let raw = raw.split('#').next().unwrap_or("").trim();
+        if section == "[tui]" && key == "status_line" {
+            status = serde_json::from_str::<Vec<String>>(&raw.replace('\'', "\"")).ok()
+                .filter(|items| items.len() <= 64 && items.iter().all(|s| safe(s)));
+            continue;
+        }
+        if !matches!(key, "profile" | "model" | "model_reasoning_effort") { continue; }
+        let Some(value) = raw.strip_prefix('"').and_then(|v| v.strip_suffix('"'))
+            .or_else(|| raw.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+            .filter(|s| safe(s)) else { continue };
+        if section.is_empty() && key == "profile" {
+            profile = Some(format!("[profiles.{value}]"));
+        } else if section.is_empty() || section.starts_with("[profiles.") {
+            values.insert((section, key), value);
+        }
+    }
+    let get = |key| profile.as_deref().and_then(|p| values.get(&(p, key)))
+        .or_else(|| values.get(&("", key))).copied();
+    json!({ "model": get("model"), "effort": get("model_reasoning_effort"), "statusLine": status })
+}
+
+#[tauri::command]
+pub async fn composer_model_defaults(cli: String, backend: String, distro: Option<String>) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (relative, guest_file) = match cli.as_str() {
+            "codex" => (".codex/config.toml", r#""${CODEX_HOME:-$HOME/.codex}/config.toml""#),
+            "claude" => (".claude/settings.json", r#""${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json""#),
+            "agy" => (".gemini/antigravity-cli/settings.json", r#""$HOME/.gemini/antigravity-cli/settings.json""#),
+            _ => return Err("Unsupported CLI".into()),
+        };
+        let mut text = String::new();
+        if backend == "wsl" {
+            // Fixed shell expressions, in the selected distro as its default
+            // user. Never scan other home directories for a matching file.
+            let output = super::wsl_command_in(distro.as_deref())
+                .args(["--", "sh", "-c", &format!("head -c 1048576 {guest_file} 2>/dev/null")])
+                .output().map_err(|e| e.to_string())?;
+            if output.status.success() {
+                text = String::from_utf8_lossy(&output.stdout).into_owned();
+            }
+        } else {
+            let home = match backend.as_str() {
+                "windows" => std::env::var_os("USERPROFILE"),
+                "native" => std::env::var_os("HOME"),
+                _ => None,
+            }.ok_or("Missing CLI home")?;
+            let config = match cli.as_str() {
+                "codex" => std::env::var_os("CODEX_HOME").map(|p| PathBuf::from(p).join("config.toml")),
+                "claude" => std::env::var_os("CLAUDE_CONFIG_DIR").map(|p| PathBuf::from(p).join("settings.json")),
+                _ => None,
+            }.filter(|p| p.is_absolute()).unwrap_or_else(|| PathBuf::from(home).join(relative));
+            if let Ok(file) = File::open(config) {
+                file.take(1024 * 1024).read_to_string(&mut text).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(model_defaults(&cli, &text))
+    }).await.map_err(|e| e.to_string())?
+}
+
 // Read the backend's own Codex catalog. Only picker metadata crosses IPC.
 #[tauri::command]
 pub async fn composer_codex_models(
@@ -759,6 +842,28 @@ pub async fn composer_codex_models(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_defaults_are_profile_aware_and_exclude_unrelated_settings() {
+        let config = r#"model = "base"
+profile = "work"
+model_reasoning_effort = 'high'
+[profiles.work]
+model = "selected" # override
+[profiles.other]
+model = "wrong"
+[tui]
+status_line = ["context-used", "git-branch"]
+[mcp_servers.demo.env]
+model = "private"
+secret = "private"
+"#;
+        assert_eq!(model_defaults("codex", config), json!({
+            "model":"selected", "effort":"high", "statusLine":["context-used","git-branch"]
+        }));
+        assert_eq!(model_defaults("claude", r#"{"model":"sonnet","secret":"private"}"#),
+            json!({"model":"sonnet", "effort":null, "hasStatusLine":false}));
+    }
 
     #[test]
     fn codex_exposes_only_public_messages_and_completed_records() {

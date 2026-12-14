@@ -85,7 +85,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
   const follow = useRef(true);
   const cursor = useRef<string | null>(null);
   const mounted = useRef(false);
-  const dialog = inspectDialog(screen.lines);
+  const dialog = inspectDialog(screen.lines, terminalType);
   const signature = JSON.stringify(dialog);
   const terminal = useRef(openTerminal);
   terminal.current = openTerminal;
@@ -180,7 +180,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     try {
       const live = await read();
       if (!mounted.current || !state.isCurrent()) return;
-      if (!live.bottom || JSON.stringify(inspectDialog(live.lines)) !== signature) {
+      if (!live.bottom || JSON.stringify(inspectDialog(live.lines, terminalType)) !== signature) {
         openTerminal();
         return;
       }

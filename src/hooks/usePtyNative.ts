@@ -1,6 +1,10 @@
 import { useEffect, useRef, useCallback } from "react";
 import { invoke, Channel } from "@tauri-apps/api/core";
 import type { TerminalType, TerminalBackend } from "../types";
+import { prepareModelLaunch } from "../lib/composer-launch";
+import type { AgyReading } from "../lib/agy-meter";
+import type { ModelChoice } from "../lib/composer-models";
+import { trackNewSession } from "../lib/session-dedup";
 import { sessionStillExists } from "../lib/session-exists";
 import { claudeSessionIdArgs, firstPromptArgs, getTerminalConfig, getPooledInitCommand, isWslTerminal, toWslPath, getSshCommand, safePaneId } from "../lib/terminal-config";
 import { launchPermission, permissionArgs, type PermissionMode } from "../lib/composer-permissions";
@@ -11,7 +15,7 @@ import { windowsReady } from "../lib/windows-cli-cache";
 import { nativeReady } from "../lib/macos-cli-cache";
 import { useAppStore } from "../store";
 import { takePendingPrompt } from "../store/terminalSlice";
-import { nameTicketSession, peekTicketForTerminal, parkedTicketName } from "../lib/jira-session";
+import { peekTicketForTerminal, parkedTicketName } from "../lib/jira-session";
 import { getShellIntegrationCommand } from "../lib/shell-integration";
 import { installStatuslineWrapper } from "../lib/statusline-setup";
 import { createKeychainUnlockWatcher, needsKeychainUnlock } from "../lib/keychain";
@@ -35,18 +39,17 @@ interface UsePtyNativeOptions {
   onExit: (exitCode: number) => void;
   serverId?: string;
   sessionResumeId?: string;
-  /** Called with the session id MADE ASSIGNED to a freshly-spawned Claude
-   * session (via `--session-id`). Lets the pane claim it directly instead of
-   * guessing it back from the newest .jsonl mtime. */
+  /** Claude launch id or a verified title from this PTY generation. */
   onSessionIdAssigned?: (id: string) => void;
   /** Fired once the PTY process actually exists — the first moment `write()`
    *  can deliver instead of silently dropping (it no-ops while ptyIdRef is
    *  null). Initial-command senders (dev-server auto-start) must key on this,
    *  not on mount or surface creation. */
-  onSpawned?: (permission?: PermissionMode) => void;
+  onSpawned?: (permission?: PermissionMode, choice?: ModelChoice) => void;
   injectShellIntegration?: boolean;
   ready?: boolean;
   restartKey?: number;
+  onAgyReading?: (sample: AgyReading) => void;
   composerArgs?: string[];
   composerPermission?: PermissionMode;
   backend?: TerminalBackend;
@@ -71,6 +74,7 @@ export function usePtyNative({
   injectShellIntegration = false,
   ready = true,
   restartKey = 0,
+  onAgyReading,
   composerArgs = [],
   composerPermission,
   backend: backendProp,
@@ -131,6 +135,8 @@ export function usePtyNative({
 
     const thisSpawnId = ++spawnIdRef.current;
     let cancelled = false;
+    let tracker: ReturnType<typeof trackNewSession>;
+    let assignedId: string | undefined;
 
     const timerId = setTimeout(async () => {
       const currentWorkingDir = workingDirRef.current;
@@ -151,6 +157,7 @@ export function usePtyNative({
         if (isStale()) return;
       }
 
+      let launchedModel: ModelChoice | undefined;
       let command: string;
       let args: string[];
       let cwd: string | undefined;
@@ -163,7 +170,7 @@ export function usePtyNative({
       // Jira ticket panes: name the Claude session after the ticket right at
       // launch (`--name`), so the resume picker and terminal title show
       // SUPPORT-24920 instead of the investigation prompt. Peek, not take —
-      // nameTicketSession still consumes the entry at session-id mint time.
+      // Workspace consumes the entry when the spawned session is bound.
       //
       // Codex and Antigravity ticket panes park too, but claim far less of this:
       // `--name`, `--session-id`, `--permission-mode` and `--fork-session` are
@@ -182,6 +189,14 @@ export function usePtyNative({
         ticket: !!parkedTicket,
       });
 
+      const track = (args: string[], resumeId?: string) => trackNewSession(
+        terminalType, currentWorkingDir, backend, currentServerId, args,
+        id => {
+          if (!isStale() && !sessionResumeIdRef.current) onSessionIdAssignedRef.current?.(id);
+        },
+        reading => { if (!isStale()) onAgyReading?.(reading); },
+        resumeId,
+      );
       if (currentServerId) {
         const server = useAppStore.getState().servers.find((s) => s.id === currentServerId);
         if (!server) {
@@ -209,6 +224,7 @@ export function usePtyNative({
         // parked first prompt as the positional LAST argument. Without these
         // a remote ticket pane spawned silently promptless and railless.
         const remoteClaudeArgs = permissionArgs(terminalType, permission);
+        tracker = track(remoteClaudeArgs, sessionResumeIdRef.current);
         if (parkedTicket && terminalType !== "claude") {
           // Ticket model overrides use the CLI’s own model flag.
           if (parkedTicket.model) remoteClaudeArgs.push(terminalType === "agy" ? "--model" : "-m", parkedTicket.model);
@@ -224,14 +240,12 @@ export function usePtyNative({
               "--fork-session",
               "--session-id", parkedTicket.fork.newSessionId,
             );
-            onSessionIdAssignedRef.current?.(parkedTicket.fork.newSessionId);
-            nameTicketSession(termId, parkedTicket.fork.newSessionId, currentWorkingDir || "");
+            assignedId = parkedTicket.fork.newSessionId;
           } else if (!sessionResumeIdRef.current) {
             const assigned = claudeSessionIdArgs(terminalType, undefined);
             if (assigned.sessionId) {
               remoteClaudeArgs.push(...assigned.args);
-              onSessionIdAssignedRef.current?.(assigned.sessionId);
-              nameTicketSession(termId, assigned.sessionId, currentWorkingDir || "");
+              assignedId = assigned.sessionId;
             }
           }
         }
@@ -246,12 +260,16 @@ export function usePtyNative({
           const assigned = claudeSessionIdArgs(terminalType, undefined);
           if (assigned.sessionId) {
             remoteClaudeArgs.push(...assigned.args);
-            onSessionIdAssignedRef.current?.(assigned.sessionId);
+            assignedId = assigned.sessionId;
           }
         }
         // Must stay LAST — getRemoteExecCommand emits `<resume> <extraArgs>`,
         // so a positional placed earlier would swallow the next flag's value.
-        if (!parkedTicket?.model) remoteClaudeArgs.push(...composerArgs);
+        const launch = await prepareModelLaunch(terminalType, "ssh", composerArgs,
+          !!sessionResumeIdRef.current || !!parkedTicket?.fork, parkedTicket?.model);
+        if (isStale()) return;
+        launchedModel = launch.display;
+        remoteClaudeArgs.push(...launch.args);
         const remotePendingPrompt = takePendingPrompt(termId);
         if (remotePendingPrompt) remoteClaudeArgs.push(...firstPromptArgs(terminalType, remotePendingPrompt));
         const ssh = getSshCommand(
@@ -295,8 +313,7 @@ export function usePtyNative({
               "--fork-session",
               "--session-id", parkedTicket.fork.newSessionId,
             );
-            onSessionIdAssignedRef.current?.(parkedTicket.fork.newSessionId);
-            nameTicketSession(termId, parkedTicket.fork.newSessionId, currentWorkingDir || "");
+            assignedId = parkedTicket.fork.newSessionId;
           }
         }
         // Terminal identity advertised to the CLI (TERM_PROGRAM). Read at
@@ -317,15 +334,18 @@ export function usePtyNative({
             backend ?? "wsl",
             serverIdRef.current,
           );
+          if (isStale() || sessionResumeIdRef.current !== resumeId) return;
           if (!alive) {
             console.warn(
               `[SessionResume] ${resumeId.slice(0, 8)} no longer exists — starting a fresh session instead of dropping into the CLI's resume picker`,
             );
+            const missingId = resumeId;
             resumeId = undefined;
+            sessionResumeIdRef.current = undefined;
             // Drop the dead id so the pane stops retrying it every launch, and
             // unregister it so it stops appearing as an unpickable row in the
             // session picker.
-            useAppStore.getState().removeProjectSession(currentWorkingDir || "", sessionResumeIdRef.current!);
+            useAppStore.getState().removeProjectSession(currentWorkingDir || "", missingId);
             onSessionIdAssignedRef.current?.("");
           }
         }
@@ -333,19 +353,23 @@ export function usePtyNative({
         // the fact (see claudeSessionIdArgs). No-op for every other pane type
         // and for resumes. A fork pane already fixed its id above — passing it
         // as the "resume" id suppresses minting a second one.
+        tracker = track(extraArgs, resumeId);
         const assigned = claudeSessionIdArgs(
           terminalType,
           resumeId ?? parkedTicket?.fork?.newSessionId,
         );
         if (assigned.sessionId) {
           extraArgs.push(...assigned.args);
-          onSessionIdAssignedRef.current?.(assigned.sessionId);
-          nameTicketSession(termId, assigned.sessionId, currentWorkingDir || "");
+          assignedId = assigned.sessionId;
         }
         // First prompt for a Jira ticket pane — see the twin in usePty.ts. Must
         // stay LAST in extraArgs: getTerminalConfig emits `<extraArgs> <resume>`,
         // so a positional placed earlier would swallow `--session-id`'s uuid.
-        if (!parkedTicket?.model) extraArgs.push(...composerArgs);
+        const launch = await prepareModelLaunch(terminalType, backend, composerArgs,
+          !!resumeId || !!parkedTicket?.fork, parkedTicket?.model);
+        if (isStale()) return;
+        launchedModel = launch.display;
+        extraArgs.push(...launch.args);
         const pendingPrompt = takePendingPrompt(termId);
         if (pendingPrompt) extraArgs.push(...firstPromptArgs(terminalType, pendingPrompt));
         cwd = currentWorkingDir || undefined;
@@ -399,16 +423,18 @@ export function usePtyNative({
       // usePty.ts for why — JSON number arrays backlogged the UI thread).
       const onDataChan = new Channel<ArrayBuffer>();
       onDataChan.onmessage = (data) => {
-        if (spawnIdRef.current !== thisSpawnId) return;
+        if (isStale()) return;
         notePtyChunk(data.byteLength);
         const bytes = new Uint8Array(data);
+        tracker?.feed(bytes);
         kcWatcher?.(bytes);
         onDataRef.current(bytes);
       };
 
       const onExitChan = new Channel<number>();
       onExitChan.onmessage = (code) => {
-        if (spawnIdRef.current !== thisSpawnId) return;
+        if (isStale()) return;
+        tracker?.stop();
         onExitRef.current(code);
       };
 
@@ -436,6 +462,7 @@ export function usePtyNative({
         }
 
         if (id === undefined) {
+          if (isStale()) return;
           console.log(`[PTY] normal spawn for ${terminalType} (pool skipped or empty)`);
           id = await invoke<number>("pty_spawn", {
             command,
@@ -467,6 +494,7 @@ export function usePtyNative({
 
         console.log(`[PTY] ${terminalType} spawned in ${(performance.now() - tSpawn).toFixed(0)}ms`);
         ptyIdRef.current = id;
+        if (assignedId) onSessionIdAssignedRef.current?.(assignedId);
 
         // Attach to native term if requested. Attempts once per spawn;
         // if attachTo is still null here, the effect above will wire it
@@ -488,7 +516,7 @@ export function usePtyNative({
           invoke("pty_resize", { ptyId: id, cols: pc, rows: pr });
         }
 
-        onSpawnedRef.current?.(permission);
+        onSpawnedRef.current?.(permission, launchedModel);
 
         if (currentInjectShellIntegration) {
           setTimeout(() => {
@@ -510,6 +538,7 @@ export function usePtyNative({
 
     return () => {
       cancelled = true;
+      tracker?.stop();
       clearTimeout(timerId);
       const id = ptyIdRef.current;
       const attached = attachedTermIdRef.current;

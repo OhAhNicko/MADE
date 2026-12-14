@@ -17,6 +17,16 @@ import type { AiCli, CliStatus } from "./cli-availability";
 
 export interface CliInstallRequest {
   cli: AiCli;
+  signIn?: boolean;
+  /** A pane already in the CLI's login flow. Never start a second login
+   * process for that pane or send its codes to the chat composer. */
+  attached?: {
+    read: () => Promise<{ lines: string[]; bottom: boolean }>;
+    write: (keys: string) => void;
+    current: () => boolean;
+    signal: AbortSignal;
+    onDismiss: () => void;
+  };
   backend: TerminalBackend;
   /** Which remote server, when `backend` is "ssh". */
   serverId?: string;
