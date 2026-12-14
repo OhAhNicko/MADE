@@ -254,22 +254,17 @@ export default function Workspace({ tab }: WorkspaceProps) {
     [tab.id, tab.layout, tab.selectedJiraTicket, updateTabLayout],
   );
 
-  // Auto-activate the first terminal on mount so at least one pane starts
-  // as "active" and its MadeComposer initializes properly via Case 1.
-  // The GLOBAL claim is gated on this tab being the active one: every tab's
-  // Workspace mounts (session restore mounts them all at once), and a
-  // background tab claiming the global active terminal re-targets
-  // screenshot/paste insertion at a pane in another project.
+  // Restored terminals can register after their layout mounts. Select a
+  // visible live pane when they arrive or when the previous pane closes.
+  // Only the active tab may make the global claim in the effect below.
+  const availableIds = allTerminalIds.filter(id => terminals[id] &&
+    (!tab.isJiraProject || displayedJiraTerminalIds?.has(id)));
+  const nextActiveId = activeTerminalId && availableIds.includes(activeTerminalId)
+    ? activeTerminalId
+    : availableIds.find(id => terminals[id].isActive) ?? availableIds[0] ?? null;
   useEffect(() => {
-    if (activeTerminalId === null && allTerminalIds.length > 0) {
-      const firstId = allTerminalIds[0];
-      if (terminals[firstId]) {
-        setLocalActiveTerminal(firstId);
-        if (isTabActive) setActiveTerminal(firstId);
-      }
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [allTerminalIds]);
+    if (nextActiveId !== activeTerminalId) setLocalActiveTerminal(nextActiveId);
+  }, [activeTerminalId, nextActiveId]);
 
   // Re-assert the global active terminal when this tab becomes the active
   // one. Tab switches don't go through a pane click, so without this the
@@ -277,10 +272,10 @@ export default function Workspace({ tab }: WorkspaceProps) {
   // caret-targeted insertion (screenshots, clipboard images) would refuse to
   // run — or worse, older code paths would write into the hidden pane.
   useEffect(() => {
-    if (!isTabActive || activeTerminalId === null) return;
-    const t = useAppStore.getState().terminals[activeTerminalId];
-    if (t && !t.isActive) setActiveTerminal(activeTerminalId);
-  }, [isTabActive, activeTerminalId, setActiveTerminal]);
+    if (!isTabActive || nextActiveId === null) return;
+    const t = useAppStore.getState().terminals[nextActiveId];
+    if (t && !t.isActive) setActiveTerminal(nextActiveId);
+  }, [isTabActive, nextActiveId, setActiveTerminal]);
 
   // Persistent slot divs per terminal — survive layout restructures
   const slotMapRef = useRef<Map<string, HTMLDivElement>>(new Map());
@@ -930,7 +925,10 @@ export default function Workspace({ tab }: WorkspaceProps) {
   // different tab, so we route through this tab's own activeTerminalId.
   useEffect(() => {
     const focusActivePane = () => {
-      if (!activeTerminalId) return;
+      if (!activeTerminalId || useAppStore.getState().activeTabId !== tab.id) return;
+      // Chat has its own focus restoration. The first textarea in an
+      // xterm pane is the hidden terminal input, even while Chat is open.
+      if (slotMapRef.current.get(activeTerminalId)?.querySelector(".mc-dock[data-composer]")) return;
       const paneEl = document.querySelector(`[data-terminal-id="${activeTerminalId}"]`);
       if (!paneEl) return;
       // xterm's textarea lives inside containerRef and precedes the composer

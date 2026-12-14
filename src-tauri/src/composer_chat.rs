@@ -121,10 +121,24 @@ fn call(out: &mut Vec<Value>, id: &Value, name: &Value, args: &Value) {
         }
     }
     let role = if agent { "agent" } else { "command" };
-    out.push(json!({"role":role, "id":id.as_str(), "text":label}));
+    // Record a public category for live status. Only the existing safe
+    // display label crosses IPC, never the full arguments or tool input.
+    let mut entry = json!({"role":role, "id":id.as_str(), "text":label});
+    let action = match name {
+        "exec_command" | "shell_command" | "shell" | "Bash" | "run_shell_command" | "run_command" | "exec" => "command",
+        "Read" | "read_file" | "view_file" | "view_file_outline" => "read",
+        "Write" | "Edit" | "MultiEdit" | "apply_patch" | "replace_file_content"
+        | "multi_replace_file_content" | "write_to_file" => "edit",
+        "Glob" | "Grep" | "grep_search" | "find_by_name" | "search" | "WebSearch" | "web_search" => "search",
+        "spawn_agent" | "Task" | "Agent" | "send_message" | "wait_agent" | "followup_task"
+        | "close_agent" | "interrupt_agent" | "list_agents" => "coordinate",
+        _ => "",
+    };
+    if !action.is_empty() { entry["action"] = json!(action); }
+    out.push(entry);
 }
 
-fn result(out: &mut Vec<Value>, id: &Value, body: &Value) {
+fn result(out: &mut Vec<Value>, id: &Value, body: &Value, failed: bool) {
     let Some(id) = id.as_str() else { return };
     let images = part_images(body);
     if !images.is_empty() {
@@ -133,12 +147,13 @@ fn result(out: &mut Vec<Value>, id: &Value, body: &Value) {
     }
     let raw = content(body);
     let output = limited(&raw, 8192);
-    if let Some(row) = out.iter_mut().rev().find(|row| row["id"] == id) {
-        row["output"] = Value::String(output);
-    } else {
-        // The call can be in a previous poll. The receiver patches it by id.
-        out.push(json!({"role":"command", "id":id, "text":"", "output":output}));
-    }
+    // A previous poll may own the call. Patch it by id in either case.
+    let index = out.iter().rposition(|row| row["id"] == id).unwrap_or_else(|| {
+        out.push(json!({"role":"command", "id":id, "text":""}));
+        out.len() - 1
+    });
+    out[index]["output"] = Value::String(output);
+    if failed { out[index]["failed"] = json!(true); }
 }
 
 // Only accept structured image fields from public transcript events. In
@@ -361,7 +376,7 @@ fn codex(out: &mut Vec<Value>, row: &Value) {
             );
         }
         (Some("response_item"), Some("function_call_output" | "custom_tool_call_output")) => {
-            result(out, &p["call_id"], &p["output"]);
+            result(out, &p["call_id"], &p["output"], p["is_error"] == true || p["status"] == "failed");
         }
         _ => {}
     }
@@ -419,7 +434,7 @@ fn claude(out: &mut Vec<Value>, row: &Value) {
                     image_activity(out, &Value::Null, true, part_images(p))
                 }
                 Some("tool_use") => call(out, &p["id"], &p["name"], &p["input"]),
-                Some("tool_result") => result(out, &p["tool_use_id"], &p["content"]),
+                Some("tool_result") => result(out, &p["tool_use_id"], &p["content"], p["is_error"] == true),
                 _ => {}
             }
         }
@@ -472,6 +487,8 @@ fn agy(out: &mut Vec<Value>, row: &Value) {
                 assistant_message(out, &row["content"], phase);
             }
             for tool in row["tool_calls"].as_array().into_iter().flatten() {
+                // Checklist updates have their own activity surface.
+                if tool["name"] == "update_steps" { continue; }
                 // Short transcripts JSON-encode each argument separately.
                 let arg = |key: &str| {
                     let raw = tool["args"][key].as_str()?;
@@ -514,11 +531,26 @@ fn parse_record(cli: &str, bytes: &[u8], out: &mut Vec<Value>) {
 }
 
 fn parse_public(cli: &str, row: &Value, out: &mut Vec<Value>) {
+    let start = out.len();
     match cli {
         "codex" => codex(out, row),
         "claude" => claude(out, row),
         "agy" => agy(out, row),
         _ => {}
+    }
+    // Preserve historical timing across reloads. A provider duration takes
+    // priority over the difference between public message timestamps.
+    for entry in &mut out[start..] {
+        if matches!(entry["role"].as_str(), Some("assistant" | "user" | "complete")) {
+            if let Some(at) = activity::timestamp(row) { entry["at"] = json!(at); }
+        }
+        if entry["role"] == "complete" {
+            if let Some(ms) = row["payload"]["duration_ms"].as_u64()
+                .or_else(|| row["durationMs"].as_u64()).or_else(|| row["duration_ms"].as_u64())
+            {
+                entry["durationMs"] = json!(ms);
+            }
+        }
     }
 }
 
@@ -933,6 +965,29 @@ secret = "private"
     }
 
     #[test]
+    fn progress_uses_public_timestamps_and_explicit_command_results() {
+        let mut out = vec![];
+        parse_public("codex", &json!({"timestamp":"2026-12-14T20:01:00Z","type":"event_msg",
+            "payload":{"type":"user_message","message":"Run tests"}}), &mut out);
+        parse_public("codex", &json!({"type":"response_item","payload":{"type":"function_call",
+            "name":"exec_command","call_id":"job","arguments":{"cmd":"npm test"}}}), &mut out);
+        parse_public("codex", &json!({"type":"response_item","payload":{"type":"function_call_output",
+            "call_id":"job","output":"","status":"failed"}}), &mut out);
+        parse_public("codex", &json!({"timestamp":"2026-12-14T20:01:15Z","type":"event_msg",
+            "payload":{"type":"task_complete","duration_ms":14300,"last_agent_message":"duplicate"}}), &mut out);
+        assert_eq!(out[0]["at"], "2026-12-14T20:01:00Z");
+        assert_eq!(out[1]["action"], "command");
+        assert_eq!(out[1]["output"], "");
+        assert_eq!(out[1]["failed"], true);
+        assert_eq!(out[2]["durationMs"], 14300);
+        assert_eq!(out[2]["text"], "");
+        let mut agy = vec![];
+        parse_public("agy", &json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE",
+            "created_at":"2026-12-14T19:00:30Z","content":"Check this"}), &mut agy);
+        assert_eq!(agy[0]["at"], "2026-12-14T19:00:30Z");
+    }
+
+    #[test]
     fn codex_exposes_only_public_messages_and_completed_records() {
         let data = concat!(
             "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"developer\",\"content\":[{\"type\":\"text\",\"text\":\"hidden\"}]}}\n",
@@ -994,7 +1049,7 @@ secret = "private"
         assert_eq!(out, vec![
             json!({"role":"assistant","text":"Checking","phase":"progress"}),
             json!({"role":"assistant","text":"Running","phase":"progress"}),
-            json!({"role":"command","id":"cmd","text":"ls"}),
+            json!({"role":"command","id":"cmd","text":"ls","action":"command"}),
             json!({"role":"assistant","text":"Answer","phase":"final"}),
             json!({"role":"complete","text":""}),
         ]);
@@ -1009,7 +1064,7 @@ secret = "private"
             "content":"Answer","tool_calls":[]}));
         assert_eq!(out, vec![
             json!({"role":"assistant","text":"Checking","phase":"progress"}),
-            json!({"role":"command","id":"a","text":"search"}),
+            json!({"role":"command","id":"a","text":"search","action":"search"}),
             json!({"role":"assistant","text":"Answer","phase":"final"}),
         ]);
     }
@@ -1035,7 +1090,7 @@ secret = "private"
         assert_eq!(
             out,
             vec![
-                json!({"role":"command","id":"c","text":"ls","output":"ok"}),
+                json!({"role":"command","id":"c","text":"ls","action":"command","output":"ok"}),
                 json!({"role":"assistant","text":"shown"})
             ]
         );
@@ -1130,7 +1185,7 @@ secret = "private"
             out,
             vec![
                 json!({"role":"user","text":"Check the build"}),
-                json!({"role":"command","id":null,"text":"npm run build"}),
+                json!({"role":"command","id":null,"text":"npm run build","action":"command"}),
                 json!({"role":"image","id":null,"text":"Viewed image","images":[{"path":"/tmp/shot.png"}]}),
                 json!({"role":"assistant","text":"Passed","phase":"final"}),
             ]

@@ -7,8 +7,8 @@ fn identifier(value: &Value) -> Option<&str> {
     value.as_str().filter(|s| !s.is_empty() && s.len() <= 160 && !s.chars().any(char::is_control))
 }
 
-fn timestamp(row: &Value) -> Option<&str> {
-    row["timestamp"].as_str().filter(|s| {
+pub(super) fn timestamp(row: &Value) -> Option<&str> {
+    row["timestamp"].as_str().or_else(|| row["created_at"].as_str()).filter(|s| {
         s.len() <= 40 && s.bytes().all(|b| b.is_ascii_digit() || b"-T:.+Z".contains(&b))
     })
 }
@@ -116,6 +116,15 @@ fn claude(out: &mut Vec<Value>, row: &Value) {
         boundary(out, "end", row);
         return;
     }
+    if row["type"] == "user" {
+        let body = &message["content"];
+        if body.as_str().is_some_and(|s| !s.trim().is_empty() && !s.trim_start().starts_with('<'))
+            || body.as_array().is_some_and(|parts| parts.iter().any(|p| p["type"] == "text")
+                && !parts.iter().any(|p| p["type"] == "tool_result"))
+        {
+            boundary(out, "turn", row);
+        }
+    }
     let Some(parts) = message["content"].as_array() else { return };
     for part in parts {
         if row["type"] == "assistant" && part["type"] == "tool_use"
@@ -135,10 +144,58 @@ fn claude(out: &mut Vec<Value>, row: &Value) {
     }
 }
 
+// Antigravity emits a complete replacement snapshot. Some releases
+// separately JSON-encode the steps argument. Only the public checklist
+// titles and states belong in the pane, never private planner fields.
+fn agy_steps(value: &Value) -> Option<Vec<Value>> {
+    let decoded;
+    let value = if let Some(raw) = value.as_str() {
+        if raw.len() > 256 * 1024 { return None; }
+        decoded = serde_json::from_str::<Value>(raw).ok()?;
+        &decoded
+    } else {
+        value
+    };
+    let items = value.as_array()?;
+    if items.len() > 128 { return None; }
+    items.iter().map(|step| {
+        let title = step["title"].as_str()?.split_whitespace().collect::<Vec<_>>().join(" ");
+        let status = step["status"].as_str()?;
+        if title.is_empty() || !matches!(status, "pending" | "in_progress" | "done" | "skipped" | "failed") {
+            return None;
+        }
+        Some(json!({"title":limited(&title, 512), "status":status}))
+    }).collect()
+}
+
+fn agy(out: &mut Vec<Value>, row: &Value) {
+    if row["status"] != "DONE" { return; }
+    match (row["type"].as_str(), row["source"].as_str()) {
+        (Some("USER_INPUT"), Some("USER_EXPLICIT")) => boundary(out, "turn", row),
+        (Some("PLANNER_RESPONSE"), Some("MODEL")) => {
+            if row["tool_calls"].is_null() || row["tool_calls"].as_array().is_some_and(Vec::is_empty) {
+                if row["content"].as_str().is_some_and(|s| !s.trim().is_empty()) {
+                    boundary(out, "end", row);
+                }
+                return;
+            }
+            for tool in row["tool_calls"].as_array().into_iter().flatten() {
+                if tool["name"] != "update_steps" { continue; }
+                if let Some(steps) = agy_steps(&tool["args"]["steps"]) {
+                    out.retain(|event| event["kind"] != "steps");
+                    out.push(json!({"kind":"steps", "steps":steps}));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(super) fn collect(cli: &str, row: &Value, out: &mut Vec<Value>) {
     match cli {
         "codex" => codex(out, row),
         "claude" => claude(out, row),
+        "agy" => agy(out, row),
         _ => {}
     }
 }
@@ -146,6 +203,37 @@ pub(super) fn collect(cli: &str, row: &Value, out: &mut Vec<Value>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_replaces_steps_and_exposes_only_titles_and_statuses() {
+        let mut events = vec![];
+        let step = json!({"title":"Run tests", "status":"in_progress", "hidden":"private"});
+        let mut row = json!({"type":"PLANNER_RESPONSE", "source":"MODEL", "status":"DONE",
+            "thinking":"private", "tool_calls":[{"name":"update_steps","args":{"steps":[step]}}]});
+        collect("agy", &row, &mut events);
+        assert_eq!(events, [json!({"kind":"steps","steps":[{"title":"Run tests","status":"in_progress"}]})]);
+        row["tool_calls"][0]["args"]["steps"] = json!(r#"[{"title":"Run tests","status":"done"}]"#);
+        collect("agy", &row, &mut events);
+        assert_eq!(events, [json!({"kind":"steps","steps":[{"title":"Run tests","status":"done"}]})]);
+        row["content"] = json!("Finished");
+        row["tool_calls"] = json!([]);
+        collect("agy", &row, &mut events);
+        assert_eq!(events, [json!({"kind":"end","at":null})]);
+    }
+
+    #[test]
+    fn antigravity_ignores_partial_private_or_malformed_steps() {
+        assert!(agy_steps(&json!("not JSON")).is_none());
+        assert!(agy_steps(&json!([{"status":"other","title":"do not display"}])).is_none());
+        let mut events = vec![];
+        for (source, status) in [("SYSTEM","DONE"), ("MODEL","RUNNING")] {
+            collect("agy", &json!({"type":"PLANNER_RESPONSE","source":source,"status":status,
+                "tool_calls":[{"name":"update_steps","args":{"steps":[]}}]}), &mut events);
+        }
+        assert!(events.is_empty());
+        collect("agy", &json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE"}), &mut events);
+        assert_eq!(events, [json!({"kind":"turn","at":null})]);
+    }
 
     #[test]
     fn codex_uses_child_identity_across_different_call_ids() {

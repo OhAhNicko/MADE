@@ -1,6 +1,7 @@
 import type { TerminalType } from "../types";
 import { inspectDialog } from "./composer-dialog.ts";
 import { loginPrompt } from "./cli-login.ts";
+import { matchesAgyChoice } from "./agy-models.ts";
 import { codexFooter } from "./cli-statusline.ts";
 import { validSlug, type ModelChoice } from "./composer-models.ts";
 
@@ -10,9 +11,11 @@ export interface ModelChange {
   kind: ChangeKind;
   choice: ModelChoice;
   speed?: "fast" | "standard";
+  /** Exact display label for an Antigravity catalog variant. */
+  variantName?: string;
 }
 
-export function changeCommand(cli: TerminalType, { choice, kind, speed }: ModelChange) {
+export function changeCommand(cli: TerminalType, { choice, kind, speed, variantName }: ModelChange) {
   const { id, effort } = choice;
   if (!validSlug(id) || (effort && !validSlug(effort))) return;
   if (cli === "codex") {
@@ -22,11 +25,14 @@ export function changeCommand(cli: TerminalType, { choice, kind, speed }: ModelC
     return parts.join(" ");
   }
   if (cli !== "claude" && cli !== "agy") return;
-  if (kind === "model") return "/model " + id;
+  // With variant ids the effort is part of the id itself. Extra words
+  // after /model <id> would start a one-off prompt in Antigravity.
+  if (kind === "model" || (cli === "agy" && variantName)) return "/model " + id;
   if (kind === "effort" && effort && effort !== "default") return "/effort " + effort;
 }
 
 const rule = /^[─━═]{3,}$/u;
+const agyRule = /^[─━═]{3,}\s+ctx\s+[\d.,]+[kmg%]?(?:\/[\d.,]+[kmg]?)?\s+[─━═]+$/iu;
 const trim = (line: string) => line.trim().replace(/^[│┃]\s*|\s*[│┃]$/gu, "").trim();
 
 /** A selection on an approval screen can have the same chevron. Require
@@ -42,11 +48,10 @@ export function editorText(cli: TerminalType, screen: Screen) {
   const prompt = cli === "codex" ? /^[›»](?:\s|$)/u : cli === "claude" ? /^❯(?:\s|$)/u : /^>(?:\s|$)/;
   for (let i = lines.length - 1; i >= Math.max(0, lines.length - 16); i--) {
     if (!prompt.test(lines[i])) continue;
-    if (cli === "agy") {
-      if (!/^[│┃]/u.test(screen.lines[i].trimStart())) return;
+    if (cli === "agy" && /^[│┃]/u.test(screen.lines[i].trimStart())) {
       return lines[i].slice(1).trim();
     }
-    const end = lines.findIndex((line, n) => n > i && rule.test(line));
+    const end = lines.findIndex((line, n) => n > i && (rule.test(line) || (cli === "agy" && agyRule.test(line))));
     if (i < 1 || !rule.test(lines[i - 1]) || end < 0) return;
     return [lines[i].slice(1).trim(), ...lines.slice(i + 1, end)].join(" ").trim();
   }
@@ -85,6 +90,14 @@ export function changeResult(cli: TerminalType, change: ModelChange, before: str
     if (!change.speed && current?.id.toLowerCase() === id.toLowerCase() &&
         (!effort || current.effort === effort) &&
         (current.id !== previous?.id || current.effort !== previous?.effort)) return "applied";
+    return;
+  }
+  if (cli === "agy" && change.variantName) {
+    const matches = (text: string) => text.split("\n").filter(line => {
+      const match = /^(?:[✓✔●✦]\s*)?model (?:already )?set to\s+(.+?)\.?$/i.exec(line);
+      return match && matchesAgyChoice({ id: match[1] }, change.choice, change.variantName);
+    }).length;
+    if (matches(next) > matches(old)) return "applied";
     return;
   }
   const escaped = (change.kind === "model" ? id : effort)?.toLowerCase().replace(/\./g, "\\.");
@@ -134,9 +147,9 @@ export async function changeLive(cli: TerminalType, change: ModelChange,
       // Antigravity can acknowledge with a display name rather than the
       // requested slug. Its pane-specific title also reports the actual id.
       const live = observed?.();
-      if (cli === "agy" && live && live.id === change.choice.id &&
-          (change.kind === "model" ? live.id !== initial?.id :
-            live.effort === change.choice.effort && live.effort !== initial?.effort)) return "applied";
+      if (cli === "agy" && live && matchesAgyChoice(live, change.choice, change.variantName) &&
+          (live.id !== initial?.id || live.effort !== initial?.effort) &&
+          (change.kind !== "effort" || change.variantName || live.effort === change.choice.effort)) return "applied";
     }
     return "review";
   }

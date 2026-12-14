@@ -2133,6 +2133,7 @@ export default function TerminalPane({
           approval card anchors to, the same rect a native pane's anchor div is. */}
       <div
         className={composer.docked ? "mc-surface" : "flex-1 min-h-0 relative"}
+        data-active-chat={chat && paneCount > 1 && liftActive && !nonTerminalPaneActive ? "" : undefined}
         data-terminal-surface
         style={chat ? undefined : { backgroundColor: containerBg }}
       >

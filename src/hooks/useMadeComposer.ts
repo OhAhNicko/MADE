@@ -83,21 +83,26 @@ export function useMadeComposer(type: TerminalType, available: boolean, nativeId
     const content = text;
     const delay = type === "claude" ? 150 + Math.min(Math.max(0, content.length - 200), 1850) : 80;
     write("\x1b[200~" + content + "\x1b[201~");
-    window.setTimeout(async () => {
-      if (!isCurrent()) return;
+    const finish = async () => {
+      if (!isCurrent()) return false;
       const live = await read().catch(() => null);
-      if (!isCurrent()) return;
+      if (!isCurrent()) return false;
       pasting.current = null;
-      // An approval can arrive between paste and Enter. Let the user
-      // decide what to submit in the terminal if the screen changed modes.
+      // An approval can arrive between paste and Enter. Keep the draft
+      // in v2 when Antigravity needs an explicit decision instead.
       if (!live || inspectDialog(live.lines, type).kind !== "none") {
-        setTerminal(true);
-        return;
+        if (type !== "agy" || !docked) setTerminal(true);
+        return false;
       }
       const clear = /^\/clear$/i.test(text.trim()) || (type === "claude" && text.trim() === "/reset");
       clearUntil.current = docked && clear ? Date.now() + 15000 : 0;
       write("\r");
-    }, delay);
+      return true;
+    };
+    if (type === "agy" && docked) {
+      return new Promise<void>(resolve => setTimeout(resolve, delay)).then(finish);
+    }
+    window.setTimeout(finish, delay);
     return true;
   }
   return { clearVersion, consumeClear, isPasting: () => !!pty && pasting.current === pty,

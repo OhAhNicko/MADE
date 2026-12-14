@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { LuCheck, LuCircle, LuCircleAlert, LuCircleCheck, LuDownload, LuCopy, LuLoaderCircle, LuPause, LuPlay, LuX } from "react-icons/lu";
+import { LuCheck, LuChevronDown, LuCircle, LuCircleAlert, LuCircleCheck, LuDownload, LuCopy, LuLoaderCircle, LuPause, LuPlay, LuX } from "react-icons/lu";
+import type { Checklist } from "../lib/agy-steps";
 import type { QueueController } from "../hooks/usePromptQueue";
 import type { ComposerState } from "../hooks/useMadeComposer";
 import { elapsedLabel } from "../lib/composer-activity";
@@ -13,9 +14,12 @@ interface Props {
   queue: QueueController;
   state: ComposerState;
   openTerminal: () => void;
+  steps?: Checklist;
+  action: string;
+  agents: number;
 }
 
-export default function QueueDashboard({ queue, state, openTerminal }: Props) {
+export default function QueueDashboard({ queue, state, openTerminal, steps, action, agents }: Props) {
   const { run, active, notice, error, power } = queue;
   const [now, setNow] = useState(Date.now);
   const [message, setMessage] = useState("");
@@ -33,7 +37,10 @@ export default function QueueDashboard({ queue, state, openTerminal }: Props) {
   const blocked = run.results.length - done;
   const permitted = state.ready && allowsPromptList(state.launchedPermission);
   const stage = waiting ? "Waiting" : !run.sent ? "Queued" : !run.received ? "Sending…"
-    : run.mode === "report" ? "Reporting" : run.estimate != null ? `~${run.estimate}%` : "Working";
+    : run.mode === "report" ? "Reporting" : steps ? `${steps.done}/${steps.total} steps`
+    : run.estimate != null ? `~${run.estimate}%` : "Working";
+  const activity = active && run.received && !notice && !waiting && (steps?.action || (action !== "Working…" && action));
+  const runName = "prompt-report-" + run.id.slice(0, 8) + ".md";
   const report = queueReport(run);
   const title = run.ended ? (blocked || run.suite?.status !== "pass" ? "Needs review" : "Complete")
     : run.paused ? "Paused" : review ? "Final tests" : "Prompt list";
@@ -44,7 +51,7 @@ export default function QueueDashboard({ queue, state, openTerminal }: Props) {
         await navigator.clipboard.writeText(report);
         setMessage("Report copied");
       } else {
-        await saveMarkdown(`prompt-report-${run!.id.slice(0, 8)}.md`, "Save prompt list report", report);
+        await saveMarkdown(runName, "Save prompt list report", report);
       }
     } catch (e) { setMessage("Could not export the report. " + String(e)); }
   }
@@ -77,6 +84,7 @@ export default function QueueDashboard({ queue, state, openTerminal }: Props) {
             <span title={text}>{heading(text)}</span>
             <small>{result ? (result.status === "blocked" ? "Blocked" : elapsedLabel(0, result.duration))
               : current ? (active ? stage : "Paused") : ""}</small>
+            {result && <LuChevronDown className="mq-chevron"/>}
           </summary>
           <div className="mq-detail">{result ? result.body : text}</div>
         </details>;
@@ -86,11 +94,12 @@ export default function QueueDashboard({ queue, state, openTerminal }: Props) {
       <summary>
         {run.suite ? (run.suite.status === "pass" ? <LuCheck className="mq-done"/> : <LuCircleAlert className="mq-problem"/>)
           : active && !waiting ? <LuLoaderCircle className="mq-spin"/> : <LuCircle/>}
-        <span>Focused test suite</span><small>{run.suite?.status ?? (active ? stage : "Paused")}</small>
+        <span>Focused test suite</span><small>{run.suite?.status ?? (active ? stage : "Paused")}</small><LuChevronDown className="mq-chevron"/>
       </summary>
       <div className="mq-detail">{run.suite?.body ?? "Checking the combined changes across affected files and features."}</div>
     </details>}
     <div role="status" aria-live="polite">
+      {activity && <p>{activity}</p>}
       {(run.paused || notice || error) && <p>{error || run.paused || notice}</p>}
       {waiting && <p>{run.retryReason} · Retry {run.retries}/2 at {new Date(run.retryAt!).toLocaleString()}</p>}
       {run.paused && !permitted && <p>Choose Auto or Full access in Permissions before resuming.</p>}
@@ -98,7 +107,7 @@ export default function QueueDashboard({ queue, state, openTerminal }: Props) {
     </div>
     <footer>
       {run.paused && !run.ended && <button className="mq-resume" disabled={!permitted} onClick={resume}><LuPlay/>Resume</button>}
-      {active && <small>{[run.team && "Team requested", power].filter(Boolean).join(" · ")}</small>}
+      {active && <small>{[agents ? `${agents} active helpers` : run.team && "Team requested", power].filter(Boolean).join(" · ")}</small>}
       {!run.ended && <button onClick={openTerminal}>Terminal</button>}
       {(!active || run.results.length > 0) && <>
         <button aria-label="Copy report" data-tooltip="Copy report" onClick={() => exportReport(true)}><LuCopy/></button>

@@ -16,6 +16,10 @@ export interface ChatMessage {
   text: string;
   id?: string;
   output?: string;
+  at?: string | number;
+  durationMs?: number;
+  action?: "command" | "coordinate" | "read" | "edit" | "search";
+  failed?: boolean;
 }
 
 /** Local presentation events live only for this open conversation. Keep

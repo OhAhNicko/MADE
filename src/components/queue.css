@@ -19,6 +19,8 @@
 .mq svg { flex: none; width: 15px; height: 15px; }
 .mq .mq-done { color: #50d798; }
 .mq .mq-problem { color: #ff9090; }
+.mq .mq-chevron { width: 12px; height: 12px; }
+.mq details[open] .mq-chevron { transform: rotate(180deg); }
 .mq .mq-spin { color: white; animation: mq-rotate 1.2s linear infinite; }
 @keyframes mq-rotate { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .mq .mq-spin { animation: none; } }

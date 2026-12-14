@@ -49,6 +49,8 @@ use std::time::{Duration, Instant};
 
 use tauri::ipc::Channel;
 
+pub(crate) mod agy_models;
+
 /// Hard ceiling for one install step. A cold `npm install -g` on a slow remote
 /// box is minutes, not seconds; anything past this is wedged, not slow.
 const STEP_DEADLINE: Duration = Duration::from_secs(600);

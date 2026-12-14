@@ -1,6 +1,11 @@
-import { memo, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import ComposerReply from "./ComposerReply";
 import ComposerActivity from "./ComposerActivity";
+import { LiveStatus, TurnTime } from "./ComposerProgress";
+import { commandSummary, messageTime, progressLabel, screenAction, turnProgress } from "../lib/composer-progress";
+import ComposerApproval from "./ComposerApproval";
+import ComposerSteps from "./ComposerSteps";
+import { checklist, screenChecklist } from "../lib/agy-steps";
 import { emptyActivity, showActivity, updateActivity, type ActivityUpdate } from "../lib/composer-activity";
 import type { ComposerLinkTarget } from "../lib/composer-links";
 import { liveExchange, observeReply, queueTurn, reconcileTurns, visibleLiveRows, type LiveTurn, type Sent } from "../lib/composer-live";
@@ -181,18 +186,19 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     return () => { mounted.current = false; };
   }, [visible]);
   useEffect(() => {
-    if (!visible || dialog.kind === "none" || (screen.bottom && dialog.kind === "question")) return;
+    if (!visible || terminalType === "agy" || dialog.kind === "none" || (screen.bottom && dialog.kind === "question")) return;
     // Allow a partial TUI redraw to finish before handing off to Terminal.
     const timer = setTimeout(() => terminal.current(), 450);
     return () => clearTimeout(timer);
-  }, [visible, dialog.kind, screen.bottom]);
+  }, [visible, dialog.kind, screen.bottom, terminalType]);
   useEffect(() => {
     if (!visible) return;
-    const tick = () => setBusy(isTerminalActive(terminalId));
+    const tick = () => setBusy(isTerminalActive(terminalId) ||
+      (!!lastSent.current && Date.now() - lastSent.current.at < 3000));
     tick();
     const timer = setInterval(tick, 750);
     return () => clearInterval(timer);
-  }, [terminalId, visible]);
+  }, [terminalId, visible, sent]);
   // Opening Chat can be the first event after a terminal-only /resume.
   // Don't wait for the user to send another message to identify this PTY.
   useEffect(() => {
@@ -286,17 +292,24 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
   const mediaRows = useMemo(() => [
     ...olderImages, ...rendered, { role: "user" as const, text: "", images: sentImages },
   ], [olderImages, rendered, sentImages]);
-  const started = rows.length > 0 || liveTurns.length > 0 || activity.agents.length > 0;
+  const started = rows.length > 0 || liveTurns.length > 0 || activity.agents.length > 0 || !!activity.steps?.length;
   const waiting = liveTurns.some(turn => !turn.reply);
   const recovering = (expectHistory || (!!sessionId && status === "error")) && !rendered.some(row => row.role === "user" || row.role === "assistant");
   const currentTurn = liveTurns[liveTurns.length - 1];
-  const final = (currentTurn?.reply ?? rows[rows.length - 1])?.phase === "final";
-  const running = visible && state.ready && started && dialog.kind === "none" &&
-    showActivity(activity, busy, screen.bottom && hasWorkingMarker(terminalType, screen.lines), waiting, final);
+  const working = screen.bottom && hasWorkingMarker(terminalType, screen.lines);
+  const showingWork = visible && state.ready && dialog.kind === "none";
+  const liveSteps = terminalType === "agy" && showingWork && working ? screenChecklist(screen.lines) : undefined;
+  const signal = showingWork && working ? screenAction(screen.lines, liveSteps?.action) : undefined;
+  const progress = useMemo(() => turnProgress(rendered, terminalType, signal), [rendered, terminalType, signal]);
+  const final = progress.latest?.phase === "final" || progress.prompt?.durationMs != null;
+  const running = showingWork && started && showActivity(activity, busy, working, waiting, final);
+  const steps = terminalType === "agy" && showingWork && (liveSteps || running)
+    ? checklist(activity.steps, liveSteps) : undefined;
+  const action = running ? progressLabel(progress, activity.agents.length, currentTurn?.reply?.phase === "progress") : "";
   useLayoutEffect(() => {
     const el = list.current;
     if (visible && el && follow.current) el.scrollTop = el.scrollHeight;
-  }, [rendered, status, running, visible, queue.run?.id, queue.run?.results.length, queue.run?.ended]);
+  }, [rendered, status, running, visible, dialog.kind, steps?.total, action, queue.run?.id, queue.run?.results.length, queue.run?.ended]);
 
   async function answer(index: number) {
     if (answering.current || dialog.kind !== "question") return;
@@ -305,14 +318,14 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
       const live = await read();
       if (!mounted.current || !state.isCurrent()) return;
       if (!live.bottom || JSON.stringify(inspectDialog(live.lines, terminalType)) !== signature) {
-        openTerminal();
+        if (terminalType !== "agy") openTerminal();
         return;
       }
       const keys = index < 0 && dialog.allowsSkip ? "\x1b" : chooseKeys(dialog, index);
       if (!keys) return;
       write(keys);
       setAnswered(signature);
-    } catch { if (mounted.current) openTerminal(); }
+    } catch { if (mounted.current && terminalType !== "agy") openTerminal(); }
     finally { answering.current = false; }
   }
   useEffect(() => { setAnswered(""); }, [signature]);
@@ -322,13 +335,30 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     <div className="mc-history">
       <div ref={list} className="mc-scroll" role="log" aria-label="Conversation">
         <div className="mc-thread">
-          {groups.map((group, i) => group.length === 1
-            ? <Turn links={links} key={group[0].id ?? i} row={group[0]}/>
-            : <details key={group[0].id ?? i} className="mc-commands">
-                <summary><LuSquareTerminal/>Ran {group.length} commands<LuChevronDown/></summary>
-                {group.map((row, j) => <Turn links={links} key={row.id ?? j} row={row}/>)}
-              </details>)}
-          {queue.run && <QueueDashboard queue={queue} state={state} openTerminal={openTerminal}/>}
+          {groups.map((group, i) => {
+            const row = group[0];
+            if (row.role === "command" && (group.length > 1 || row.action === "command")) {
+              const summary = commandSummary(group, progress.pending, running);
+              return <details key={row.id ?? i} className="mc-commands">
+                <summary><LuSquareTerminal/><span>{summary.label}</span>
+                  {summary.preview && <span className="mc-command-preview">{summary.preview}</span>}
+                  <LuChevronDown/></summary>
+                {group.length === 1 ? <pre>{row.text}{row.output && "\n\n" + row.output}</pre>
+                  : group.map((item, j) => <Turn links={links} key={item.id ?? j} row={item}/>)}
+              </details>;
+            }
+            const latest = row === progress.prompt;
+            return <Fragment key={row.id ?? i}>
+              <Turn links={links} row={row}/>
+              {row.role === "user" && <TurnTime
+                start={latest ? activity.startedAt ?? messageTime(row) : messageTime(row)}
+                duration={progress.durations.get(row)} running={latest && running && !queueActive}
+                finished={!latest || final || activity.ended}/>}
+            </Fragment>;
+          })}
+          {action && !queueActive && <LiveStatus label={action}/>}
+          {queue.run && <QueueDashboard queue={queue} state={state} openTerminal={openTerminal}
+            steps={steps} action={action} agents={activity.agents.length}/>}
           {!queue.run && recovering && <div role="status" className="mc-transcript-state">
             <span>{backend === "ssh" ? "Session history is available in Terminal over SSH."
               : status === "loading" ? "Loading conversation…"
@@ -345,8 +375,14 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
       </div>
       <ComposerTurnRail log={list} follow={follow} turns={turns} visible={visible}/>
     </div>
+    {steps && !queueActive && <ComposerSteps list={steps}/>}
     {running && !queueActive && <ComposerActivity cli={terminalType} activity={activity} links={links}
       sentAt={currentTurn?.request.at} preview={currentTurn?.reply?.text}/>}
+    {visible && terminalType === "agy" && dialog.kind !== "none" && (!screen.bottom || dialog.kind !== "question") &&
+      <ComposerApproval key={dialog.kind === "approval" ? JSON.stringify([dialog.command, dialog.reason, dialog.options, screen.bottom]) : "review"}
+        prompt={screen.bottom && dialog.kind === "approval" ? dialog : undefined}
+        current={() => mounted.current && state.isCurrent() && !state.isPasting()}
+        {...{ read, write, openTerminal }}/>}
     {dialog.kind === "question" && screen.bottom && answered !== signature && <div className="mc-question">
       <header><LuMessageCircleQuestion size={15}/><strong>{dialog.question}</strong>
         <span>{dialog.progress}</span><button aria-label="Answer in Terminal" onClick={openTerminal}><LuX/></button></header>

@@ -302,7 +302,7 @@ export default function TerminalPaneNative({
   ticketPane,
   onSessionResumeId,
   onSwitchSession,
-  paneCount: _paneCount = 1,
+  paneCount = 1,
   backend,
 }: TerminalPaneNativeProps) {
   void terminalId;
@@ -2182,7 +2182,10 @@ export default function TerminalPaneNative({
       {/* Long-operation progress (OSC 9;4), as a hairline directly above the
           terminal surface. Renders nothing unless a program is reporting. */}
       <PaneProgressBar termId={termId} />
-      <div className={composer.docked ? "mc-surface" : "flex flex-col flex-1 min-h-0 relative"}>
+      <div
+        className={composer.docked ? "mc-surface" : "flex flex-col flex-1 min-h-0 relative"}
+        data-active-chat={chat && paneCount > 1 && liftActive && !nonTerminalPaneActive ? "" : undefined}
+      >
       {/* Terminal anchor — R's HWND positions itself over this div's bounding rect. */}
       <div
         ref={terminalDivRef}

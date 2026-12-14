@@ -1,4 +1,5 @@
 import { memo, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { LuArrowDown } from "react-icons/lu";
 import { visibleTurn, type ChatTurn } from "../lib/composer-turns";
 
 interface Props {
@@ -12,6 +13,7 @@ function ComposerTurnRail({ turns, log, follow, visible }: Props) {
   const rail = useRef<HTMLElement>(null);
   const previewId = useId();
   const [active, setActive] = useState(-1);
+  const [away, setAway] = useState(false);
   const [preview, setPreview] = useState<number>();
   const card = useRef<HTMLDivElement>(null);
   // Several short turns can share the same clamped scroll position. Keep the
@@ -29,6 +31,7 @@ function ComposerTurnRail({ turns, log, follow, visible }: Props) {
     function track() {
       if (!el) return;
       const { scrollTop, scrollHeight, clientHeight } = el;
+      setAway(scrollHeight - scrollTop - clientHeight >= 48);
       const jump = chosen.current;
       if (jump && Math.abs(jump.top - scrollTop) < 1 && turns[jump.index]?.prompt === jump.prompt) {
         setActive(jump.index);
@@ -112,10 +115,23 @@ function ComposerTurnRail({ turns, log, follow, visible }: Props) {
     };
   }, [log, preview, visible, turns.length]);
 
-  if (!visible || !turns.length) return null;
+  function latest() {
+    const el = log.current;
+    if (!el) return;
+    chosen.current = null;
+    setPreview(undefined);
+    follow.current = true;
+    el.scrollTop = el.scrollHeight;
+    setActive(turns.length - 1);
+    setAway(false);
+  }
+
+  if (!visible) return null;
   const entry = preview == null ? undefined : turns[preview];
   return <>
-    <nav ref={rail} className="mc-turns" aria-label="Conversation prompts"
+    {away && <button className="mc-jump-latest" type="button" aria-label="Jump to latest"
+      data-tooltip="Jump to latest" onClick={latest}><LuArrowDown size={16}/></button>}
+    {turns.length > 0 && <nav ref={rail} className="mc-turns" aria-label="Conversation prompts"
       onMouseLeave={() => setPreview(undefined)}
       onWheel={e => {
         const nav = e.currentTarget;
@@ -147,7 +163,7 @@ function ComposerTurnRail({ turns, log, follow, visible }: Props) {
         onMouseEnter={() => setPreview(i)}
         onFocus={() => setPreview(i)}
         onClick={() => jump(i)}/>)}
-    </nav>
+    </nav>}
     {entry && <div ref={card} id={previewId} role="tooltip" className="mc-turn-preview">
       <strong>{entry.prompt.slice(0, 512)}</strong>
       {entry.reply && <span>{entry.reply.slice(0, 768)}</span>}

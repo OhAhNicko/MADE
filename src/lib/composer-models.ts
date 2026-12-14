@@ -5,6 +5,8 @@ export interface ComposerModel {
   efforts: string[];
   defaultEffort?: string;
   fast?: boolean;
+  /** Antigravity lists a separate executable id for each effort level. */
+  variants?: { id: string; name: string; effort: string }[];
 }
 
 export const builtinModels: Partial<Record<TerminalType, ComposerModel[]>> = {
