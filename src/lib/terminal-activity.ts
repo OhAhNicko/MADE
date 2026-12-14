@@ -145,7 +145,9 @@ const WORKING_MARKERS: Partial<Record<TerminalType, RegExp[]>> = {
 /** The live composer sees full frames, including a spinner during a quiet
  * tool call. Use the same CLI signals as the pane's activity detector. */
 export function hasWorkingMarker(type: TerminalType, lines: string[]): boolean {
-  const tail = lines.slice(-14).join(" ");
+  let end = lines.length;
+  while (end && !lines[end - 1].trim()) end--;
+  const tail = lines.slice(Math.max(0, end - 14), end).join(" ");
   return WORKING_MARKERS[type]?.some(marker => marker.test(tail)) ?? false;
 }
 

@@ -1702,7 +1702,7 @@ export default function PromptComposer({
     if (docked || nativeInline) {
       const live = await read().catch(() => null);
       if (!live || !textareaRef.current?.isConnected || inspectDialog(live.lines, terminalType).kind !== "none") {
-        if (chat) showTerminal();
+        if (chat && terminalType !== "agy") showTerminal();
         return false;
       }
     }
@@ -2082,6 +2082,9 @@ export default function PromptComposer({
       }
       return;
     }
+    // Leave Tab to the browser so the permission card is keyboard reachable.
+    // Escape and Shift+Tab would otherwise affect the underlying CLI menu.
+    if (chat && terminalType === "agy" && waiting && (e.key === "Escape" || e.key === "Tab")) return;
     // ESC — forward to terminal (cancel Claude operation)
     if (e.key === "Escape") {
       e.preventDefault();
@@ -3103,7 +3106,8 @@ export default function PromptComposer({
         {hasExtraTools && <button aria-label="More prompt tools" data-tooltip="More prompt tools"
           aria-expanded={tools} onClick={() => setTools(!tools)}><LuEllipsis size={15}/></button>}
         <div className="mc-send-tools">
-          <ComposerPicker key={terminalType} liveModel={agy?.model ?? live?.model} liveFast={live?.fast}
+          <ComposerPicker key={JSON.stringify([terminalType, backend, serverId])} serverId={serverId} isTabActive={isTabActive}
+            liveModel={agy?.model ?? live?.model} liveFast={live?.fast}
             {...{ sessionId, backend, terminalId, terminalType, context, state, read, write }}
             blocked={waiting || submitInFlightRef.current} onBusy={setModelBusy} onError={setAttachmentError}
             onChange={text => notifyChat.current?.(text)}/>

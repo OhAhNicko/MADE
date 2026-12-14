@@ -118,6 +118,10 @@ export function useComposerFocus(
       if (!state.appWindowFocused || state.openFullscreenModals.size || state.overlayFocused ||
           state.nonTerminalPaneActive || !el.isConnected || !el.getClientRects().length) return;
       const owner = document.activeElement;
+      // Clicking an interactive control in a background chat also activates
+      // its pane. A delayed focus here would blur the control and close it.
+      if (owner !== el && owner?.closest(".mc-chat, .mc-dock") &&
+          el.closest(".mc-surface")?.contains(owner)) return;
       if (owner !== el && owner?.matches("textarea, input, [contenteditable=true]") &&
           !owner.closest("[data-terminal-id]")) return;
       if (nativeId != null && !document.hasFocus()) void getCurrentWebview().setFocus().catch(() => {});

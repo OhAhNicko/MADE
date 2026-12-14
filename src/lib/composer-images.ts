@@ -78,7 +78,20 @@ export function mergeMessages(previous: ChatMessage[], incoming: ChatMessage[]) 
       if (candidate?.role === "assistant" && !candidate.phase && candidate.text.trim()) {
         rows[i] = { ...candidate, phase: "final" };
       }
-      if (row.role === "complete") continue;
+      if (row.role === "complete") {
+        // The end marker may arrive in a later poll and carries the CLI's
+        // measured duration. Attach it to the prompt before discarding it.
+        for (; i >= 0; i--) {
+          const user = rows[i];
+          if (user.role !== "user") continue;
+          const start = typeof user.at === "string" ? Date.parse(user.at) : user.at;
+          const end = typeof row.at === "string" ? Date.parse(row.at) : row.at;
+          const ms = row.durationMs ?? (start != null && end != null ? end - start : undefined);
+          if (ms != null && Number.isFinite(ms) && ms >= 0) rows[i] = { ...user, durationMs: ms };
+          break;
+        }
+        continue;
+      }
     }
     // One Claude response can contain several public text blocks. Keep a
     // single divider and Copy action for adjacent blocks of the same answer.
@@ -90,7 +103,7 @@ export function mergeMessages(previous: ChatMessage[], incoming: ChatMessage[]) 
     }
     const index = row.id ? byId.get(row.id) : undefined;
     if (row.id && !row.text && !row.images?.length) {
-      if (index != null) rows[index] = { ...rows[index], output: row.output };
+      if (index != null) rows[index] = { ...rows[index], output: row.output, ...(row.failed && { failed: true }) };
     } else if (index != null && row.role === "image") {
       const earlier = rows[index];
       const images = row.images?.map((img, i) => ({ ...earlier.images?.[i], ...img }));

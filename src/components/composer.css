@@ -22,6 +22,8 @@
   position: relative;
   overflow: hidden;
 }
+.mc-surface[data-active-chat] { --mc-canvas: #1e1e1e; }
+.mc-surface[data-active-chat] > .mc-dock { border-color: #565656; }
 .mc-surface > :first-child, .mc-chat { grid-area: 1 / 1; }
 /* History renders in a separate webview. Soften only its owning chat,
    keeping the pane header, adjacent splits and the popup itself sharp. */
@@ -175,6 +177,10 @@
   height: min(295px, 100cqh - 85px); border: 1px solid #313131; border-radius: 10px;
   background: #0c0c0c; box-shadow: 0 15px 40px #0006; overflow: hidden;
 }
+.mc-picker .mc-model-dialog[data-provider="agy"] {
+  /* Search + five model families + effort rail. */
+  height: min(258px, 100cqh - 85px);
+}
 .mc-model-dialog label, .mc-catalog, .mc-effort { display: flex; }
 .mc-model-dialog label { gap: 8px; align-items: center; padding: 0 11px; height: 36px; flex-shrink: 0; border-bottom: 1px solid #242424; color: var(--mc-dim); }
 .mc-model-dialog label input { flex: 1; min-width: 0; color: #eee; outline: none; background: transparent; }
@@ -208,6 +214,12 @@
   position: relative; flex: 1; min-height: 0;
 }
 .mc-scroll { position: relative; height: 100%; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: #444 transparent; }
+.mc-surface .mc-chat button.mc-jump-latest {
+  position: absolute; z-index: 2; left: 50%; bottom: 12px; transform: translateX(-50%);
+  width: 32px; height: 32px; background: #252525; color: #eee; border-radius: 50%;
+  border: 1px solid #525252; box-shadow: 0 2px 9px #0005;
+}
+.mc-surface .mc-chat button.mc-jump-latest:hover { background: #343434; border-color: #777; }
 /* The rail floats over the right gutter. Its scroll range is independent
    from the transcript so long sessions can keep every prompt reachable. */
 .mc-turns {
@@ -319,9 +331,25 @@
 }
 .mc-chat summary { cursor: pointer; display: flex; gap: 6px; align-items: center; color: var(--mc-dim); }
 .mc-chat details[open] > summary svg:last-child { transform: rotate(180deg); }
+.mc-turn-time {
+  margin: 18px 0 16px; font-size: calc(12px * var(--mc-scale));
+  color: #a4a4a4; font-variant-numeric: tabular-nums;
+}
+.mc-live-status {
+  display: flex; align-items: center; gap: 7px; color: #d7d7d7;
+  margin: 17px 0 14px; font-size: calc(12px * var(--mc-scale)); font-weight: 500;
+}
+.mc-live-status svg { flex: none; color: #a4a4a4; animation: mc-progress-spin 1.1s linear infinite; }
+@keyframes mc-progress-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .mc-live-status svg { animation: none; } }
 .mc-commands { margin: 0 0 10px; }
+.mc-commands > summary { font-size: calc(12px * var(--mc-scale)); }
+.mc-commands > summary svg { flex: none; }
+.mc-commands > summary .mc-command-preview { flex: 0 1 auto; color: #939393; }
+.mc-commands > summary:has(.mc-command-preview) > span:first-of-type { flex: none; color: #c1c1c1; }
+.mc-commands[open] > summary .mc-command-preview { display: none; }
 .mc-commands article { margin: 6px 0 6px 18px; }
-.mc-question, .mc-activity {
+.mc-question, .mc-activity, .mc-approval, .mc-steps {
   align-self: stretch; margin: 0 var(--mc-dock-gutter); min-width: 0; overflow-wrap: anywhere;
 }
 .mc-activity {
@@ -379,6 +407,63 @@
   margin: 0 10px 5px 32px; color: #b7b7b7; white-space: pre-wrap;
   max-height: 12cqh; overflow: auto;
 }
+.mc-steps {
+  flex: none; border: 1px solid #343434; border-radius: 12px; background: #1d1d1d;
+  overflow: hidden; color: #b6b6b6; font-size: calc(12px * var(--mc-scale));
+}
+.mc-surface .mc-chat .mc-steps > button {
+  display: flex; width: 100%; padding: 8px 13px; gap: 9px;
+  color: #b1b1b1; border-radius: 0; text-align: left;
+}
+.mc-steps > button strong { flex: none; font-weight: 600; color: #e4e4e4; font-variant-numeric: tabular-nums; }
+.mc-steps > button span { flex: 1; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.mc-steps > button[aria-expanded=true] svg:last-child { transform: rotate(180deg); }
+.mc-step-track { height: 2px; background: #343434; }
+.mc-step-track > div { height: 100%; background: #72c59a; }
+.mc-steps ol {
+  margin: 0; list-style: none; padding: 7px 12px; position: relative; overflow: auto;
+  max-height: min(210px, 27cqh); overscroll-behavior: contain; scrollbar-width: thin;
+}
+.mc-steps li { display: flex; align-items: flex-start; gap: 9px; padding: 3px 1px; line-height: 1.5; }
+.mc-steps li svg { flex: none; margin-block-start: 2px; }
+.mc-steps li[data-step=done], .mc-steps li[data-step=skipped] { color: #999; }
+.mc-steps li[data-step=done] svg { color: #87d7ae; }
+.mc-steps li[data-step=failed] { color: #ffa49c; }
+.mc-steps li[aria-current=step] { color: #f1ce7b; font-weight: 550; }
+.mc-approval {
+  flex: none; max-height: 78%; overflow-y: auto; overscroll-behavior: contain;
+  border: 1px solid #494949; border-radius: 14px; background: #202020;
+  color: #e6e6e6; scrollbar-width: thin; scrollbar-color: #494949 transparent;
+}
+.mc-approval header, .mc-approval footer {
+  display: flex; align-items: center; gap: 8px; padding: 10px 14px;
+}
+.mc-approval header { background: #2b2b2b; border-bottom: 1px solid #383838; }
+.mc-approval header svg { color: #e4be6c; flex: none; }
+.mc-approval p { color: #bfbfbf; margin: 10px 14px; }
+.mc-approval p::first-letter { text-transform: uppercase; }
+.mc-chat .mc-approval pre {
+  padding: 10px 12px; margin: 12px; border-radius: 8px; background: #161616;
+  color: #e5e5e5; border: 1px solid #333; font-size: 1em;
+  max-height: 23cqh; overflow-wrap: anywhere; user-select: text;
+}
+.mc-approval-choices { display: grid; gap: 5px; padding-inline: 12px; }
+.mc-surface .mc-approval .mc-approval-choices button {
+  display: flex; justify-content: flex-start; gap: 9px; background: #292929;
+  padding: 7px 10px; text-align: left; min-width: 0; border-radius: 9px;
+}
+.mc-approval-choices button span {
+  display: grid; place-items: center; flex: none; width: 21px; height: 21px;
+  border: 1px solid #494949; border-radius: 6px; color: #cacaca;
+}
+.mc-approval-choices button small { color: #b1b1b1; margin-left: auto; text-align: right; line-height: 1.3; }
+.mc-approval-choices button svg { flex: none; margin-left: auto; }
+.mc-approval-choices small + svg { margin-left: 0; }
+.mc-approval footer { justify-content: flex-end; padding-block: 8px; }
+.mc-surface .mc-approval .mc-approval-review { padding: 5px 8px; color: #ccc; }
+.mc-approval-confirm { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 12px; justify-content: flex-end; }
+.mc-approval-confirm p { flex: 1 0 100%; margin: 0; white-space: pre-wrap; user-select: text; }
+.mc-surface .mc-approval-confirm button { border: 1px solid #545454; padding: 6px 12px; }
 .mc-question { flex-shrink: 0; border: 1px solid #555; background: #202020; border-radius: 14px; overflow: auto; max-height: 80%; }
 .mc-question header, .mc-question footer { display: flex; align-items: center; gap: 10px; padding: 9px 14px; }
 .mc-question header { background: #303030; }

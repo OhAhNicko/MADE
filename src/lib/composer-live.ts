@@ -147,7 +147,7 @@ export function observeReply(turns: LiveTurn[], rows: ChatMessage[], cli: Termin
     if (!accepted && copies(rows, direct.prompt)) return turns;
     const result = queueTurn(turns, { text: direct.prompt, at }, rows);
     const added = result[result.length - 1];
-    added.reply = direct.reply;
+    added.reply = { ...direct.reply, at };
     if (accepted) {
       added.acknowledged = true;
       added.previousCopies--;
@@ -159,14 +159,14 @@ export function observeReply(turns: LiveTurn[], rows: ChatMessage[], cli: Termin
   if (!frame || (!frame.prompt && frame.reply.text === turn.previousReply)) return turns;
   const { reply } = frame;
   if (turn.reply?.text === reply.text && turn.reply.phase === reply.phase) return turns;
-  return [...turns.slice(0, -1), { ...turn, reply }];
+  return [...turns.slice(0, -1), { ...turn, reply: { ...reply, at } }];
 }
 
 export function visibleLiveRows(turns: LiveTurn[]): ChatMessage[] {
   const rows: ChatMessage[] = [];
   for (const turn of turns) {
     const { request } = turn;
-    if (!turn.acknowledged) rows.push({ role: "user", text: request.text, images: request.images });
+    if (!turn.acknowledged) rows.push({ role: "user", text: request.text, images: request.images, at: request.at });
     if (turn.reply) rows.push(turn.reply);
   }
   return rows;

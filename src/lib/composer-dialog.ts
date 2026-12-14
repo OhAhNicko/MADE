@@ -1,8 +1,9 @@
 import type { TerminalType } from "../types";
+import { agyApproval, type AgyApproval } from "./agy-approval.ts";
 
-/** The TUI owns all approvals. Only a complete, single-choice question at the
- * live bottom can become a chat card. Never use a transcript or scrollback. */
+/** Never answer a question or approval from a transcript or scrollback. */
 type Dialog =
+  | AgyApproval
   | { kind: "none" }
   | { kind: "terminal" }
   | { kind: "question"; question: string; options: string[]; selected: number;
@@ -15,6 +16,11 @@ const permission = /\b(?:approv\w*|allow\w*|den[yi]\w*|permission\w*|trust\w*|se
 const multiple = /(?:\[[ xX✓]?\]|☑|☐|multi[- ]?select|select (?:all|multiple|one or more)|space (?:to )?(?:toggle|select))/iu;
 
 export function inspectDialog(lines: string[], cli?: TerminalType): Dialog {
+  if (cli === "agy") {
+    const approval = agyApproval(lines);
+    if (approval?.kind === "editor") return inspectDialog(approval.tail, cli);
+    if (approval) return approval;
+  }
   const rows = lines.map(line => line.trim().replace(/^[│┃]\s*|\s*[│┃]$/gu, ""))
     .filter(line => line && !/^[─━╭╮╯╰┌┐└┘┬┴┤├┼ ]+$/u.test(line));
   // Don't let an old approval or the agent's description of a menu take

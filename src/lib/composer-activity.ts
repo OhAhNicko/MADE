@@ -1,8 +1,11 @@
+import type { AgyStep } from "./agy-steps";
+
 /** Public lifecycle updates travel beside the transcript, never as chat
  * rows. A spawn tool finishing does not mean its worker has finished. */
 export type ActivityUpdate =
   | { kind: "turn" | "end"; at?: number | string | null }
   | { kind: "followup"; call: string }
+  | { kind: "steps"; steps: AgyStep[] }
   | { kind: "start" | "interacted"; id: string; name: string; at?: number | string | null; call?: string }
   | { kind: "finish"; id: string };
 
@@ -18,6 +21,7 @@ export interface PaneActivity {
   startedAt?: number;
   live: boolean;
   ended: boolean;
+  steps?: AgyStep[];
 }
 
 export function emptyActivity(): PaneActivity {
@@ -41,6 +45,14 @@ export function updateActivity(previous: PaneActivity, updates: readonly Activit
         break;
       case "end":
         next = { ...emptyActivity(), ended: true };
+        break;
+      case "steps":
+        next.steps = event.steps;
+        next.ended = false;
+        if (!reset && event.steps.length) {
+          next.startedAt ??= now;
+          next.live = true;
+        }
         break;
       case "followup":
         next.followups.add(event.call);
