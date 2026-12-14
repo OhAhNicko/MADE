@@ -1,7 +1,7 @@
 import type { ChatMessage } from "./composer-turns";
 import { listError } from "./prompt-list.ts";
 
-export type ItemResult = { status: "done" | "blocked"; body: string; duration: number };
+export type ItemResult = { status: "done" | "blocked"; body: string; duration: number; unverified?: string };
 export type Suite = { status: "pass" | "fail" | "blocked"; body: string };
 export type QueueOptions = { team: boolean; awake: boolean };
 export interface PromptQueue extends QueueOptions {
@@ -24,6 +24,7 @@ export interface PromptQueue extends QueueOptions {
   received?: boolean;
   estimate?: number;
   candidate?: string;
+  unverified?: string;
 }
 
 export function newQueue(prompts: string[], options: QueueOptions, sessionId?: string,
@@ -55,7 +56,7 @@ export function queueRequest(run: PromptQueue): string {
   const prior = review || run.mode === "recover" ? summary(run) :
     run.results.map((r, i) => r.status === "blocked" ? `#${i + 1} ${heading(run.prompts[i])}: ${r.body.slice(0, 280)}` : "").filter(Boolean).join("\n");
   const work = review
-    ? "Run the complete test suite for all affected files and features only. Inspect the changes, fix relevant failures and rerun. Report real commands and outcomes. Use BLOCKED if tests could not run, FAIL for remaining failures. Do not claim unverified success."
+    ? "Run the complete test suite for all affected files and features only. Inspect the changes, fix relevant failures and rerun. Report real commands and outcomes. Use BLOCKED if tests could not run, FAIL for remaining failures. Do not claim unverified success. Highlight any decisions and alternatives from this review, and any corrections to the per-item test steps."
     : "Implement this one prompt fully. Run focused checks where useful, fix regressions and retest. If it depends on blocked work or remains blocked after reasonable attempts, explain the blocker and how to unblock it. Do not start another item.";
   const format = review
     ? `${marker} PASS (or FAIL or BLOCKED)\nChecks: actual commands with results or why unavailable\nReview: concise findings and any fixes or unresolved risks`
@@ -65,7 +66,7 @@ export function queueRequest(run: PromptQueue): string {
     run.mode === "report"
       ? "Your previous reply lacked the required result. Only return the missing report for that same task from the available evidence. Do not repeat work. If uncertain use BLOCKED."
       : [team, work, run.mode === "recover" && "This is a retry. Inspect existing work first and resume only what is unfinished. Never repeat irreversible actions.",
-        "Respect permissions, preserve unrelated work and limit changes to the requested scope. Choose recommended routine options yourself. During substantial work you may report a progress estimate as Progress: N%."].filter(Boolean).join(" "),
+        "Respect permissions, preserve unrelated work and limit changes to the requested scope. Choose recommended routine options yourself. During substantial work, post occasional public estimates on a line like Progress: 40% when supported."].filter(Boolean).join(" "),
     prior && run.mode !== "report" && "Recorded earlier outcomes for context only:\n" + prior,
     !review && run.mode !== "report" && "Requested work:\n" + run.prompts[run.results.length],
     "End this turn with a concise final reply using exactly these labels. Start with the ID and ONE status only, omit parentheses. Replace the hints.\n" + format,
@@ -80,7 +81,8 @@ export function queueReport(run: PromptQueue): string {
     run.paused && "Paused — " + run.paused,
     ...run.prompts.map((text, i) => {
       const result = run.results[i];
-      return `## ${i + 1}. ${heading(text)}\n\n${result ? "**" + result.status.toUpperCase() + "**\n\n" + result.body : "Unverified"}`;
+      const body = result?.body.replace(/^(Result|Checks|Test|Decision):[ \t]*/gim, "\n**$1**  \n").trim();
+      return `## ${i + 1}. ${heading(text)}\n\n${result ? "**" + result.status.toUpperCase() + "**\n\n" + body : "Unverified"}`;
     }),
     "## Final focused suite\n\n" + (run.suite ? "**" + run.suite.status.toUpperCase() + "**\n\n" + run.suite.body : "Awaiting verification"),
   ].filter(Boolean).join("\n\n") + "\n";
@@ -113,24 +115,36 @@ function normalize(text: string) {
 function finish(run: PromptQueue, response: string, now: number): PromptQueue {
   const [first, ...lines] = normalize(response).split("\n");
   const status = first.split(/\s+/);
-  const body = lines.join("\n").trim();
+  let body = lines.join("\n").trim();
   const field = (name: string) => new RegExp("^" + name + ":[ \\t]*\\S", "im").test(body);
   const receiptOk = status[0] === receipt(run) && status.length === 2;
   const review = inReview(run);
-  const outcome = status[1]?.toLowerCase();
-  if (!receiptOk || !field("Checks") || body.length > 24000 || listError(body) ||
+  let outcome = status[1]?.toLowerCase();
+  let unverified: string | undefined;
+  const checks = /^Checks:[ \t]*(.*)/im.exec(body)?.[1]?.trim() ?? "";
+  const missingEvidence = outcome === "pass" &&
+    (checks.length < 8 || /^(?:not run|none|skipped|unavailable|no tests|n\/a|actual commands)\b/i.test(checks));
+  if (!receiptOk || !field("Checks") || missingEvidence || body.length > 24000 || listError(body) ||
       (review ? !["pass", "fail", "blocked"].includes(outcome) || !field("Review")
         : !["done", "blocked"].includes(outcome) || !field("Result") ||
           (outcome === "done" && (!field("Test") || !field("Decision"))))) {
-    return retryQueue(run, "Incomplete reply. Requesting the missing report.", now + 1500, true);
+    unverified = response.slice(0, 4000) || run.unverified;
+    if (run.retries < 2 || review) {
+      const reason = run.retries >= 2 ? "No verified suite result." : "Requesting the missing report";
+      return retryQueue({ ...run, unverified }, reason, now + 1500, true);
+    }
+    // The turn explicitly ended but even the report-only follow-ups were
+    // incomplete. Continue independent tasks without inventing success.
+    outcome = "blocked";
+    body = "Result: Could not verify the agent’s reply. Inspect the changes before retrying.\nChecks: unverified";
   }
   const clean: PromptQueue = { ...run, received: false, sent: undefined, candidate: undefined,
-    estimate: undefined, retries: 0, mode: "implement", attempt: 1, retryAt: undefined, retryReason: undefined };
+    unverified: undefined, estimate: undefined, retries: 0, mode: "implement", attempt: 1, retryAt: undefined, retryReason: undefined };
   if (review) {
     return { ...clean, ended: now, suite: { status: outcome as Suite["status"], body } };
   }
   return { ...clean, itemStarted: now, results: [...run.results,
-    { status: outcome as ItemResult["status"], body, duration: Math.max(0, now - run.itemStarted) }] };
+    { status: outcome as ItemResult["status"], body, unverified, duration: Math.max(0, now - run.itemStarted) }] };
 }
 
 /** Consume public records from the bound session. Silence, command output and
@@ -159,8 +173,8 @@ export function observeQueue(run: PromptQueue, messages: readonly ChatMessage[],
       } else {
         next = { ...next, candidate: row.text.slice(0, 24001) };
       }
-    } else if (row.role === "complete" && next.candidate) {
-      return finish(next, next.candidate, now);
+    } else if (row.role === "complete" && (next.candidate || next.received)) {
+      return finish(next, next.candidate ?? "", now);
     }
   }
   return next;

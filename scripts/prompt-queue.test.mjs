@@ -31,7 +31,7 @@ test("one task at a time, optional delegation, a separate review and scoped test
   assert.ok(!activeQueue(final));
   assert.equal(observeQueue(final,[answer(final)]),final);
   const md = queueReport(final);
-  for (const word of ["1 blocked","**BLOCKED**","**DONE**","Expected".toLowerCase().slice(0,6),"Decision: X over Y","npm test A B passed"]) assert.ok(md.includes(word),word);
+  for (const word of ["1 blocked","**BLOCKED**","**DONE**","expect B","**Decision**","X over Y","npm test A B passed"]) assert.ok(md.includes(word),word);
 });
 
 test("old sessions, tool output, progress and an echoed assignment cannot finish a prompt", () => {
@@ -52,17 +52,20 @@ test("old sessions, tool output, progress and an echoed assignment cannot finish
   assert.equal(observeQueue(dispatched(first),[answer(q)]).results.length,1);
 });
 
-test("a missing or malformed result requests a report only, repeated failures pause", () => {
+test("a missing or malformed result requests a report only, then blocks that item and continues", () => {
   let q=run();
-  for(let n=0;n<3;n++) {
+  for(let n=0;n<2;n++) {
     q=observeQueue(dispatched(q),[user(q),{role:"assistant",phase:"final",text:"Ran 2 tests. Auto is now the default agent mode."}]);
     assert.equal(q.results.length,0);
     assert.equal(q.mode,"report");
     assert.ok(!queueRequest(q).includes(q.prompts[0]));
     assert.match(queueRequest(q),/Do not repeat work/);
   }
-  assert.ok(q.paused);
   assert.equal(q.retries,2);
+  q=observeQueue(dispatched(q),[user(q),{role:"complete",text:""}]);
+  assert.equal(q.results[0].status,"blocked");
+  assert.match(q.results[0].unverified,/Ran 2 tests/);
+  assert.ok(queueRequest(q).includes(q.prompts[1]));
   const pending = run();
   assert.equal(observeQueue(dispatched(pending),[answer(pending,"DONE","Result: changed\nChecks: ok")]).mode,"report");
   assert.equal(observeQueue(dispatched(pending),[user(pending),user(run())]).paused?.startsWith("Another prompt"),true);
@@ -70,13 +73,17 @@ test("a missing or malformed result requests a report only, repeated failures pa
 
 test("the final review needs its own receipt, explicit suite status, checks and review", () => {
   const q=review();
-  for (const reply of [answer(q),answer(q,"PASS","Review: everything fine"),answer(q,"PASS","Checks: npm test passed")]) {
+  for (const reply of [answer(q),answer(q,"PASS","Review: everything fine"),answer(q,"PASS","Checks: npm test passed"),
+    answer(q,"PASS","Checks: not run, no time\nReview: fine")]) {
     const next=observeQueue(dispatched(q),[reply]);
     assert.equal(next.ended,undefined);
     assert.equal(next.mode,"report");
   }
   const failure=observeQueue(dispatched(q),[answer(q,"FAIL","Checks: npm test failed\nReview: flaky integration")]);
   assert.equal(failure.suite.status,"fail");
+  const missing = observeQueue(dispatched({...q, retries:2}),[user(q),{role:"complete",text:""}]);
+  assert.ok(missing.paused);
+  assert.ok(!missing.ended);
   assert.match(queueReport(failure),/\*\*FAIL\*\*/);
 });
 

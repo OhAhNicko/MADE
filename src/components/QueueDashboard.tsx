@@ -86,7 +86,9 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
               : current ? (active ? stage : "Paused") : ""}</small>
             {result && <LuChevronDown className="mq-chevron"/>}
           </summary>
-          <div className="mq-detail">{result ? result.body : text}</div>
+          <div className="mq-detail">{result ? <Outcome body={result.body}/> : text}
+            {result?.unverified && <div><strong>Unverified reply</strong>{"\n"}{result.unverified}</div>}
+          </div>
         </details>;
       })}
     </div>
@@ -96,7 +98,7 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
           : active && !waiting ? <LuLoaderCircle className="mq-spin"/> : <LuCircle/>}
         <span>Focused test suite</span><small>{run.suite?.status ?? (active ? stage : "Paused")}</small><LuChevronDown className="mq-chevron"/>
       </summary>
-      <div className="mq-detail">{run.suite?.body ?? "Checking the combined changes across affected files and features."}</div>
+      <div className="mq-detail">{run.suite ? <Outcome body={run.suite.body}/> : "Checking the combined changes across affected files and features."}</div>
     </details>}
     <div role="status" aria-live="polite">
       {activity && <p>{activity}</p>}
@@ -105,6 +107,10 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
       {run.paused && !permitted && <p>Choose Auto or Full access in Permissions before resuming.</p>}
       {message && <p>{message}</p>}
     </div>
+    {run.paused && run.unverified && <details>
+      <summary>Unverified reply <LuChevronDown className="mq-chevron"/></summary>
+      <div className="mq-detail">{run.unverified}</div>
+    </details>}
     <footer>
       {run.paused && !run.ended && <button className="mq-resume" disabled={!permitted} onClick={resume}><LuPlay/>Resume</button>}
       {active && <small>{[agents ? `${agents} active helpers` : run.team && "Team requested", power].filter(Boolean).join(" · ")}</small>}
@@ -115,4 +121,11 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
       </>}
     </footer>
   </section>;
+}
+
+function Outcome({ body }: { body: string }) {
+  return body.split(/\n(?=(?:Result|Checks|Review|Test|Decision):)/i).map((part, i) => {
+    const label = /^(Result|Checks|Review|Test|Decision):\s*/i.exec(part);
+    return <div key={i}>{label && <strong>{label[1]} </strong>}{part.slice(label?.[0].length ?? 0)}</div>;
+  });
 }

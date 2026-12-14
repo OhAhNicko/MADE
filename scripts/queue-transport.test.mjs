@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { deliver, failureBanner, idleQueueEditor, liveQueueReply, recoverFailure, resetTime } from "../src/lib/queue-transport.ts";
+import { deliver, failureBanner, idleQueueEditor, liveQueueReply, recoverFailure, resetTime, workingReceipt } from "../src/lib/queue-transport.ts";
 import { newQueue, queueRequest, receipt } from "../src/lib/prompt-queue.ts";
 import { liveExchange } from "../src/lib/composer-live.ts";
 
@@ -9,6 +9,14 @@ const frame=(...lines)=>({bottom:true,lines});
 const cliFrame=(cli, text="")=>frame(rule,({codex:"› ",claude:"❯ ",agy:"> "})[cli]+text,rule,"? for shortcuts");
 const q = newQueue(["Check file A"],{team:false,awake:true});
 const msg = queueRequest(q);
+test("narrow Neon suggestions count as empty, similar drafts do not",()=>{
+  for(const hint of ["Auto mode: edits & safe commands auto...", "Auto mode: edits & safe commands auto-approved (...",
+    "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)"]) {
+    assert.ok(idleQueueEditor("agy",cliFrame("agy",hint)));
+  }
+  assert.ok(!idleQueueEditor("agy",cliFrame("agy","Auto mode: my task...")));
+  assert.ok(idleQueueEditor("codex",frame("› Explain this codebase","gpt-6 · Context 92% left")));
+});
 const driver=(...frames)=>{
   const writes=[];
   return {writes,delay:async()=>{},current:()=>true,write:async data=>{writes.push(data);return true},
@@ -20,6 +28,11 @@ test("wait for a matching editor redraw before Enter on every CLI", async()=>{
     assert.equal(await deliver(cli,msg,io),"sent");
     assert.deepEqual(io.writes,["\x1b[200~"+msg+"\x1b[201~","\r"]);
   }
+});
+test("a live receipt needs this prompt's identifier and a working signal",()=>{
+  assert.equal(workingReceipt(q,frame(msg)),false);
+  assert.equal(workingReceipt(q,frame("some old turn","esc to cancel")),false);
+  assert.equal(workingReceipt(q,frame(receipt(q)+" · Task 1 of 1","esc to cancel")),true);
 });
 test("Neon XHigh mode notices, truncated multiline draft and plain final response",async()=>{
   const tip=[" ┃ Auto is now the default agent mode"," ┃ Press Shift+Tab to switch agent modes, or change Agent Mode",
@@ -65,6 +78,9 @@ test("only explicit failures trigger bounded recovery with a reset time or backo
   assert.equal(resetTime(banner,now),now+3720000);
   assert.equal(resetTime("resets 1:15pm",now),now+45*60000);
   assert.equal(resetTime("resets at 12:15",now),now+1425*60000);
+  assert.equal(resetTime(failureBanner(["Quota exceeded","Retry in 13 minutes",rule]),now),now+780000);
+  const iso = new Date(now+7200000).toISOString().replace(".000Z","Z");
+  assert.equal(resetTime("resets at "+iso,now),now+7200000);
   const retry=recoverFailure(q,banner,now);
   assert.equal(retry.retryAt,now+3725000);
   const second=recoverFailure(retry,"Network error",now);

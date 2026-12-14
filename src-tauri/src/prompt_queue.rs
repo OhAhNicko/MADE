@@ -20,7 +20,11 @@ mod windows {
     type Request = (String, bool, mpsc::Sender<bool>);
     static WORKER: OnceLock<Result<mpsc::Sender<Request>, String>> = OnceLock::new();
 
-    fn update(leases: &mut HashMap<String, Instant>, request: Option<(String, bool)>, now: Instant) {
+    fn update(
+        leases: &mut HashMap<String, Instant>,
+        request: Option<(String, bool)>,
+        now: Instant,
+    ) {
         leases.retain(|_, deadline| *deadline > now);
         if let Some((id, active)) = request {
             if active {
@@ -74,7 +78,18 @@ mod windows {
             .map_err(Clone::clone)?
             .send((id, active, reply))
             .map_err(|e| e.to_string())?;
-        result.recv_timeout(Duration::from_secs(2)).map_err(|e| e.to_string())
+        result
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn windows_accepts_a_short_lived_execution_state() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let acquired = renew(id.clone(), true);
+        let released = renew(id, false);
+        assert_eq!(acquired, Ok(true));
+        assert_eq!(released, Ok(true));
     }
 
     #[test]

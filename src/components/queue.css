@@ -30,6 +30,8 @@
 .mq .mq-current summary span { font-weight: 600; color: #fff; }
 .mq summary small { flex: none; }
 .mq .mq-detail { padding: 2px 12px 12px 37px; color: #ccc; white-space: pre-wrap; overflow-wrap: anywhere; }
+.mq .mq-detail > div + div { margin-top: 6px; }
+.mq .mq-detail strong { display: block; color: #eee; font-weight: 600; }
 .mq p { margin: 6px 13px; }
 .mq .mq-review { border-top: 1px solid var(--mc-line); }
 .mq footer { gap: 3px; justify-content: flex-end; border-top: 1px solid var(--mc-line); padding: 6px; }

@@ -20,14 +20,26 @@ function safeFrame(cli: TerminalType, frame: Frame) {
     && !/esc to (?:interrupt|cancel)|ctrl\+b to run in background|[↓↑]\s*[\d.,]+k?\s*tokens/i.test(frame.lines.slice(-8).join(" "));
 }
 
-// Antigravity can draw its editor in a box or between two rules, the
-// bottom one sometimes interrupted by its context meter.
+// Neon truncates its suggestion to fit narrow panes. Only accept prefixes
+// of known placeholders, and only if a truncation indicator is present.
+const hints = [
+  "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+  "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+  "Ask anything", "Ask Antigravity",
+];
+
 function input(cli: TerminalType, frame: Frame) {
   const ordinary = editorText(cli, frame);
-  if (ordinary !== undefined || cli !== "agy") return ordinary;
+  if (ordinary !== undefined) return ordinary;
   const lines = frame.lines.map(s => s.trim());
-  for (let i = lines.length - 1; i > 0; i--) {
-    if (!/^>(?:\s|$)/.test(lines[i]) || !/^[─━═]{3,}$/u.test(lines[i - 1])) continue;
+  // A multiline Neon paste can use substantially more than the standard
+  // 16-line editor scan. Require both borders of that editor.
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (cli === "codex" && /^[›»](?:\s|$)/u.test(lines[i]) &&
+        lines.slice(i + 1).some(l => /\bgpt-[\w.-]+.*(?:context|\d+% left)|\? for shortcuts/i.test(l))) {
+      return lines[i].slice(1).trim();
+    }
+    if (cli !== "agy" || i === 0 || !/^>(?:\s|$)/.test(lines[i]) || !/^[─━═]{3,}$/u.test(lines[i - 1])) continue;
     const end = lines.findIndex((line, n) => n > i && /^[─━═]{3,}(?:\s+ctx\s+[\d.,kmg%/]+\s+[─━═]+)?$/iu.test(line));
     if (end > i) return [lines[i].slice(1), ...lines.slice(i + 1, end)].join(" ").trim();
   }
@@ -36,12 +48,15 @@ function input(cli: TerminalType, frame: Frame) {
 export function idleQueueEditor(cli: TerminalType, frame: Frame) {
   if (!safeFrame(cli, frame)) return false;
   const text = input(cli, frame);
-  return text !== undefined && (text === "" ||
-    (cli === "codex" && text === "Ask Codex to do anything") ||
-    (cli === "claude" && /^Try "[^"]+"$/.test(text)) ||
-    (cli === "agy" && (/^Ask (?:anything|Antigravity)(?:…|\.{3})?$/i.test(text)
-      || /^(?:Auto mode: edits & safe commands auto-approved|Accept-edits mode: file edits auto-approved|Bypass mode: [^()]+) \(shift\+tab to (?:cycle[^)]*\)|[^)]*\.{3})$/i.test(text)
-      || /^(?:Auto mode: edits & safe commands auto-approved|Accept-edits mode: file edits auto-approved) \(shift\+tab to\.{3}$/i.test(text))));
+  if (text === undefined) return false;
+  if (!text) return true;
+  if (cli === "codex") return ["Ask Codex to do anything", "Explain this codebase",
+    "Find and fix a bug in @filename", "Implement {feature}", "Summarize recent commits",
+    "Write tests for @filename", "Improve documentation in @filename"].includes(text);
+  if (cli === "claude") return /^Try "[^"]+"$/.test(text);
+  if (cli !== "agy") return false;
+  const prefix = text.replace(/(?:\.{3}|…)$/, "");
+  return hints.includes(text) || (prefix !== text && prefix.length >= 9 && hints.some(hint => hint.startsWith(prefix)));
 }
 
 const compact = (value: string) => value.replace(/\s+/g, "");
@@ -50,7 +65,7 @@ function pasted(cli: TerminalType, frame: Frame, text: string) {
   if (value === undefined) return false;
   if (compact(value) === compact(text)) return true;
   // Long bracketed pastes are represented by a single chip in the TUI.
-  if (/^\[(?:Pasted text|Paste|Pasted)(?: #?\d+)?(?:[: ]+[\d,+ ]+(?:lines?|chars?|characters?|bytes?))?\]$/i.test(value)) return true;
+  if (/^\[(?:Pasted text|Pasted content|Paste|Pasted)(?: #?\d+)?(?:[: ]+[\d,+ ]+(?:lines?|chars?|characters?|bytes?))?\]$/i.test(value)) return true;
   // Neon scrolls the top of a long draft out of the editor. Its last lines
   // include our unique receipt. Verify the entire visible suffix before Enter.
   const tail = value.replace(/^↑\s*\d+ more lines?\s*/u, "");
@@ -58,6 +73,14 @@ function pasted(cli: TerminalType, frame: Frame, text: string) {
 }
 
 export type Delivery = "sent" | "busy" | "review" | "failed" | "cancelled";
+
+/** Some remote panes only expose the live editor. A matching echo alone
+ * could still be a draft. Require an active generation in the same frame. */
+export function workingReceipt(run: PromptQueue, frame: Frame) {
+  const marker = receipt(run) + " ";
+  return frame.bottom && frame.lines.some(line => line.includes(marker))
+    && frame.lines.slice(-8).some(line => /esc to (?:interrupt|cancel)|ctrl\+b to run in background/i.test(line));
+}
 
 /** An IPC write finishing only means bytes were written. Require a live
  * editor before pasting, a matching redraw before Enter and, separately,
@@ -91,7 +114,8 @@ export function liveQueueReply(run: PromptQueue, cli: TerminalType, frame: Frame
   // scroll the original request away, leaving only the tail of the reply.
   if (cli !== "agy") return;
   const lines = frame.lines.map(line => line.trim());
-  const end = lines.findIndex((line, i) => /^[─━═]{3,}$/u.test(line) && /^>(?:\s|$)/.test(lines[i + 1] ?? ""));
+  let end = lines.length - 2;
+  while (end >= 0 && !(/^[─━═]{3,}$/u.test(lines[end]) && /^>(?:\s|$)/.test(lines[end + 1]))) end--;
   if (end < 0) return;
   for (let i = end - 1; i >= 0; i--) {
     if (!lines[i].startsWith(marker) || !/^(?:DONE|BLOCKED|PASS|FAIL)$/.test(lines[i].slice(marker.length))) continue;
@@ -104,11 +128,26 @@ export function liveQueueReply(run: PromptQueue, cli: TerminalType, frame: Frame
 /** Only an explicit provider error in a newly appeared, idle terminal
  * banner can schedule recovery. Never infer an error from wall time. */
 export function failureBanner(lines: string[]) {
-  return lines.slice(-18).map(s => s.trim().replace(/^[│┃]\s*|\s*[│┃]$/gu, "")).reverse()
-    .find(s => /^(?:[■✗⚠!]|error:|API error:|⎿)?\s*(?:you(?:'|’)ve (?:hit|reached) (?:your |the )?(?:usage |session |weekly |rate )?limit|usage limit (?:reached|exceeded)|rate limit (?:reached|exceeded)|quota exceeded|model quota (?:reached|exceeded)|429\b|5(?:02|03|04)\b|connection (?:reset|failed|timed out)|network error|stream disconnected|server temporarily unavailable)/i.test(s));
+  const rows = lines.slice(-18).map(s => s.trim().replace(/^[│┃]\s*|\s*[│┃]$/gu, ""));
+  const failure = /^(?:[■✗⚠!]|error:|API error:|⎿)?\s*(?:you(?:'|’)ve (?:hit|reached) (?:your |the )?(?:usage |session |weekly |rate )?limit|usage limit (?:reached|exceeded)|rate limit (?:reached|exceeded)|quota exceeded|model quota (?:reached|exceeded)|429\b|5(?:02|03|04)\b|connection (?:reset|failed|timed out)|network error|stream disconnected|server temporarily unavailable)/i;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    if (!failure.test(rows[i])) continue;
+    // Reset hints frequently wrap to the next line in split panes.
+    let text = rows[i];
+    for (const tail of rows.slice(i + 1, i + 5)) {
+      if (!tail || /^[─━═>›❯»]/u.test(tail)) break;
+      text += " " + tail;
+    }
+    return text;
+  }
 }
 
 export function resetTime(banner: string, now: number): number | undefined {
+  const iso = /(?:try again|retry|resets?)\s+(?:at\s+)?(\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d)?(?:Z|[-+]\d\d:\d\d)?)/i.exec(banner);
+  if (iso) {
+    const at = Date.parse(iso[1]);
+    return at > now && at - now < 8 * 86400_000 ? at : undefined;
+  }
   const relative = /(?:try again|retry|resets?) in\s+((?:\d+\s*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\s*)+)/i.exec(banner);
   if (relative) {
     let seconds = 0;
@@ -125,7 +164,10 @@ export function resetTime(banner: string, now: number): number | undefined {
   if (zone && zone !== Intl.DateTimeFormat().resolvedOptions().timeZone && zone !== "UTC") return;
   if (zone === "UTC") date.setUTCHours(hour, +m, 0, 0);
   else date.setHours(hour, +m, 0, 0);
-  if (+date <= now) date.setDate(date.getDate() + 1);
+  if (+date <= now) {
+    if (zone === "UTC") date.setUTCDate(date.getUTCDate() + 1);
+    else date.setDate(date.getDate() + 1);
+  }
   return +date;
 }
 
@@ -134,5 +176,5 @@ export function recoverFailure(run: PromptQueue, banner: string, now: number) {
   const at = resetTime(banner, now);
   if (limited && !at && run.retries >= 2) return pauseQueue(run, "Quota unavailable. Check your account and resume after reset.");
   const retryAt = at ? at + 5000 : now + (limited ? 15 * 60_000 : 15_000) * (run.retries + 1);
-  return retryQueue(run, limited ? "Waiting for quota" : "Connection interrupted", retryAt);
+  return retryQueue(run, limited ? "Waiting for quota" : "Connection interrupted", retryAt, run.mode === "report");
 }

@@ -6,7 +6,7 @@ import { allowsPromptList } from "../lib/composer-permissions";
 import { checkpoints, forgetQueue, queueOwners, saveQueue } from "../lib/queue-checkpoints";
 import { activeQueue, newQueue, observeQueue, pauseQueue, queueRequest, receipt, resumeQueue, retryQueue,
   type PromptQueue, type QueueOptions } from "../lib/prompt-queue";
-import { deliver, failureBanner, idleQueueEditor, liveQueueReply, recoverFailure,
+import { deliver, failureBanner, idleQueueEditor, liveQueueReply, recoverFailure, workingReceipt,
   type Frame, type QueueWriter } from "../lib/queue-transport";
 import { useQueueAwake } from "./useQueueAwake";
 
@@ -101,6 +101,18 @@ export function usePromptQueue(target: Target) {
         row.role === "assistant" && row.text.includes(receipt(value) + " "));
     }
     if (!rows.length) return;
+    // Providers sometimes record an error as a public final answer instead
+    // of drawing a separate terminal banner. Only accept it after our echo.
+    const last = rows[rows.length - 1];
+    if (last.role === "assistant" && last.phase === "final" && !last.text.includes(receipt(value))) {
+      const users = rows.filter(row => row.role === "user");
+      const ours = users.length ? users[users.length - 1].text.startsWith(receipt(value) + " ") : value.received;
+      const failure = ours && failureBanner(last.text.split("\n").slice(0, 1));
+      if (failure) {
+        commit(recoverFailure(value, failure, Date.now()));
+        return;
+      }
+    }
     const next = observeQueue(value, rows);
     if (next !== value) commit(next);
   }, [commit]);
@@ -111,6 +123,7 @@ export function usePromptQueue(target: Target) {
     let stopped = false;
     let timer: number;
     let idleSince = Date.now();
+    let waitingForReply = 0;
     const valid = () => !stopped && alive.current && activeQueue(current.current)
       && current.current.id === activeId && binding.current()
       && allowsPromptList(latest.current.state.launchedPermission)
@@ -132,11 +145,17 @@ export function usePromptQueue(target: Target) {
       const problem = failureBanner(frame.lines);
       if (value.sent) {
         idleSince = now;
+        const idle = idleQueueEditor(cli, frame);
+        if (!idle || !value.received) waitingForReply = 0;
         if (inspectDialog(frame.lines, cli).kind !== "none") {
           setNotice("Waiting for your response in the terminal");
           return;
         }
-        if (problem && problem !== banner.current && idleQueueEditor(cli, frame)) {
+        if (!value.received && workingReceipt(value, frame)) {
+          commit({ ...value, received: true });
+          return;
+        }
+        if (problem && problem !== banner.current && idle) {
           banner.current = problem;
           commit(recoverFailure(value, problem, now));
           return;
@@ -154,6 +173,15 @@ export function usePromptQueue(target: Target) {
           commit(pauseQueue(value, unconfirmed));
           return;
         }
+        // A missing log entry never counts as success. Ask for the report
+        // only after delivery was acknowledged and the editor stayed idle.
+        if (idle && value.received) {
+          waitingForReply ||= now;
+          if (now - waitingForReply >= deliveryDelay) {
+            commit(retryQueue(value, "Missing final reply", now + 1500, true));
+            return;
+          }
+        }
         setNotice("");
         return;
       }
@@ -165,6 +193,7 @@ export function usePromptQueue(target: Target) {
         return;
       }
       banner.current = problem;
+      waitingForReply = 0;
       const text = queueRequest(value);
       const pending = { ...value, sent: now, retryAt: undefined, retryReason: undefined };
       if (!commit(pending)) return;
@@ -173,7 +202,7 @@ export function usePromptQueue(target: Target) {
       const result = await deliver(cli, text, { read: io.read, write: io.write, current: same });
       if (!same()) return;
       if (result === "sent") {
-        io.onSubmit(text);
+        io.onSubmit(value.prompts[value.results.length] ?? "Prompt list · Final verification");
       } else if (result === "busy") {
         commit(value);
       } else if (result === "failed") {
