@@ -80,11 +80,15 @@ export function findStatuslineContext(
 export function codexFooter(lines: string[]) {
   let end = lines.length;
   while (end && !lines[end - 1].trim()) end--;
-  const footer = lines.slice(Math.max(0, end - 3), end).map(line => line.trim());
+  // In a narrow pane the divider, wrapped status and paging hint can
+  // occupy six or more rows after the editable prompt.
+  const footer = lines.slice(Math.max(0, end - 10), end).map(line => line.trim());
   let prompt = footer.length - 1;
   while (prompt >= 0 && !/^[›❯>]/.test(footer[prompt])) prompt--;
   // Ignore prompt text and transcript prose containing percentage examples.
-  const status = footer.slice(prompt < 0 ? -1 : prompt + 1).join(" ");
+  const status = footer.slice(prompt < 0 ? -1 : prompt + 1)
+    .filter(line => line && !/^[─━═-]+$/.test(line) && !/^Earlier messages available\b/i.test(line))
+    .join(" ");
   const parts = status.split(/\s+[·•│]\s+/).map(item => item.trim());
   const reading = (name: RegExp) => {
     for (const part of parts) {
@@ -100,8 +104,13 @@ export function codexFooter(lines: string[]) {
   const rateLimitWeekly = reading(/^weekly\s+([\d.]+)%\s+(left|used)\b/i);
   const rateLimitFiveHour = reading(/^5h\s+([\d.]+)%\s+(left|used)\b/i);
   const model = parts.map(part => /^(gpt-[a-z\d.-]+|o\d[a-z\d.-]*)\s*(minimal|low|medium|high|xhigh|max|ultra|persistent)?$/i.exec(part)).find(Boolean);
+  // A paging hint can justify offering recovery, never a session binding.
+  const hasHistory = prompt >= 0 && (
+    footer.slice(prompt + 1).some(line => /^Earlier messages available\b.*enter\/esc latest/i.test(line)) ||
+    footer.slice(0, prompt).some(line => /^(?:↓\s*)?Back to bottom\s*·\s*esc$/i.test(line))
+  );
   return {
-    percentLeft, rateLimitWeekly, rateLimitFiveHour,
+    hasHistory, percentLeft, rateLimitWeekly, rateLimitFiveHour,
     model: model ? { id: model[1], effort: model[2] } : undefined,
   };
 }

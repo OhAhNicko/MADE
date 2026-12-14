@@ -245,6 +245,22 @@ test("Codex reads a measured context percentage before any transcript exists", (
   assert.deepEqual(codexMeterArgs(["--bad"]), []);
 });
 
+test("a scrolled Codex reply still exposes its wrapped status and paging hint", () => {
+  const footer = codexFooter([
+    "  A long reply", "  ↓ Back to bottom · esc", "──────────────────", "› Ask Codex to do anything",
+    "──────────────────", "  GPT-6.3-Astra persistent · Context 41% left · /mnt/c/users/",
+    "  alice/documents/projects/sample-app · Context 59% used ·",
+    "  weekly 18% left · Standard", "  Earlier messages available. enter/esc latest   2 warnings", "",
+  ]);
+  assert.equal(footer.hasHistory, true);
+  assert.equal(footer.percentLeft, 41);
+  assert.equal(footer.rateLimitWeekly, 82);
+  assert.deepEqual(footer.model, { id: "GPT-6.3-Astra", effort: "persistent" });
+  assert.equal(codexFooter(["OpenAI Codex", "› Ask Codex to do anything", "gpt-demo · Context 100% left"]).hasHistory, false);
+  assert.equal(codexFooter(["› Earlier messages available. enter/esc latest"]).hasHistory, false);
+  assert.equal(codexFooter(["Earlier messages available. enter/esc latest", "› Ask Codex"]).hasHistory, false);
+});
+
 test("account usage is independent of a conversation window and preserves zero", () => {
   assert.deepEqual(quotaFields("codex", "0|0||0|27|||".split("|")), {rateLimitFiveHour:0,rateLimitWeekly:27});
   assert.deepEqual(quotaFields("claude", "0|0||::87".split("|")), {rateLimitFiveHour:null,rateLimitWeekly:87});

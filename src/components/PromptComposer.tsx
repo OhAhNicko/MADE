@@ -2339,6 +2339,7 @@ export default function PromptComposer({
       </div>
     )}
     {docked && !signingIn && <ComposerChat key={terminalId + terminalType} {...{ sessionId, expectTranscript, backend, terminalId, terminalType, context, state, workingDir, serverId, screen, read, write, sent }}
+      hasHistory={live?.hasHistory} openHistory={ticketPane ? undefined : openSessionHistory}
       listObserver={listObserver}
       visible={isTabActive && chat} openTerminal={showTerminal} setSent={setSent}
       sentImages={imageSession.current && imageSession.current !== mediaKey ? [] : sentImages} onImageCount={setImageCount} showImages={showImages} setShowImages={setShowImages}/>}

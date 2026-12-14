@@ -205,7 +205,13 @@ export function SessionHistoryPanel({ msg, registerEl, closeLocal }: {
         </div>)}
         {!groups.length && <div className="sh-empty">{p.loading ? "Reading sessions…" :
           query || cli ? "No matching sessions" : p.external ? "No external sessions found" :
-            "No verified MADE sessions yet. Open External history to recover an older conversation."}</div>}
+            <>
+              <strong>No verified MADE sessions here</strong>
+              <p>Older MADE conversations and sessions from other apps are in External history.</p>
+              <button disabled={disabled} onClick={() => { reset(); act("external", true); }}>
+                Browse external history
+              </button>
+            </>}</div>}
       </div>
       <footer>
         <span><kbd><LuArrowUp/></kbd><kbd><LuArrowDown/></kbd> Select</span>

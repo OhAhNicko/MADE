@@ -1,3 +1,4 @@
+import { refreshPaneSession } from "../lib/session-probe";
 import { readSessionsIndex } from "../lib/sessions-index";
 import { useEffect, useId, useMemo, useRef, useState, type RefObject } from "react";
 import { useAppStore } from "../store";
@@ -34,9 +35,11 @@ export default function ComposerHistory({ source, anchorRef, onSwitch, onClose }
   const generation = useRef(0);
   const tabs = useAppStore(s => s.tabs);
   const restore = useAppStore(s => s.restoreLastSession);
+  const registry = useAppStore(s => s.projectSessions);
   const open = useMemo(() => openHistoryRows(), [tabs]);
   const { terminalId, cli, backend, serverId, cwd } = source;
   const target = historyBinding(source, cli, cwd);
+  useEffect(() => { refreshPaneSession(terminalId); }, [terminalId, refresh]);
   useEffect(() => {
     const current = ++generation.current;
     const active = () => current === generation.current;
@@ -48,7 +51,7 @@ export default function ComposerHistory({ source, anchorRef, onSwitch, onClose }
       .catch(() => { if (active()) setNotice("Couldn’t read this history. Try refreshing."); })
       .finally(() => { if (active()) setLoading(false); });
     return () => { generation.current++; };
-  }, [terminalId, cli, backend, serverId, cwd, target, scope, external, refresh]);
+  }, [terminalId, cli, backend, serverId, cwd, target, scope, external, refresh, registry]);
   const listed = useMemo(() => rows.map(row => {
     const hit = open.get(row.key);
     return { ...row, open: !!hit, current: hit?.terminalId === terminalId };

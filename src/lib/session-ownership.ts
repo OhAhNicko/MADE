@@ -199,6 +199,12 @@ export function watchSessionTitle(
       }
       if (current) schedule(current);
     },
+    retry() {
+      if (!current || stopped) return;
+      current.retries = 0;
+      current.next = 0;
+      schedule(current);
+    },
     /** Already verified by a single writable file held by the tagged
      * process. Cancel the previous lookup, never cache a prefix bypass. */
     verifyDescriptor(id: string) {

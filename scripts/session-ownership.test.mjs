@@ -1,3 +1,4 @@
+import { refreshPaneSession, registerSessionRefresh, sessionProbe } from "../src/lib/session-probe.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -268,4 +269,82 @@ test("a verified process descriptor supersedes a stale lookup and is never reuse
   watch.stop();
   watch.verifyDescriptor(mine);
   assert.equal(assigned.length,1);
+});
+
+test("opening Chat rechecks only the current spawn in that pane", () => {
+  const events = [];
+  const old = registerSessionRefresh("one", () => events.push("stale"));
+  const next = registerSessionRefresh("one", () => events.push("active"));
+  const sibling = registerSessionRefresh("two", () => events.push("sibling"));
+  old();
+  refreshPaneSession("one");
+  next();
+  refreshPaneSession("one");
+  sibling();
+  assert.deepEqual(events, ["active"]);
+});
+
+test("late rollout identification works with no OSC title or further terminal output", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 10000 });
+  let calls = 0;
+  let found = false;
+  const probe = sessionProbe(async () => { found = ++calls === 2; return false; }, () => found);
+  probe.refresh();
+  t.mock.timers.tick(0);
+  await Promise.resolve();
+  t.mock.timers.tick(2500);
+  await Promise.resolve();
+  assert.equal(found, true);
+  t.mock.timers.tick(60000);
+  assert.equal(calls, 2);
+  probe.stop();
+});
+
+test("a last PTY frame arriving during a probe is not lost and idle retries stop", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 10000 });
+  let calls = 0;
+  const probe = sessionProbe(async () => { calls++; return false; }, () => false);
+  probe.activity();
+  t.mock.timers.tick(600);
+  probe.activity();
+  await Promise.resolve();
+  t.mock.timers.tick(2500);
+  await Promise.resolve();
+  assert.equal(calls, 2);
+  probe.refresh();
+  for (let i = 0; i < 6; i++) { t.mock.timers.tick(5000); await Promise.resolve(); }
+  assert.equal(calls, 5);
+  probe.refresh();
+  probe.stop();
+  t.mock.timers.tick(5000);
+  assert.equal(calls, 5);
+});
+
+test("Retry reuses only the pending title after the initial idle checks expire", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const assigned = [];
+  let visible = false;
+  const tracker = watchSessionTitle("codex", "", async prefix => {
+    assert.equal(prefix, mine.slice(0, 29));
+    return visible ? entries : [{ sessionId: other }];
+  }, id => assigned.push(id), 1250);
+  tracker.feed(bytes(title(mine)));
+  for (let i = 0; i < 6; i++) { t.mock.timers.tick(1500); await Promise.resolve(); }
+  assert.deepEqual(assigned, []);
+  visible = true;
+  tracker.retry();
+  t.mock.timers.tick(300);
+  await Promise.resolve();
+  assert.deepEqual(assigned, [mine]);
+  tracker.stop();
+});
+
+test("a quiet pane gets one follow-up when the writable file appears after the last frame", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  let calls = 0;
+  const probe = sessionProbe(async () => { calls++; return false; }, () => false);
+  probe.activity();
+  for (let i = 0; i < 5; i++) { t.mock.timers.tick(3000); await Promise.resolve(); }
+  assert.equal(calls, 2);
+  probe.stop();
 });

@@ -208,7 +208,7 @@ export function usePtyNative({
       });
 
       const track = (args: string[], resumeId?: string) => trackNewSession(
-        terminalType, currentWorkingDir, backend, currentServerId, args,
+        termId, terminalType, currentWorkingDir, backend, currentServerId, args,
         (id, switching, pending) => {
           if (!isStale()) onSessionIdAssignedRef.current?.(id, switching, pending);
         },

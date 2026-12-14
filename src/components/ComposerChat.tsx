@@ -4,6 +4,7 @@ import type { ComposerLinkTarget } from "../lib/composer-links";
 import { liveExchange, observeReply, queueTurn, reconcileTurns, visibleLiveRows, type LiveTurn, type Sent } from "../lib/composer-live";
 import { invoke } from "@tauri-apps/api/core";
 import { LuBot, LuChevronDown, LuGrip, LuMessageCircleQuestion, LuPencil, LuSquareTerminal, LuX } from "react-icons/lu";
+import { refreshPaneSession } from "../lib/session-probe";
 import { getCachedDistro } from "../lib/wsl-cache";
 import { toWslPath } from "../lib/terminal-config";
 import { isTerminalActive } from "../lib/terminal-activity";
@@ -50,6 +51,8 @@ type ChatProps = ComposerTarget & {
   workingDir: string;
   serverId?: string;
   expectTranscript?: boolean;
+  hasHistory?: boolean;
+  openHistory?: () => void;
   visible: boolean;
   screen: Screen;
   read: () => Promise<Screen>;
@@ -66,7 +69,9 @@ type ChatProps = ComposerTarget & {
 
 export default function ComposerChat({ sessionId, terminalType, backend, workingDir, terminalId, serverId,
   screen, read, write, sent, sentImages, showImages, setShowImages, onImageCount,
-  setSent, visible, openTerminal, state, listObserver, expectTranscript = false }: ChatProps) {
+  setSent, visible, openTerminal, state, listObserver, expectTranscript = false,
+  hasHistory = false, openHistory }: ChatProps) {
+  const expectHistory = expectTranscript || hasHistory;
   const [rows, setRows] = useState<Message[]>([]);
   const [olderImages, setOlderImages] = useState<Message[]>([]);
   const target = useMemo(() => ({
@@ -167,10 +172,16 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     const timer = setInterval(tick, 750);
     return () => clearInterval(timer);
   }, [terminalId, visible]);
+  // Opening Chat can be the first event after a terminal-only /resume.
+  // Don't wait for the user to send another message to identify this PTY.
+  useEffect(() => {
+    if (visible && state.ready) refreshPaneSession(terminalId);
+  }, [terminalId, visible, state.ready, hasHistory, attempt]);
+
   useEffect(() => {
     if (!visible) return;
     if (!sessionId || backend === "ssh") {
-      if (!expectTranscript) return;
+      if (!expectHistory) return;
       const timer = window.setTimeout(() => setStatus("missing"), backend === "ssh" ? 0 : 2500);
       return () => clearTimeout(timer);
     }
@@ -222,7 +233,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     };
     void poll();
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [visible, sessionId, backend, target, attempt, expectTranscript, listObserver]);
+  }, [visible, sessionId, backend, target, attempt, expectHistory, listObserver]);
 
   function retry() {
     generation.current++;
@@ -240,7 +251,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
   ], [olderImages, rendered, sentImages]);
   const started = rendered.length > 0;
   const waiting = liveTurns.some(turn => !turn.reply);
-  const recovering = expectTranscript && !rendered.some(row => row.role === "user" || row.role === "assistant");
+  const recovering = (expectHistory || (!!sessionId && status === "error")) && !rendered.some(row => row.role === "user" || row.role === "assistant");
   const live = liveTurns[liveTurns.length - 1]?.reply?.text;
   useLayoutEffect(() => {
     const el = list.current;
@@ -280,11 +291,13 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
           {recovering && <div role="status" className="mc-transcript-state">
             <span>{backend === "ssh" ? "Session history is available in Terminal over SSH."
               : status === "loading" ? "Loading conversation…"
-              : !sessionId ? "Waiting for the CLI to confirm this session."
+              : !sessionId ? "MADE couldn’t verify the active conversation."
               : status === "empty" ? "No messages found in this session."
               : "Conversation history is unavailable."}</span>
-            {sessionId && backend !== "ssh" && status !== "loading" &&
-              <button onClick={retry}>Retry</button>}
+            {backend !== "ssh" && status !== "loading" && <>
+              <button onClick={retry}>Retry</button>
+              {openHistory && <button onClick={openHistory}>Session history</button>}
+            </>}
             <button onClick={openTerminal}>Open Terminal</button>
           </div>}
         </div>

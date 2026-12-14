@@ -87,6 +87,9 @@
 .sh-confirm > div { justify-content: flex-end; }
 .sh-confirm > div button:last-child { background: #eee; color: #141414; }
 .sh-empty { color: #aaa; margin: 52px auto; text-align: center; max-width: 290px; }
+.sh-empty strong { color: var(--sh-ink); }
+.sh-empty p { margin: 6px 0 14px; }
+.sh-panel .sh-empty button { color: var(--sh-ink); border: 1px solid #474747; padding: 6px 12px; }
 .sh-panel footer { gap: 12px; padding: 6px 8px; border-top: 1px solid #303030; color: #bdbdbd; font-size: .95em; flex-wrap: wrap; }
 .sh-panel footer span { display: inline-flex; gap: 4px; align-items: center; }
 .sh-panel footer button { margin-left: auto; padding: 4px 7px; color: #ececec; }

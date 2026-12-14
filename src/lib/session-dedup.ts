@@ -1,3 +1,4 @@
+import { registerSessionRefresh, sessionProbe } from "./session-probe";
 import { invoke } from "@tauri-apps/api/core";
 import { addClaudeSessionMarker } from "./claude-session-marker";
 import { sessionStillExists } from "./session-exists";
@@ -54,7 +55,7 @@ export async function recoverSession(pending: PendingSession, cli: TerminalType,
 }
 
 export function trackNewSession(
-  cli: TerminalType, cwd: string, backend: TerminalBackend, serverId: string | undefined,
+  terminalId: string, cli: TerminalType, cwd: string, backend: TerminalBackend, serverId: string | undefined,
   args: string[], assign: PaneSessionUpdate,
   report?: (sample: AgyReading) => void, resumeId?: string, probe?: string,
 ) {
@@ -91,54 +92,39 @@ export function trackNewSession(
     },
   );
 
-  // ConPTY can omit or coalesce title changes. On Linux the tagged Codex
-  // process can prove its identity with its own open rollout. A stale
-  // response must never replace a newer title. No polling of idle panes.
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let probing = false;
-  let next = 0;
+  // ConPTY can omit a title. The only other proof is a unique writable
+  // rollout held by the exact process with this launch's private tag.
   const projectPath = backend === "wsl" ? toWslPath(cwd) : cwd;
-  function scheduleProbe() {
-    if (!probe || !projectPath || stopped || timer || probing) return;
-    timer = setTimeout(async () => {
-      timer = undefined;
-      if (!current()) return;
-      probing = true;
-      const before = revision;
-      let followUp = false;
-      try {
-        const id = await invoke<string | null>("codex_pane_identity", {
-          backend, projectPath, probe, distro: backend === "wsl" ? getCachedDistro() : null,
-        });
-        if (!current() || before !== revision || !validSessionId(id) || (id === confirmed && !observed)) return;
-        // The old file can remain open briefly after a title change.
-        // Confirm a conflict twice in the same revision before accepting it.
-        if (observed && !id.startsWith(observed) && id !== conflict) {
-          conflict = id;
-          followUp = true;
-          return;
-        }
-        watcher.verifyDescriptor(id);
-      } catch {
-        // The title path remains available on systems without /proc.
-      } finally {
-        probing = false;
-        next = Date.now() + (confirmed && !observed ? 15000 : 2500);
-        if (!stopped && followUp && before === revision) {
-          // A single follow-up even if the TUI has finished drawing.
-          scheduleProbe();
-        }
-      }
-    }, Math.max(confirmed && !observed ? 1500 : 600, next - Date.now()));
-  }
+  const descriptor = probe && projectPath ? sessionProbe(async () => {
+    if (!current()) return false;
+    const before = revision;
+    const id = await invoke<string | null>("codex_pane_identity", {
+      backend, projectPath, probe, distro: backend === "wsl" ? getCachedDistro() : null,
+    }).catch(() => null);
+    if (!current() || before !== revision || !validSessionId(id) || (id === confirmed && !observed)) return false;
+    // The old file can remain open briefly after a title change.
+    if (observed && !id.startsWith(observed) && id !== conflict) {
+      conflict = id;
+      return true;
+    }
+    watcher.verifyDescriptor(id);
+    return false;
+  }, () => !!confirmed && !observed) : undefined;
+
+  const unregister = registerSessionRefresh(terminalId, () => {
+    if (!current()) return;
+    watcher.retry();
+    descriptor?.refresh();
+  });
   return {
     feed(bytes: Uint8Array) {
       watcher.feed(bytes);
-      scheduleProbe();
+      descriptor?.activity();
     },
     stop() {
       stopped = true;
-      clearTimeout(timer);
+      unregister();
+      descriptor?.stop();
       watcher.stop();
     },
   };
