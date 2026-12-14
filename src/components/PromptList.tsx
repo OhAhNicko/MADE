@@ -1,39 +1,31 @@
-import { useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from "react";
-import { LuFileUp, LuListOrdered, LuX } from "react-icons/lu";
-import type { ChatMessage } from "../lib/composer-turns";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { LuFileDown, LuFileUp, LuHistory, LuListOrdered, LuTrash2, LuX } from "react-icons/lu";
+import template from "../lib/prompt-list-template.md?raw";
+import { saveMarkdown } from "../lib/queue-markdown";
 import { allowsPromptList } from "../lib/composer-permissions";
+import { confirmAction } from "../lib/prompt-modal";
+import { heading, type PromptQueue } from "../lib/prompt-queue";
+import { listError, MAX_LIST_BYTES, splitPrompts } from "../lib/prompt-list";
+import type { QueueController } from "../hooks/usePromptQueue";
 import { restartWithPermission } from "./ComposerPermissions";
 import type { ComposerTarget } from "./ComposerPicker";
-import { assignment, listError, MAX_LIST_BYTES, observeList, splitPrompts, type ListRun } from "../lib/prompt-list";
-
-export type ListObserver = (messages: ChatMessage[]) => void;
 
 interface Props {
-  ref: Ref<ListObserver>;
-  storageKey: string;
+  queue: QueueController;
   target: Pick<ComposerTarget, "terminalId" | "terminalType" | "state" | "sessionId">;
   ready: boolean;
   remote: boolean;
-  send: (text: string) => Promise<boolean>;
 }
 
-function recall(key: string): ListRun | null {
-  try {
-    const saved = JSON.parse(sessionStorage.getItem(key) ?? "null");
-    if (typeof saved?.id === "string" && Array.isArray(saved.prompts) &&
-      saved.prompts.every((p: unknown) => typeof p === "string") &&
-      saved.outcomes && typeof saved.report === "string") return saved;
-  } catch { /* Storage is optional. The transcript still contains the run. */ }
-  return null;
-}
-
-export default function PromptList({ ref, storageKey, target, ready, remote, send }: Props) {
+export default function PromptList({ queue, target, ready, remote }: Props) {
+  const { run, active } = queue;
+  const [history, setHistory] = useState<PromptQueue[] | null>(null);
+  const [team, setTeam] = useState(false);
+  const [awake, setAwake] = useState(false);
   const permission = target.state.launchedPermission;
   const permitted = allowsPromptList(permission);
   const confirming = useRef(false);
-  const [run, setRun] = useState(() => recall(storageKey));
   const [open, setOpen] = useState(false);
-  const [editing, setEditing] = useState(!run);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -41,33 +33,29 @@ export default function PromptList({ ref, storageKey, target, ready, remote, sen
   const toggle = useRef<HTMLButtonElement>(null);
   const file = useRef<HTMLInputElement>(null);
   const editor = useRef<HTMLTextAreaElement>(null);
-  useImperativeHandle(ref, () => messages => {
-    setRun(old => old && observeList(old, messages));
-  }, []);
-  useEffect(() => {
-    if (run) {
-      try { sessionStorage.setItem(storageKey, JSON.stringify(run)); } catch { /* best effort */ }
-    }
-  }, [run, storageKey]);
   useEffect(() => {
     if (!open) return;
-    (editor.current ?? panel.current)?.focus();
+    if (!history && !active) editor.current?.focus();
+    else panel.current?.focus();
     function dismiss(event: PointerEvent) {
-      // The pane restart confirmation is hosted outside the composer.
       if (confirming.current) return;
       if (!panel.current?.contains(event.target as Node) && !toggle.current?.contains(event.target as Node))
         setOpen(false);
     }
     window.addEventListener("pointerdown", dismiss, true);
     return () => window.removeEventListener("pointerdown", dismiss, true);
-  }, [open, editing]);
+  }, [open, history, active]);
 
   const validation = useMemo(() => listError(draft), [draft]);
   const prompts = useMemo(() => validation ? [] : splitPrompts(draft), [draft, validation]);
-  const outcomes = Object.values(run?.outcomes ?? {});
-  const progress = run ? `${outcomes.length}/${run.prompts.length} reported` : "";
-  const blocked = outcomes.filter(s => s === "BLOCKED").length;
-  const status = run ? `${progress}${blocked ? ` · ${blocked} blocked` : ""}` : "";
+
+  async function downloadTemplate() {
+    setBusy(true);
+    setError("");
+    try { await saveMarkdown("prompt-list-template.md", "Save prompt list template", template); }
+    catch (e) { setError("Could not save the template. " + String(e)); }
+    finally { setBusy(false); }
+  }
 
   async function importFile(selected: File) {
     setBusy(true);
@@ -98,22 +86,32 @@ export default function PromptList({ ref, storageKey, target, ready, remote, sen
     }
   }
 
-  async function start() {
-    if (busy || !ready || !permitted || !prompts.length) return;
-    setBusy(true);
-    setError("");
+  function start() {
+    if (busy || !ready || !permitted || !prompts.length || active) return;
     try {
-      const next: ListRun = { id: crypto.randomUUID().slice(0, 8), prompts, outcomes: {}, report: "" };
-      if (!await send(assignment(next))) {
-        setError("Check the agent terminal before trying again.");
-        return;
+      if (queue.start(prompts, { team, awake })) {
+        setDraft("");
+        setError("");
+        setOpen(false);
       }
-      setRun(next);
-      setDraft("");
-      setEditing(false);
-      setOpen(false);
-    } catch { setError("Could not confirm submission. Check the terminal before retrying."); }
-    finally { setBusy(false); }
+    } catch (e) { setError(String(e)); }
+  }
+
+  function showHistory() {
+    try { setHistory(queue.saved()); }
+    catch { setError("Could not read saved lists."); }
+  }
+
+  async function remove(item: PromptQueue) {
+    confirming.current = true;
+    try {
+      if (await confirmAction({ title: "Delete this saved run?", detail: heading(item.prompts[0]),
+        confirmLabel: "Delete run", danger: true })) {
+        queue.forget(item.id);
+        showHistory();
+      }
+    } catch { setError("Could not remove the saved run."); }
+    finally { confirming.current = false; }
   }
 
   function close() {
@@ -121,24 +119,37 @@ export default function PromptList({ ref, storageKey, target, ready, remote, sen
     toggle.current?.focus();
   }
 
+  const remaining = run?.prompts.filter((_, i) => run.results[i]?.status !== "done");
   return <>
     <button type="button" ref={toggle} aria-label="Prompt list" aria-expanded={open}
-      data-tooltip={status ? "Prompt list · " + status : "Run a prompt list"}
-      onClick={() => setOpen(!open)}><LuListOrdered size={16}/></button>
-    {open && <div ref={panel} data-mc-popup data-ctx-surface="composer-chat"
-      data-ctx-label={editing ? draft : run?.report || run?.prompts.join("\n---\n")}
+      data-tooltip={run ? `Prompt list · ${run.results.length}/${run.prompts.length} reported` : "Run a prompt list"}
+      onClick={() => { setOpen(!open); setHistory(null); }}><LuListOrdered size={16}/></button>
+    {open && <div ref={panel} data-mc-popup data-ctx-surface="composer-chat" data-ctx-label={draft}
       className="mc-list" tabIndex={-1} role="dialog" aria-label="Prompt list"
       onKeyDown={event => {
         event.stopPropagation();
         if (event.key === "Escape") { event.preventDefault(); close(); }
       }}>
-      <header><strong>Prompt list</strong>
-        {run && <button disabled={busy} onClick={() => { setEditing(!editing); setError(""); }}>
-          {editing ? "Last run" : "New list"}
+      <header><strong>{history ? "Saved runs" : "Prompt list"}</strong>
+        {!active && <button disabled={busy} onClick={() => history ? setHistory(null) : showHistory()}>
+          <LuHistory size={14}/>{history ? "Editor" : "Saved runs"}
         </button>}
         <button aria-label="Close prompt list" onClick={close}><LuX size={15}/></button>
       </header>
-      {editing ? <>
+      {history ? <>
+        {!history.length && <p>No saved runs for this workspace and agent.</p>}
+        {history.map(item => <div key={item.id} className="mq-history-row">
+          <button data-ctx-label={item.prompts[0]} onClick={() => { queue.select(item); close(); }}>
+            <strong>{heading(item.prompts[0])}</strong>
+            <small>{new Date(item.started).toLocaleString()} · {item.results.length}/{item.prompts.length} · {item.suite?.status ?? "Paused"}</small>
+          </button>
+          <button aria-label="Delete saved run" onClick={() => remove(item)}><LuTrash2 size={14}/></button>
+        </div>)}
+      </> : active && run ? <>
+        <p>Follow this run in Chat. Pausing stops new prompts after the current turn.</p>
+        <footer><button onClick={() => { queue.pause(); close(); }}>Pause queue</button>
+          <button onClick={close}>Back to Chat</button></footer>
+      </> : <>
         <p>Separate prompts with <code>---</code> on its own line.</p>
         <textarea ref={editor} aria-label="Prompts" value={draft} disabled={busy}
           placeholder={"Fix the empty search state\n---\nAdd a clear button"}
@@ -152,15 +163,27 @@ export default function PromptList({ ref, storageKey, target, ready, remote, sen
           <button disabled={busy} onClick={() => file.current?.click()}><LuFileUp size={14}/>
             {draft.trim() ? "Append .md" : "Import .md"}
           </button>
+          <button type="button" disabled={busy} onClick={downloadTemplate}>
+            <LuFileDown size={14}/>Download template
+          </button>
           <button disabled={busy || !draft.trim()} onClick={() => {
             editor.current?.focus();
             setDraft(draft.trimEnd() + "\n---\n");
           }}>Add prompt</button>
         </footer>
         {!!prompts.length && <ol>{prompts.map((text, index) =>
-          <li key={index}><span title={text}>{text.split("\n", 1)[0]}</span></li>)}</ol>}
+          <li key={index}><span title={text}>{heading(text)}</span></li>)}</ol>}
+        {run && !draft && <footer><button onClick={() => {
+          setDraft((remaining?.length ? remaining : run.prompts).join("\n---\n"));
+        }}>{remaining?.length ? "Edit unfinished prompts" : "Reuse list"}</button></footer>}
+        <div className="mq-options">
+          <label><input type="checkbox" checked={team} onChange={e => setTeam(e.target.checked)}/>Agent team</label>
+          <label><input type="checkbox" checked={awake} onChange={e => setAwake(e.target.checked)}/>Keep awake</label>
+        </div>
+        {team && <p>The lead delegates independent work when supported and verifies the result. Otherwise it works solo.</p>}
+        {remote && <p>SSH uses visible terminal receipts. Missing replies pause the queue.</p>}
         {permitted ? <>
-          <p>This agent works in order, continues independent tasks and tests affected features.</p>
+          <p>One prompt per turn, then a focused test review. Runs are saved locally.</p>
           <footer>
             <small>{!ready ? "Check the terminal" : permission === "auto"
               ? "Auto · Some tools may still ask" : "Full access · Only run trusted prompts"}</small>
@@ -176,26 +199,8 @@ export default function PromptList({ ref, storageKey, target, ready, remote, sen
             {!ready && <small>Check the terminal</small>}
           </footer>
         </>}
-      </> : run && <>
-        <p role="status">{remote ? "Check the SSH terminal for progress and results." : status}</p>
-        <ol>{run.prompts.map((text, index) => <li key={index}>
-          <span title={text}>{text.split("\n", 1)[0]}</span>
-          <small>{run.outcomes[index + 1]?.toLowerCase()}</small>
-        </li>)}</ol>
-        {run.report ? <>
-          <button onClick={async () => {
-            try { await navigator.clipboard.writeText(run.report); setError(""); }
-            catch { setError("Select the report text to copy it manually."); }
-          }}>Copy report</button>
-          <pre>{run.report}</pre>
-        </> : !remote &&
-          <p>Updates from agent replies in Chat. Check the terminal for approvals or missing updates.</p>}
-        {!draft && <footer><button onClick={() => {
-          setDraft(run.prompts.filter((_, i) => run.outcomes[i + 1] !== "DONE").join("\n---\n") || run.prompts.join("\n---\n"));
-          setEditing(true);
-        }}>{run.prompts.every((_, i) => run.outcomes[i + 1] === "DONE") ? "Reuse list" : "Edit unfinished prompts"}</button></footer>}
       </>}
-      {(error || (editing && validation)) && <p role="alert">{error || validation}</p>}
+      {(error || validation || queue.error) && <p role="alert">{error || validation || queue.error}</p>}
     </div>}
   </>;
 }

@@ -20,6 +20,7 @@
  *  - Claude session transcript mtime CHANGES (claude_session_activity_mtime).
  */
 import { paneLastInputAt, paneLastMeaningfulOutputAt } from "./terminal-activity";
+import { queueOwners } from "./queue-checkpoints";
 import { findAllTerminalLeaves } from "./layout-utils";
 import { tabHibernateBlocker } from "../store/tabSlice";
 import type { Tab, TerminalInstance } from "../types";
@@ -156,6 +157,8 @@ export function tabIdleVerdict(
   // mode is offered.
   const requireCpu = tab.backend !== "windows";
   for (const leaf of findAllTerminalLeaves(tab.layout!)) {
+    if (queueOwners.has(leaf.terminalId))
+      return { eligible: true, working: true, reason: "active prompt list" };
     const type = terminals[leaf.terminalId]?.type ?? leaf.terminalType;
     const v = paneVerdict(leaf.terminalId, {
       quietMs,

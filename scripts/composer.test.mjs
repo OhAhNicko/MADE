@@ -77,7 +77,7 @@ test("permission choices use one supported CLI mode", () => {
   const [settings, review] = permissionArgs("agy", "ask");
   assert.equal(settings, "--settings");
   assert.deepEqual(JSON.parse(review), { agentMode: "", toolPermission: "request-review" });
-  assert.deepEqual(permissionArgs("agy", "auto"), ["--mode", "accept-edits"]);
+  assert.deepEqual(permissionArgs("agy", "auto"), ["--mode", "auto"]);
   assert.deepEqual(permissionArgs("agy", "full"), ["--dangerously-skip-permissions"]);
 });
 

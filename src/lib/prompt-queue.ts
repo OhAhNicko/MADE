@@ -1,0 +1,190 @@
+import type { ChatMessage } from "./composer-turns";
+import { listError } from "./prompt-list.ts";
+
+export type ItemResult = { status: "done" | "blocked"; body: string; duration: number };
+export type Suite = { status: "pass" | "fail" | "blocked"; body: string };
+export type QueueOptions = { team: boolean; awake: boolean };
+export interface PromptQueue extends QueueOptions {
+  id: string;
+  sessionId?: string;
+  prompts: string[];
+  results: ItemResult[];
+  suite?: Suite;
+  started: number;
+  itemStarted: number;
+  ended?: number;
+  // Only an explicit Run/Resume action arms a queue after a process restart.
+  paused?: string;
+  retryAt?: number;
+  retryReason?: string;
+  retries: number;
+  attempt: number;
+  mode: "implement" | "recover" | "report";
+  sent?: number;
+  received?: boolean;
+  estimate?: number;
+  candidate?: string;
+}
+
+export function newQueue(prompts: string[], options: QueueOptions, sessionId?: string,
+  now = Date.now()): PromptQueue {
+  if (!prompts.length || prompts.some(p => !p.trim()) || listError(prompts.join("\n---\n")))
+    throw new Error("Check the prompt list before starting.");
+  return { ...options, id: crypto.randomUUID(), prompts, sessionId, results: [], started: now,
+    itemStarted: now, retries: 0, attempt: 1, mode: "implement" };
+}
+
+export const inReview = (run: PromptQueue) => run.results.length === run.prompts.length;
+export const activeQueue = (run: PromptQueue | null): run is PromptQueue & { paused?: undefined; ended?: undefined } => !!run && !run.ended && !run.paused;
+export const heading = (text: string) => text.split("\n", 1)[0].replace(/^#{1,6}\s+/, "").slice(0, 160);
+export const receipt = (run: PromptQueue) =>
+  `MQ-${run.id.slice(0, 8)}-${run.results.length + 1}-${run.attempt}`;
+
+function summary(run: PromptQueue) {
+  return run.results.map((r, i) => `${i + 1}. ${heading(run.prompts[i])} [${r.status}] ${r.body.slice(0, 450)}`).join("\n").slice(-18000);
+}
+
+/** The agent only sees this item. MADE owns the cursor and schedules the suite. */
+export function queueRequest(run: PromptQueue): string {
+  const marker = receipt(run);
+  const review = inReview(run);
+  const task = review ? "Final verification" : `Task ${run.results.length + 1} of ${run.prompts.length}`;
+  const team = run.team
+    ? "Lead a team when your CLI supports delegation. Delegate independent, non-overlapping work to available agents. Integrate their results, wait for every worker and verify the combined change yourself. Otherwise work solo. Mention which you used."
+    : "Work as a single agent.";
+  const prior = review || run.mode === "recover" ? summary(run) :
+    run.results.map((r, i) => r.status === "blocked" ? `#${i + 1} ${heading(run.prompts[i])}: ${r.body.slice(0, 280)}` : "").filter(Boolean).join("\n");
+  const work = review
+    ? "Run the complete test suite for all affected files and features only. Inspect the changes, fix relevant failures and rerun. Report real commands and outcomes. Use BLOCKED if tests could not run, FAIL for remaining failures. Do not claim unverified success."
+    : "Implement this one prompt fully. Run focused checks where useful, fix regressions and retest. If it depends on blocked work or remains blocked after reasonable attempts, explain the blocker and how to unblock it. Do not start another item.";
+  const format = review
+    ? `${marker} PASS (or FAIL or BLOCKED)\nChecks: actual commands with results or why unavailable\nReview: concise findings and any fixes or unresolved risks`
+    : `${marker} DONE (or BLOCKED)\nResult: change and affected files, or blocker\nChecks: commands and results or why skipped\nTest: short numbered manual steps with expected results\nDecision: recommended choice made and why, alternatives and how to switch later, or none`;
+  return [
+    `${marker} · ${task}`,
+    run.mode === "report"
+      ? "Your previous reply lacked the required result. Only return the missing report for that same task from the available evidence. Do not repeat work. If uncertain use BLOCKED."
+      : [team, work, run.mode === "recover" && "This is a retry. Inspect existing work first and resume only what is unfinished. Never repeat irreversible actions.",
+        "Respect permissions, preserve unrelated work and limit changes to the requested scope. Choose recommended routine options yourself. During substantial work you may report a progress estimate as Progress: N%."].filter(Boolean).join(" "),
+    prior && run.mode !== "report" && "Recorded earlier outcomes for context only:\n" + prior,
+    !review && run.mode !== "report" && "Requested work:\n" + run.prompts[run.results.length],
+    "End this turn with a concise final reply using exactly these labels. Start with the ID and ONE status only, omit parentheses. Replace the hints.\n" + format,
+  ].filter(Boolean).join("\n\n");
+}
+
+export function queueReport(run: PromptQueue): string {
+  const done = run.results.filter(r => r.status === "done").length;
+  return [
+    "# Prompt list report",
+    `${new Date(run.started).toISOString()} · ${run.team ? "Team requested" : "Solo"} · ${done}/${run.prompts.length} done · ${run.results.length - done} blocked`,
+    run.paused && "Paused — " + run.paused,
+    ...run.prompts.map((text, i) => {
+      const result = run.results[i];
+      return `## ${i + 1}. ${heading(text)}\n\n${result ? "**" + result.status.toUpperCase() + "**\n\n" + result.body : "Unverified"}`;
+    }),
+    "## Final focused suite\n\n" + (run.suite ? "**" + run.suite.status.toUpperCase() + "**\n\n" + run.suite.body : "Awaiting verification"),
+  ].filter(Boolean).join("\n\n") + "\n";
+}
+
+export function pauseQueue(run: PromptQueue, reason: string): PromptQueue {
+  return { ...run, paused: reason };
+}
+
+export function resumeQueue(run: PromptQueue, sessionId?: string, now = Date.now()): PromptQueue {
+  if (run.ended) return run;
+  const resume = run.sent || (run.sessionId && run.sessionId !== sessionId);
+  return { ...run, sessionId, paused: undefined, retries: 0, sent: undefined, candidate: undefined,
+    received: false, attempt: run.attempt + 1, mode: resume ? "recover" : run.mode,
+    retryAt: run.retryAt && run.retryAt > now ? run.retryAt : undefined };
+}
+
+export function retryQueue(run: PromptQueue, reason: string, when: number, reportOnly = false): PromptQueue {
+  if (run.retries >= 2) return pauseQueue(run, reason + " Automatic retries exhausted.");
+  return { ...run, sent: undefined, received: false, candidate: undefined, estimate: undefined,
+    retryAt: when, retries: run.retries + 1, retryReason: reason, attempt: run.attempt + 1,
+    mode: reportOnly ? "report" : "recover" };
+}
+
+function normalize(text: string) {
+  return text.replace(/\r/g, "").trim().split("\n").map(line =>
+    line.trim().replace(/^[#*\x60 ]+|[*\x60]+$/g, "").replace(/^([\w ]+):\*\*\s*/, "$1: ")).join("\n");
+}
+
+function finish(run: PromptQueue, response: string, now: number): PromptQueue {
+  const [first, ...lines] = normalize(response).split("\n");
+  const status = first.split(/\s+/);
+  const body = lines.join("\n").trim();
+  const field = (name: string) => new RegExp("^" + name + ":[ \\t]*\\S", "im").test(body);
+  const receiptOk = status[0] === receipt(run) && status.length === 2;
+  const review = inReview(run);
+  const outcome = status[1]?.toLowerCase();
+  if (!receiptOk || !field("Checks") || body.length > 24000 || listError(body) ||
+      (review ? !["pass", "fail", "blocked"].includes(outcome) || !field("Review")
+        : !["done", "blocked"].includes(outcome) || !field("Result") ||
+          (outcome === "done" && (!field("Test") || !field("Decision"))))) {
+    return retryQueue(run, "Incomplete reply. Requesting the missing report.", now + 1500, true);
+  }
+  const clean: PromptQueue = { ...run, received: false, sent: undefined, candidate: undefined,
+    estimate: undefined, retries: 0, mode: "implement", attempt: 1, retryAt: undefined, retryReason: undefined };
+  if (review) {
+    return { ...clean, ended: now, suite: { status: outcome as Suite["status"], body } };
+  }
+  return { ...clean, itemStarted: now, results: [...run.results,
+    { status: outcome as ItemResult["status"], body, duration: Math.max(0, now - run.itemStarted) }] };
+}
+
+/** Consume public records from the bound session. Silence, command output and
+ * the assignment itself are never proof of either execution or completion. */
+export function observeQueue(run: PromptQueue, messages: readonly ChatMessage[], now = Date.now()): PromptQueue {
+  if (run.ended || !run.sent) return run;
+  let next = run;
+  const id = receipt(run);
+  for (const row of messages) {
+    if (row.role === "user") {
+      if (row.text.trimStart().startsWith(id + " ")) {
+        if (!next.received) next = { ...next, received: true };
+      } else if (next.received) {
+        return pauseQueue(next, "Another prompt entered this session. Check the terminal before resuming.");
+      }
+    } else if (row.role === "assistant") {
+      const text = normalize(row.text);
+      const tagged = text.startsWith(id + " ");
+      if (!next.received && !tagged) continue;
+      if (/^MQ-[a-f0-9]+-\d+-\d+\b/i.test(text) && !tagged) continue;
+      if (row.phase === "progress") {
+        const estimate = /^Progress:\s*(\d{1,2})%/im.exec(text);
+        if (estimate) next = { ...next, estimate: +estimate[1] };
+      } else if (row.phase === "final") {
+        return finish(next, row.text, now);
+      } else {
+        next = { ...next, candidate: row.text.slice(0, 24001) };
+      }
+    } else if (row.role === "complete" && next.candidate) {
+      return finish(next, next.candidate, now);
+    }
+  }
+  return next;
+}
+
+/** Keep the queue protocol out of Chat and its turn rail. The raw rows
+ * still go to the observer, with all command output visible in Terminal. */
+export function visibleQueueChat(rows: ChatMessage[], id?: string): ChatMessage[] {
+  let own = false;
+  const visible: ChatMessage[] = [];
+  for (const row of rows) {
+    if (row.role === "user") {
+      const match = /^MQ-([a-f0-9]{8})-\d+-\d+ · (Task \d+ of \d+|Final verification)/.exec(row.text);
+      own = !!match && match[1] === id?.slice(0, 8);
+      if (match && !own) {
+        visible.push({ ...row, text: "Prompt list · " + match[2] });
+        continue;
+      }
+    }
+    if (own) continue;
+    if (row.role === "assistant" && /^MQ-[a-f0-9]{8}-\d+-\d+ (DONE|BLOCKED|PASS|FAIL)\b/.test(row.text)) {
+      if (!id || !row.text.startsWith("MQ-" + id.slice(0, 8) + "-"))
+        visible.push({ ...row, text: row.text.replace(/^MQ-\S+ /, "") });
+    } else visible.push(row);
+  }
+  return visible;
+}

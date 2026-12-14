@@ -1646,7 +1646,7 @@ export default function TerminalPaneNative({
       // User-originated write: lock out the activity tracker briefly so the
       // shell's echo of this input doesn't register as AI output.
       recordTerminalWrite(terminalId);
-      ptyWrite(data);
+      return ptyWrite(data);
     },
     [ptyWrite, terminalId],
   );

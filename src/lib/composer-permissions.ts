@@ -37,7 +37,7 @@ export function permissionArgs(cli: TerminalType, mode?: PermissionMode): string
       // Antigravity can start in auto mode. Request review explicitly for
       // this session only. "default" isn't accepted as a --mode value.
       if (mode === "ask") return ["--settings", '{"agentMode":"", "toolPermission":"request-review"}'];
-      if (mode === "auto") return ["--mode", "accept-edits"];
+      if (mode === "auto") return ["--mode", "auto"];
       return ["--dangerously-skip-permissions"];
     default:
       return [];

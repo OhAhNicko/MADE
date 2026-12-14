@@ -575,9 +575,8 @@ export function usePtyNative({
   }, [terminalType, ready, restartKey]);
 
   const write = useCallback((data: string) => {
-    if (ptyIdRef.current !== null) {
-      invoke("pty_write", { ptyId: ptyIdRef.current, data });
-    }
+    if (ptyIdRef.current === null) return false;
+    return invoke<void>("pty_write", { ptyId: ptyIdRef.current, data }).then(() => true, () => false);
   }, []);
 
   const resize = useCallback((newCols: number, newRows: number) => {

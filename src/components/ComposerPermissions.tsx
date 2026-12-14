@@ -17,7 +17,7 @@ function permissionDetails(terminalType: Props["terminalType"]): Record<Permissi
   return {
     ask: "The CLI will ask you to review actions that need approval.",
     auto: terminalType === "agy"
-      ? "Antigravity CLI will automatically approve workspace edits. Other tools can still ask you."
+      ? "Antigravity reviews edits and commands in Auto mode. Some actions can still need your approval."
       : terminalType === "claude"
         ? "Claude will review actions in Auto mode if your account supports it."
         : "Codex will review approval requests automatically in the workspace sandbox.",

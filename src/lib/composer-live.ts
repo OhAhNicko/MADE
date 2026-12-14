@@ -36,7 +36,14 @@ function matchesEcho(echo: string, text: string) {
 export function liveExchange(cli: TerminalType, lines: string[], expected?: string) {
   const marker = markers[cli];
   if (!marker || inspectDialog(lines, cli).kind !== "none" || loginPrompt(cli, lines, true)) return;
+  // Antigravity's multi-line mode tip is drawn directly below the previous
+  // answer and above the editor. It is not part of the assistant reply.
   const rows = lines.map(line => line.trim().replace(/^[│┃]\s*|\s*[│┃]$/gu, ""));
+  if (cli === "agy") {
+    const tip = rows.findIndex(line => /^Auto is now the default agent mode/i.test(line));
+    const dismiss = rows.findIndex((line, i) => i > tip && /^esc to dismiss$/i.test(line));
+    if (tip >= 0 && dismiss > tip && dismiss - tip < 10) rows.splice(tip, dismiss - tip + 1);
+  }
   const text = rows.join("\n");
   if (codeChallenge(text) || unsafe.test(text)) return;
 

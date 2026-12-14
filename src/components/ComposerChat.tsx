@@ -13,7 +13,9 @@ import { hasWorkingMarker, isTerminalActive } from "../lib/terminal-activity";
 import { inspectDialog, chooseKeys } from "../lib/composer-dialog";
 import type { Screen } from "../hooks/useComposerScreen";
 import type { ComposerTarget } from "./ComposerPicker";
-import type { ListObserver } from "./PromptList";
+import type { QueueController } from "../hooks/usePromptQueue";
+import QueueDashboard from "./QueueDashboard";
+import { visibleQueueChat } from "../lib/prompt-queue";
 import { beforeClear, conversationTurns, withChatNotices, type ChatNotice, type ChatImage, type ChatMessage as Message } from "../lib/composer-turns";
 import ComposerTurnRail from "./ComposerTurnRail";
 import { displayMessage, mergeMessages } from "../lib/composer-images";
@@ -67,15 +69,16 @@ type ChatProps = ComposerTarget & {
   setShowImages: (show: boolean) => void;
   setSent: (sent: null) => void;
   openTerminal: () => void;
-  listObserver: React.RefObject<ListObserver | null>;
+  queue: QueueController;
   notifyChat: React.RefObject<((text: string) => void) | null>;
 };
 
 export default function ComposerChat({ sessionId, terminalType, backend, workingDir, terminalId, serverId,
   screen, read, write, sent, sentImages, showImages, setShowImages, onImageCount,
-  setSent, visible, openTerminal, state, listObserver, expectTranscript = false,
+  setSent, visible, openTerminal, state, queue, expectTranscript = false,
   hasHistory = false, openHistory, notifyChat }: ChatProps) {
   const expectHistory = expectTranscript || hasHistory;
+  const { active: queueActive, observe: observeQueue } = queue;
   const [rows, setRows] = useState<Message[]>([]);
   const [archive, setArchive] = useState<Message[]>([]);
   const [notices, setNotices] = useState<ChatNotice[]>([]);
@@ -204,7 +207,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
       setActivity(emptyActivity());
       return;
     }
-    if (!visible) return;
+    if (!visible && !queueActive) return;
     if (!sessionId || backend === "ssh") {
       if (!expectHistory) return;
       const timer = window.setTimeout(() => setStatus("missing"), backend === "ssh" ? 0 : 2500);
@@ -237,7 +240,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
             setStatus("empty");
           } else if (batch.messages.length) {
             setStatus("ready");
-            listObserver.current?.(batch.messages);
+            observeQueue(batch.messages, sessionId, initial || batch.reset);
             setRows(old => mergeMessages(batch.reset ? [] : old, batch.messages).slice(-400));
             const images = batch.messages.filter(row => row.images?.length);
             if (batch.reset || images.length) {
@@ -265,7 +268,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     };
     void poll();
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [visible, sessionId, backend, target, attempt, expectHistory, listObserver, state.ready]);
+  }, [visible, sessionId, backend, target, attempt, expectHistory, observeQueue, queueActive, state.ready]);
 
   function retry() {
     generation.current++;
@@ -274,9 +277,9 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     setAttempt(n => n + 1);
   }
 
-  const rendered = useMemo(() => [
+  const rendered = useMemo(() => visibleQueueChat([
     ...archive, ...withChatNotices(rows, notices), ...visibleLiveRows(liveTurns),
-  ].map(row => displayMessage(row, sentImages)), [archive, rows, notices, liveTurns, sentImages]);
+  ], queue.run?.id).map(row => displayMessage(row, sentImages)), [archive, rows, notices, liveTurns, sentImages, queue.run?.id]);
   useLayoutEffect(() => { displayed.current = rendered; }, [rendered]);
   const groups = useMemo(() => groupCommands(rendered), [rendered]);
   const turns = useMemo(() => conversationTurns(rendered), [rendered]);
@@ -293,7 +296,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
   useLayoutEffect(() => {
     const el = list.current;
     if (visible && el && follow.current) el.scrollTop = el.scrollHeight;
-  }, [rendered, status, running, visible]);
+  }, [rendered, status, running, visible, queue.run?.id, queue.run?.results.length, queue.run?.ended]);
 
   async function answer(index: number) {
     if (answering.current || dialog.kind !== "question") return;
@@ -325,7 +328,8 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
                 <summary><LuSquareTerminal/>Ran {group.length} commands<LuChevronDown/></summary>
                 {group.map((row, j) => <Turn links={links} key={row.id ?? j} row={row}/>)}
               </details>)}
-          {recovering && <div role="status" className="mc-transcript-state">
+          {queue.run && <QueueDashboard queue={queue} state={state} openTerminal={openTerminal}/>}
+          {!queue.run && recovering && <div role="status" className="mc-transcript-state">
             <span>{backend === "ssh" ? "Session history is available in Terminal over SSH."
               : status === "loading" ? "Loading conversation…"
               : !sessionId ? "MADE couldn’t verify the active conversation."
@@ -341,7 +345,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
       </div>
       <ComposerTurnRail log={list} follow={follow} turns={turns} visible={visible}/>
     </div>
-    {running && <ComposerActivity cli={terminalType} activity={activity} links={links}
+    {running && !queueActive && <ComposerActivity cli={terminalType} activity={activity} links={links}
       sentAt={currentTurn?.request.at} preview={currentTurn?.reply?.text}/>}
     {dialog.kind === "question" && screen.bottom && answered !== signature && <div className="mc-question">
       <header><LuMessageCircleQuestion size={15}/><strong>{dialog.question}</strong>

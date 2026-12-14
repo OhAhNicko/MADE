@@ -46,8 +46,9 @@ import { recalledImages, rememberImages } from "../lib/composer-images";
 import ComposerChat, { type Sent } from "./ComposerChat";
 import ComposerPicker, { type ComposerTarget } from "./ComposerPicker";
 import ComposerPermissions from "./ComposerPermissions";
-import { allowsPromptList } from "../lib/composer-permissions";
-import PromptList, { type ListObserver } from "./PromptList";
+import PromptList from "./PromptList";
+import { usePromptQueue } from "../hooks/usePromptQueue";
+import type { QueueWriter } from "../lib/queue-transport";
 import "./composer.css";
 import ImagePreviewModal from "./ImagePreviewModal";
 
@@ -168,7 +169,7 @@ interface PromptComposerProps extends ComposerTarget {
   /** Update pane-local history and scroll markers after the shared paste starts. */
   onSubmit: (text: string) => void;
   onClose: () => void;
-  write: (data: string) => void;
+  write: QueueWriter;
   alwaysVisible: boolean;
   terminalBg: string;
   terminalFg: string;
@@ -215,8 +216,7 @@ export default function PromptComposer({
   const terminal = docked ? null : xterm;
   const [tools, setTools] = useState(false);
   const [sent, setSent] = useState<Sent | null>(null);
-  const listObserver = useRef<ListObserver>(null);
-  const listKey = "made.prompt-list:" + JSON.stringify([workingDir, backend, serverId, terminalType, terminalId]);
+  const listKey = JSON.stringify([workingDir, backend, serverId, terminalType]);
   const mediaKey = sessionId ? JSON.stringify([backend, serverId, terminalType, sessionId]) : undefined;
   const [sentImages, setSentImages] = useState<ChatImage[]>(() => recalledImages(mediaKey));
   const [imageCount, setImageCount] = useState(0);
@@ -415,6 +415,10 @@ export default function PromptComposer({
    * keydown, and a re-render is neither needed nor fast enough.
    */
   const submitInFlightRef = useRef(false);
+  const queue = usePromptQueue({
+    scope: listKey, terminalId, terminalType, backend, sessionId, state, read, write, onSubmit,
+    busy: () => submitInFlightRef.current || modelBusy || signingIn,
+  });
   const promptLineIdxRef = useRef(-1); // last known prompt line for re-scanning
   const submittedLineIdxRef = useRef(-1); // line to skip after submit (old echoed >)
   const valueRef = useRef(value);
@@ -1709,20 +1713,11 @@ export default function PromptComposer({
     return state.paste(outgoing, write, read);
   }
 
-  // Lists have their own editor. Leave any ordinary draft, images and
-  // attachments untouched, and share the same PTY and dialog guards.
-  async function sendList(text: string) {
-    if (!state.isCurrent() || !allowsPromptList(state.launchedPermission) || waiting || submitInFlightRef.current) return false;
-    submitInFlightRef.current = true;
-    try {
-      if (!await pastePrompt(text)) return false;
-      setSent({ text, sessionId, at: Date.now() });
-      onSubmit(text);
-      return true;
-    } finally { submitInFlightRef.current = false; }
-  }
-
   async function submit() {
+    if (queue.active) {
+      setAttachmentError("Pause the prompt list before sending another message.");
+      return;
+    }
     const ta = textareaRef.current;
     if (!ta) return;
     let text = ta.value.trim();
@@ -2356,7 +2351,7 @@ export default function PromptComposer({
     )}
     {docked && !signingIn && <ComposerChat key={terminalId + terminalType} {...{ sessionId, expectTranscript, backend, terminalId, terminalType, context, state, workingDir, serverId, screen, read, write, sent }}
       hasHistory={live?.hasHistory} openHistory={ticketPane ? undefined : openSessionHistory}
-      listObserver={listObserver} notifyChat={notifyChat}
+      queue={queue} notifyChat={notifyChat}
       visible={isTabActive && chat} openTerminal={showTerminal} setSent={setSent}
       sentImages={imageSession.current && imageSession.current !== mediaKey ? [] : sentImages} onImageCount={setImageCount} showImages={showImages} setShowImages={setShowImages}/>}
     <div
@@ -3081,9 +3076,9 @@ export default function PromptComposer({
       {docked && <>
         <button aria-label="Attach files" data-tooltip="Attach files" onClick={attachFiles}><LuPlus size={16}/></button>
         <ComposerPermissions {...{ terminalId, terminalType, state, sessionId }}/>
-        {isAgentPane && <PromptList key={listKey} ref={listObserver} storageKey={listKey}
+        {isAgentPane && <PromptList key={listKey} queue={queue}
           target={{ terminalId, terminalType, state, sessionId }}
-          ready={state.ready && !waiting} remote={backend === "ssh"} send={sendList}/>}
+          ready={state.ready && !waiting} remote={backend === "ssh"}/>}
       </>}
       <button type="button" className="mc-promptifier" aria-label="Promptifier"
         data-tooltip="Promptify — rewrite as detailed prompt" aria-busy={promptifying}
@@ -3105,14 +3100,14 @@ export default function PromptComposer({
         <div className="mc-send-tools">
           <ComposerPicker key={terminalType} liveModel={agy?.model ?? live?.model} liveFast={live?.fast}
             {...{ sessionId, backend, terminalId, terminalType, context, state, read, write }}
-            blocked={waiting || submitInFlightRef.current} onBusy={setModelBusy} onError={setAttachmentError}
+            blocked={queue.active || waiting || submitInFlightRef.current} onBusy={setModelBusy} onError={setAttachmentError}
             onChange={text => notifyChat.current?.(text)}/>
           <ComposerMeter kind="context" lines={tokens ? [tokens] : []}/>
           <button className="mc-voice" aria-label="Voice typing" data-tooltip="Use Windows voice typing (Win+H)" onClick={() => {
             textareaRef.current?.focus(); setAttachmentError("Press Win+H to dictate into the message field.");
           }}><LuMic size={15}/></button>
           <button className="mc-send" aria-label="Send" onClick={submit}
-            disabled={!isHistoryCommand(value, chat, ticketPane) && (!state.ready || waiting || (!value.trim() && !localImages.length))}>
+            disabled={queue.active || (!isHistoryCommand(value, chat, ticketPane) && (!state.ready || waiting || (!value.trim() && !localImages.length)))}>
             <LuArrowUp size={17}/>
           </button>
         </div>

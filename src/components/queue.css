@@ -1,0 +1,41 @@
+.mq-options, .mq-options label, .mq-history-row { display: flex; align-items: center; gap: 7px; }
+.mq-options { margin-top: 12px; gap: 16px; flex-wrap: wrap; }
+.mq-options label { color: #ddd; cursor: pointer; font-size: 12px; }
+.mq-options input { accent-color: #e6e6e6; }
+.mc-surface .mc-list .mq-history-row { margin-top: 8px; }
+.mc-surface .mc-list .mq-history-row button:first-child {
+  flex: 1; align-items: start; flex-direction: column; min-width: 0; text-align: left; overflow-wrap: anywhere;
+}
+.mq {
+  margin: 14px 0; color: var(--mc-ink); line-height: 1.5;
+  border: 1px solid var(--mc-line); border-radius: 12px; background: #1c1c1c; overflow: hidden;
+}
+.mq header, .mq footer, .mq summary { display: flex; align-items: center; gap: 9px; }
+.mq header, .mq footer { flex-wrap: wrap; padding: 8px 11px; }
+.mq header { border-bottom: 1px solid var(--mc-line); }
+.mq header strong { font-weight: 600; }
+.mq :is(small, time, header span, p) { color: #aaa; font-size: calc(12px * var(--mc-scale)); font-variant-numeric: tabular-nums; }
+.mq time { margin-left: auto; }
+.mq svg { flex: none; width: 15px; height: 15px; }
+.mq .mq-done { color: #50d798; }
+.mq .mq-problem { color: #ff9090; }
+.mq .mq-spin { color: white; animation: mq-rotate 1.2s linear infinite; }
+@keyframes mq-rotate { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .mq .mq-spin { animation: none; } }
+.mq summary { cursor: pointer; list-style: none; padding: 9px 13px; color: #aaa; }
+.mq summary:hover { background: #242424; }
+.mq summary span { color: #ddd; min-width: 0; flex: 1; }
+.mq .mq-current summary span { font-weight: 600; color: #fff; }
+.mq summary small { flex: none; }
+.mq .mq-detail { padding: 2px 12px 12px 37px; color: #ccc; white-space: pre-wrap; overflow-wrap: anywhere; }
+.mq p { margin: 6px 13px; }
+.mq .mq-review { border-top: 1px solid var(--mc-line); }
+.mq footer { gap: 3px; justify-content: flex-end; border-top: 1px solid var(--mc-line); padding: 6px; }
+.mq footer small { margin: 0 auto 0 6px; }
+.mc-surface .mc-chat .mq button { padding: 5px 7px; color: #ccc; font-size: calc(12px * var(--mc-scale)); }
+.mc-surface .mc-chat .mq button.mq-resume { background: #353535; color: white; margin-right: auto; }
+.mc-surface .mc-chat .mq button:disabled { opacity: .5; }
+@container (max-width: 380px) {
+  .mq summary, .mq header { gap: 6px; padding: 8px; }
+  .mq .mq-detail { padding-left: 12px; }
+}

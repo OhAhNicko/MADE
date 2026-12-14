@@ -1,7 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { allowsPromptList, launchPermission } from "../src/lib/composer-permissions.ts";
-import { assignment, listError, observeList, splitPrompts } from "../src/lib/prompt-list.ts";
+import { listError, splitPrompts } from "../src/lib/prompt-list.ts";
+
+test("the downloadable Markdown template imports as three formatted prompts", () => {
+  const source = readFileSync(new URL("../src/lib/prompt-list-template.md", import.meta.url), "utf8");
+  assert.equal(listError(source), "");
+  const prompts = splitPrompts(source);
+  assert.deepEqual(prompts.map(text => text.split("\n")[0]), [
+    "# Fix search field", "# Add keyboard shortcuts", "# Improve the empty project screen",
+  ]);
+  assert.match(prompts[0], /## Requirements\n- Preserve focus while typing\./);
+  assert.ok(prompts[1].includes("- [ ] Works across all panes."));
+  assert.ok(prompts[2].includes("3. Display recent projects."));
+});
 
 test("lists require an explicit Auto or Full launch, including on SSH", () => {
   for (const mode of [undefined, "ask", "unknown", null]) assert.equal(allowsPromptList(mode), false);
@@ -32,39 +45,4 @@ test("refuses control sequences and oversized imports, accepts ordinary Unicode"
   for (const value of ["\x1b[201~", "\u009b201~", "a\0b", "abc\x03", "å".repeat(32769)])
     assert.ok(listError(value));
   assert.equal(listError("Ändra\tfilen\r\n---\n第二"), "");
-});
-
-const run = { id: "0123abcd", prompts: ["Fix A", "Fix B"], outcomes: {}, report: "" };
-const reply = text => ({ role: "assistant", text });
-
-test("the handoff orders every prompt, scopes tests and requests a decision and test protocol", () => {
-  const text = assignment(run);
-  assert.ok(text.endsWith("## Prompt 1\nFix A\n\n---\n\n## Prompt 2\nFix B"));
-  for (const rule of ["continue all independent work", "affected files and features only",
-    "step-by-step manual test", "expected results", "other viable options", "Never bypass approvals",
-    "MADE-0123abcd REPORT"]) assert.ok(text.includes(rule), rule);
-});
-
-test("echoes, tool output, stale runs and out-of-range markers never advance progress", () => {
-  const text = "MADE-0123abcd 1 DONE";
-  assert.equal(observeList(run, [
-    { role: "user", text }, { role: "agent", text }, { role: "command", text },
-    reply("MADE-ffffffff 1 DONE"), reply("MADE-0123abcd 0 DONE"),
-    reply("MADE-0123abcd 3 DONE"), reply("example " + text),
-  ]), run);
-});
-
-test("a partial run can record blockers, continue and reconcile a final retest", () => {
-  const partial = observeList(run, [reply("MADE-0123abcd 1 BLOCKED")]);
-  assert.deepEqual(partial.outcomes, { 1: "BLOCKED" });
-  assert.equal(partial.report, "");
-  const next = observeList(partial, [reply("**MADE-0123abcd 2 DONE**")]);
-  assert.deepEqual(next.outcomes, { 1: "BLOCKED", 2: "DONE" });
-  const body = "MADE-0123abcd 1 DONE\n1. Check A\nMADE-0123abcd 2 DONE\n1. Check B";
-  const batch = [reply("### MADE-0123abcd REPORT\r\n" + body)];
-  const final = observeList(next, batch);
-  assert.deepEqual(final.outcomes, { 1: "DONE", 2: "DONE" });
-  assert.equal(final.report, "Prompt 1 DONE\n1. Check A\nPrompt 2 DONE\n1. Check B");
-  assert.equal(observeList(final, batch), final);
-  assert.deepEqual(run.outcomes, {});
 });
