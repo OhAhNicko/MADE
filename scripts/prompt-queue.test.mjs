@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { activeQueue, inReview, newQueue, observeQueue, pauseQueue, queueReport, queueRequest,
   receipt, resumeQueue, retryQueue, visibleQueueChat } from "../src/lib/prompt-queue.ts";
 import { checkpoints, forgetQueue, saveQueue } from "../src/lib/queue-checkpoints.ts";
+import { MAX_LIST_BYTES, splitPrompts } from "../src/lib/prompt-list.ts";
 
 const run = (team = false) => newQueue(["# One\nFix search", "Two independent edits"], {team, awake: true}, "session-a", 100);
 const dispatched = q => ({ ...q, sent: 200 });
@@ -121,6 +122,13 @@ test("persistent checkpoints are scoped, validated, recoverable and deletable", 
   forgetQueue("a",q.id,storage);
   assert.equal(store.has(key),false);
   assert.throws(()=>saveQueue("a","pane",q,{setItem(){throw Error("quota")}}),/quota/);
+
+  // Blank-line dividers only take two bytes, including in full-size lists.
+  const input = "a".repeat(MAX_LIST_BYTES - 3) + "\n\nb";
+  const large = newQueue(splitPrompts(input), { team: false, awake: false });
+  saveQueue("large", "pane-1", large, storage);
+  assert.deepEqual(checkpoints("large", storage)[0].run.prompts, large.prompts);
+  assert.throws(() => newQueue(splitPrompts(input + "x"), { team: false, awake: false }));
 });
 
 test("Chat replaces queue protocol and chatter with the checklist, preserving adjacent messages", () => {

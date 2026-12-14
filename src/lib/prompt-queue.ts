@@ -29,7 +29,7 @@ export interface PromptQueue extends QueueOptions {
 
 export function newQueue(prompts: string[], options: QueueOptions, sessionId?: string,
   now = Date.now()): PromptQueue {
-  if (!prompts.length || prompts.some(p => !p.trim()) || listError(prompts.join("\n---\n")))
+  if (!prompts.length || prompts.some(p => !p.trim()) || listError(prompts.join("\n\n")))
     throw new Error("Check the prompt list before starting.");
   return { ...options, id: crypto.randomUUID(), prompts, sessionId, results: [], started: now,
     itemStarted: now, retries: 0, attempt: 1, mode: "implement" };

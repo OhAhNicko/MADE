@@ -16,7 +16,7 @@
 - [ ] Works across all panes.
 - [ ] Existing shortcuts remain functional.
 
----
+—
 
 # Improve the empty project screen
 

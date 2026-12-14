@@ -5,7 +5,7 @@ import { saveMarkdown } from "../lib/queue-markdown";
 import { allowsPromptList } from "../lib/composer-permissions";
 import { confirmAction } from "../lib/prompt-modal";
 import { heading, type PromptQueue } from "../lib/prompt-queue";
-import { listError, MAX_LIST_BYTES, splitPrompts } from "../lib/prompt-list";
+import { appendPrompts, editablePrompts, listError, MAX_LIST_BYTES, parsePromptList, splitPrompts } from "../lib/prompt-list";
 import type { QueueController } from "../hooks/usePromptQueue";
 import { restartWithPermission } from "./ComposerPermissions";
 import type { ComposerTarget } from "./ComposerPicker";
@@ -47,7 +47,7 @@ export default function PromptList({ queue, target, ready, remote }: Props) {
   }, [open, history, active]);
 
   const validation = useMemo(() => listError(draft), [draft]);
-  const prompts = useMemo(() => validation ? [] : splitPrompts(draft), [draft, validation]);
+  const { prompts, explicit } = useMemo(() => parsePromptList(validation ? "" : draft), [draft, validation]);
 
   async function downloadTemplate() {
     setBusy(true);
@@ -64,7 +64,7 @@ export default function PromptList({ queue, target, ready, remote }: Props) {
       if (!/\.md$/i.test(selected.name)) throw new Error("Choose a .md file.");
       if (selected.size > MAX_LIST_BYTES) throw new Error("Choose a Markdown file up to 64 KB.");
       const source = new TextDecoder("utf-8", { fatal: true }).decode(await selected.arrayBuffer());
-      const next = draft.trim() ? draft + "\n---\n" + source : source;
+      const next = appendPrompts(draft, source);
       const problem = listError(next);
       if (problem) throw new Error(problem);
       if (!splitPrompts(source).length) throw new Error("This file has no prompts.");
@@ -150,9 +150,11 @@ export default function PromptList({ queue, target, ready, remote }: Props) {
         <footer><button onClick={() => { queue.pause(); close(); }}>Pause queue</button>
           <button onClick={close}>Back to Chat</button></footer>
       </> : <>
-        <p>Separate prompts with <code>---</code> on its own line.</p>
+        <p>{explicit
+          ? <>Using <code>---</code> or <code>—</code> as dividers. Blank lines stay inside prompts.</>
+          : <>Leave a blank line between prompts. To keep blank lines inside prompts, use <code>---</code> or <code>—</code> on its own line.</>}</p>
         <textarea ref={editor} aria-label="Prompts" value={draft} disabled={busy}
-          placeholder={"Fix the empty search state\n---\nAdd a clear button"}
+          placeholder={"Fix the empty search state\n\nAdd a clear button"}
           onChange={event => { setDraft(event.target.value); setError(""); }}/>
         <input hidden type="file" ref={file} accept=".md" onChange={event => {
           const selected = event.target.files?.[0];
@@ -168,13 +170,13 @@ export default function PromptList({ queue, target, ready, remote }: Props) {
           </button>
           <button disabled={busy || !draft.trim()} onClick={() => {
             editor.current?.focus();
-            setDraft(draft.trimEnd() + "\n---\n");
+            setDraft(appendPrompts(draft));
           }}>Add prompt</button>
         </footer>
         {!!prompts.length && <ol>{prompts.map((text, index) =>
           <li key={index}><span title={text}>{heading(text)}</span></li>)}</ol>}
         {run && !draft && <footer><button onClick={() => {
-          setDraft((remaining?.length ? remaining : run.prompts).join("\n---\n"));
+          setDraft(editablePrompts(remaining?.length ? remaining : run.prompts));
         }}>{remaining?.length ? "Edit unfinished prompts" : "Reuse list"}</button></footer>}
         <div className="mq-options">
           <label><input type="checkbox" checked={team} onChange={e => setTeam(e.target.checked)}/>Agent team</label>

@@ -10,7 +10,7 @@ function valid({ run, pane }: Checkpoint) {
   return typeof pane === "string" && run && /^[a-f0-9-]{36}$/.test(run.id)
     && Array.isArray(run.prompts) && run.prompts.length > 0
     && run.prompts.every(text => typeof text === "string" && text.trim())
-    && !listError(run.prompts.join("\n---\n"))
+    && !listError(run.prompts.join("\n\n"))
     && Array.isArray(run.results) && run.results.length <= run.prompts.length
     && run.results.every(row => ["done", "blocked"].includes(row?.status)
       && typeof row.body === "string" && !listError(row.body))
