@@ -53,13 +53,13 @@ export function sanitizeSessions(layout?: PaneLayout | null, taken = new Set<str
   }
 }
 
-// Codex uses a 32-character title, including the ellipsis. Only accept its
-// anchored thread-id form from the launching PTY, never text or OSC output
-// that merely mentions an id. A short prefix alone is not a resume id.
-const codexTitle = /^([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-(?:[a-f0-9]{5}\.\.\.|[a-f0-9]{12}))(?:\s|$)/i;
+// Codex clips the UUID to 29 characters plus three dots. Older versions
+// can append a spinner. Never extract an id from terminal prose.
+const codexTitle = /^([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-(?:[a-f0-9]{5}\.\.\.|[a-f0-9]{12}))(?:[ \t]+[\u2800-\u28ff])?$/i;
 
 export function sessionTitleReader(
-  cli: TerminalType, marker: string, report?: (sample: AgyReading) => void, resumeId?: string,
+  cli: TerminalType, marker: string, report?: (sample: AgyReading, id?: string) => void,
+  resumeId?: string, observed?: (prefix: string) => void,
 ) {
   let conversation = resumeId;
   const decoder = new TextDecoder();
@@ -67,35 +67,39 @@ export function sessionTitleReader(
   return (bytes: Uint8Array): string | undefined => {
     if (!pending && !bytes.includes(27)) return;
     const input = pending + decoder.decode(bytes, { stream: true });
-    // Keep an OSC whose two-byte ST terminator was split across reads.
-    const last = input.lastIndexOf("\x1b");
+    // Retain only a partial OSC, including a split two-byte ST terminator.
     const start = input.lastIndexOf("\x1b]");
-    const tail = input.endsWith("\x1b") && start >= 0 && !input.slice(start).includes("\x07") ? start : last;
-    pending = tail >= 0 && input.length - tail <= 2054 && !input.slice(tail).includes("\x07") ? input.slice(tail) : "";
-    let firstId: string | undefined;
+    const tail = start >= 0 && input.length - start <= 2054 ? input.slice(start) : "";
+    pending = /^\x1b\][^\x07\x1b]*\x1b?$/.test(tail) ? tail : input.endsWith("\x1b") ? "\x1b" : "";
+    let latest: string | undefined;
     for (const match of input.matchAll(/\x1b\](?:0|2);([^\x07\x1b]{1,2048})(?:\x07|\x1b\\)/g)) {
       const title = match[1].trim();
       if (cli === "codex") {
         const id = codexTitle.exec(title)?.[1];
-        if (id) return id.replace(/\.\.\.$/, "").toLowerCase();
-      }
-      if (cli === "agy" && marker && title.startsWith(marker)) {
-        // Before the first prompt there may be meter data but no UUID.
-        // Lock readings to the first UUID (or the explicit resume target).
+        if (!id) continue;
+        latest = id.replace(/\.\.\.$/, "").toLowerCase();
+        observed?.(latest);
+      } else if (cli === "claude" && marker && match[1].startsWith(marker)) {
+        const id = match[1].slice(marker.length);
+        if (!validSessionId(id)) continue;
+        latest = id.toLowerCase();
+        observed?.(latest);
+      } else if (cli === "agy" && marker && title.startsWith(marker)) {
+        // A blank conversation can carry meter data before the first prompt.
         const payload = title.slice(marker.length);
         const offset = payload.indexOf("[");
         const id = offset < 0 ? payload : payload.slice(0, offset);
-        if ((id && !validSessionId(id)) || (conversation && conversation !== id)) continue;
+        if (id ? !validSessionId(id) : !!conversation) continue;
         const sample = offset < 0 ? undefined : parseAgyReading(payload.slice(offset));
         if (offset >= 0 && !sample) continue;
         if (id) {
-          conversation = id;
-          firstId ??= id;
+          conversation = latest = id.toLowerCase();
+          observed?.(latest);
         }
-        if (sample) report?.(sample);
+        if (sample) report?.(sample, conversation);
       }
     }
-    return firstId;
+    return latest;
   };
 }
 
@@ -106,64 +110,111 @@ export function resolveSessionPrefix(prefix: string, entries: readonly SessionIn
   return matches.size === 1 ? [...matches][0] : undefined;
 }
 
-/** A single PTY generation can bind once. A write to the index may lag the
- * first title until the user actually sends something. Retry on activity,
- * coalescing PTY chunks, with no background scan of idle panes. */
+/** /resume can replace the foreground thread without replacing the PTY.
+ * Only the first fresh title can establish MADE origin. Each distinct switch
+ * invalidates the previous lookup, even when A → B → A reuses a prefix. */
 export function watchSessionTitle(
   cli: TerminalType,
   marker: string,
-  lookup: (prefix: string) => Promise<SessionIndexEntry[]>,
-  assign: (id: string) => void,
+  lookup: (prefix: string, switching: boolean) => Promise<SessionIndexEntry[]>,
+  assign: (id: string, switching: boolean) => void,
   interval = 1500,
   report?: (sample: AgyReading) => void,
   resumeId?: string,
+  onPending?: (prefix: string, switching: boolean) => void,
 ) {
-  const read = sessionTitleReader(cli, marker, report, resumeId);
-  let bound = !!resumeId;
-  let prefix: string | undefined;
+  let bound = resumeId;
+  let first = resumeId?.toLowerCase();
+  let switching = !!resumeId;
+  let reading: { id: string; sample: AgyReading } | undefined;
+  const read = sessionTitleReader(cli, marker, (sample, id) => {
+    // Defer readings for a switch until the new conversation is verified.
+    if (!id || id === bound?.toLowerCase()) report?.(sample);
+    else reading = { id, sample };
+  }, resumeId, id => {
+    // Multiple titles can arrive together. Resolve only the last, but a
+    // change before the first transcript exists is still a switch.
+    first ??= id;
+    if (!id.startsWith(first) && !first.startsWith(id)) switching = true;
+  });
+
+  // Object identity is the revision. An old request can finish after a
+  // newer one, but cannot publish its result or restart the old retry loop.
+  type Attempt = { prefix: string; switching: boolean; busy: boolean; retries: number; next: number };
+  let current: Attempt | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
-  let busy = false;
-  let pending = false;
-  let next = 0;
-  function schedule() {
-    if (timer || stopped || bound) return;
-    if (busy) { pending = true; return; }
+  function cancel() {
+    clearTimeout(timer);
+    timer = undefined;
+    current = undefined;
+  }
+  function schedule(attempt: Attempt) {
+    if (stopped || timer != null || attempt.busy || current !== attempt) return;
     timer = setTimeout(async () => {
       timer = undefined;
-      if (stopped || !prefix) return;
-      busy = true;
-      next = Date.now() + interval;
+      if (current !== attempt) return;
+      attempt.busy = true;
+      let id: string | undefined;
       try {
-        const id = resolveSessionPrefix(prefix, await lookup(prefix));
-        if (stopped || !id) return;
-        bound = true;
-        assign(id);
+        id = resolveSessionPrefix(attempt.prefix, await lookup(attempt.prefix, attempt.switching));
       } catch {
-        // Unavailable index. Wait for more output from this same PTY.
-      } finally {
-        busy = false;
-        if (pending) { pending = false; schedule(); }
+        // The CLI can emit the title before its rollout reaches disk.
       }
-    }, Math.max(Math.min(interval, 250), next - Date.now()));
+      if (current !== attempt) return;
+      if (!id) {
+        attempt.busy = false;
+        attempt.next = Date.now() + interval;
+        // Bound idle retries. After that, only further PTY activity retries.
+        if (attempt.retries++ < 3) schedule(attempt);
+        return;
+      }
+      current = undefined;
+      bound = id;
+      switching = true;
+      assign(id, attempt.switching);
+      if (!stopped && reading?.id === id.toLowerCase()) report?.(reading.sample);
+      reading = undefined;
+    }, Math.max(Math.min(interval, 250), attempt.next - Date.now()));
   }
   return {
     feed(bytes: Uint8Array) {
       if (stopped) return;
-      // Antigravity keeps reporting meters after ownership is settled.
-      if (cli === "agy" && report) {
-        const current = read(bytes);
-        if (bound) return;
-        prefix ??= current;
-      } else {
-        if (bound) return;
-        prefix ??= read(bytes);
+      const prefix = read(bytes);
+      if (prefix && bound && bound.toLowerCase().startsWith(prefix)) {
+        reading = undefined;
+        if (current) {
+          // A pending switch was reverted. Restore the verified binding
+          // immediately, even if its transcript is temporarily unavailable.
+          cancel();
+          assign(bound, true);
+        }
+        return;
       }
-      if (prefix) schedule();
+      if (prefix && (!current || prefix !== current.prefix || switching !== current.switching)) {
+        cancel();
+        if (reading?.id !== prefix) reading = undefined;
+        current = { prefix, switching, busy: false, retries: 0, next: 0 };
+        onPending?.(prefix, switching);
+      }
+      if (current) schedule(current);
+    },
+    /** Already verified by a single writable file held by the tagged
+     * process. Cancel the previous lookup, never cache a prefix bypass. */
+    verifyDescriptor(id: string) {
+      if (stopped || cli !== "codex" || !validSessionId(id) || (bound === id && !current)) return;
+      const change = switching || !!(first && !id.startsWith(first));
+      if (change && !current) onPending?.(id, true);
+      cancel();
+      bound = id;
+      first ??= id;
+      switching = true;
+      assign(id, change);
     },
     stop() {
       stopped = true;
-      clearTimeout(timer);
+      cancel();
+      reading = undefined;
     },
   };
 }

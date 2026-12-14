@@ -65,6 +65,26 @@ export function mergeMessages(previous: ChatMessage[], incoming: ChatMessage[]) 
   const rows = [...previous];
   const byId = new Map(rows.map((row, i) => [row.id, i]));
   for (const row of incoming) {
+    // Older logs separate a turn's completion from its public text. Fold
+    // that signal into the last eligible reply, even across poll boundaries.
+    // Activity after a reply and explicit progress are never an answer.
+    if (row.role === "complete" || row.role === "user") {
+      let i = rows.length - 1;
+      while (i >= 0 && rows[i].role === "image") i--;
+      const candidate = rows[i];
+      if (candidate?.role === "assistant" && !candidate.phase && candidate.text.trim()) {
+        rows[i] = { ...candidate, phase: "final" };
+      }
+      if (row.role === "complete") continue;
+    }
+    // One Claude response can contain several public text blocks. Keep a
+    // single divider and Copy action for adjacent blocks of the same answer.
+    const last = rows[rows.length - 1];
+    if (row.role === "assistant" && row.phase === "final" && !row.images?.length && !row.id &&
+        last?.role === "assistant" && last.phase === "final" && !last.id && !last.images?.length) {
+      rows[rows.length - 1] = { ...last, text: last.text + "\n\n" + row.text };
+      continue;
+    }
     const index = row.id ? byId.get(row.id) : undefined;
     if (row.id && !row.text && !row.images?.length) {
       if (index != null) rows[index] = { ...rows[index], output: row.output };

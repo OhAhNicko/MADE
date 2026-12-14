@@ -1,3 +1,4 @@
+import type { PaneSessionUpdate, PendingSession } from "../types";
 import { useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo } from "react";
 import type { Terminal } from "@xterm/xterm";
 import { useAppStore } from "../store";
@@ -268,7 +269,9 @@ interface TerminalPaneNativeProps {
   onToggleCollapse?: () => void;
   serverId?: string;
   sessionResumeId?: string;
-  onSessionResumeId?: (id: string) => void;
+  onSessionResumeId?: PaneSessionUpdate;
+  sessionPending?: PendingSession;
+  ticketPane?: boolean;
   onSwitchSession?: (newSessionId: string | undefined) => void;
   backend?: TerminalBackend;
   /** Overrides the per-project pane tint (Jira per-ticket colors). */
@@ -295,6 +298,8 @@ export default function TerminalPaneNative({
   onToggleCollapse,
   serverId,
   sessionResumeId,
+  sessionPending,
+  ticketPane,
   onSessionResumeId,
   onSwitchSession,
   paneCount: _paneCount = 1,
@@ -355,6 +360,7 @@ export default function TerminalPaneNative({
   // Reset pending turns and attachments on New/Resume, including before
   // a first id arrives. A model or permission restart keeps the draft.
   const [conversationKey, setConversationKey] = useState(0);
+  const [expectTranscript, setExpectTranscript] = useState(!!sessionResumeId || !!sessionPending?.switching);
   const sessionResumeIdPropRef = useRef(sessionResumeId);
   sessionResumeIdPropRef.current = sessionResumeId;
   const onSessionResumeIdRef = useRef(onSessionResumeId);
@@ -1531,22 +1537,27 @@ export default function TerminalPaneNative({
     [onPtyExit, terminalId, applySshVerdict],
   );
 
-  const handleSessionIdAssigned = useCallback(
-    (id: string) => {
-      // Empty id = "the stored session is gone, forget it" (see
-      // sessionStillExists). Clear rather than claim, so the pane stops
-      // retrying a dead id on every launch and the next spawn gets a fresh one.
-      if (!id) {
+  const handleSessionIdAssigned = useCallback<PaneSessionUpdate>(
+    (id, switching, pending) => {
+      if (id && sessionInUse(id, terminalId)) {
+        // Never allow rejected pending proof to survive a restart.
         sessionResumeIdPropRef.current = undefined;
         onSessionResumeIdRef.current?.("");
         return;
       }
-      if (sessionResumeIdPropRef.current || sessionInUse(id, terminalId)) return;
-      sessionResumeIdPropRef.current = id;
-      onSessionResumeIdRef.current?.(id);
-      console.log(`[SessionResume] native assigned at spawn: ${id.slice(0, 8)}`);
+      if (id && sessionResumeIdPropRef.current === id) return;
+      if (switching) {
+        setExpectTranscript(true);
+        if (pending || sessionResumeIdPropRef.current) {
+          composer.setModel(undefined);
+          setContextInfo(null);
+          setConversationKey(value => value + 1);
+        }
+      }
+      sessionResumeIdPropRef.current = id || undefined;
+      onSessionResumeIdRef.current?.(id, switching, pending);
     },
-    [terminalId],
+    [terminalId, setContextInfo, composer.setModel],
   );
 
   const { write: ptyWrite } = usePtyNative({
@@ -1559,11 +1570,16 @@ export default function TerminalPaneNative({
     onExit: handlePtyExit,
     serverId,
     sessionResumeId,
+    sessionPending,
     onSessionIdAssigned: handleSessionIdAssigned,
     composerArgs: composer.args,
     onAgyReading: composer.setAgyReading,
     composerPermission: composer.permissionOverride,
-    onSpawned: (mode, choice) => { composer.setReady(true, mode, choice); onPtyReadyRef.current?.(); },
+    onSpawned: (mode, choice, resumed) => {
+      setExpectTranscript(!!resumed);
+      composer.setReady(true, mode, choice);
+      onPtyReadyRef.current?.();
+    },
     ready: termId != null,
     restartKey,
     backend,
@@ -2033,6 +2049,8 @@ export default function TerminalPaneNative({
     composer.setModel(undefined);
     composer.setPermission(undefined);
     setConversationKey(value => value + 1);
+    setExpectTranscript(!!sid);
+    composer.setTerminal(false);
     clearTerminalActivity(terminalId);
     resumeHealTriedRef.current = false;
     sessionResumeIdPropRef.current = sid;
@@ -2289,6 +2307,8 @@ export default function TerminalPaneNative({
           "pane-search" kind hook above). The last hole-cut user is gone. */}
       {composer.open && paneAllowed && (
         <PromptComposer
+          ticketPane={ticketPane}
+          expectTranscript={expectTranscript}
           key={`${terminalType}-${conversationKey}`}
           state={composer}
           backend={preflight.backend}

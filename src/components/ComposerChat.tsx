@@ -1,7 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import ComposerReply, { LinkedText } from "./ComposerReply";
+import type { ComposerLinkTarget } from "../lib/composer-links";
+import { liveExchange, observeReply, queueTurn, reconcileTurns, visibleLiveRows, type LiveTurn, type Sent } from "../lib/composer-live";
 import { invoke } from "@tauri-apps/api/core";
 import { LuBot, LuChevronDown, LuGrip, LuMessageCircleQuestion, LuPencil, LuSquareTerminal, LuX } from "react-icons/lu";
 import { getCachedDistro } from "../lib/wsl-cache";
@@ -15,24 +15,19 @@ import ComposerTurnRail from "./ComposerTurnRail";
 import { displayMessage, mergeMessages } from "../lib/composer-images";
 import { ChatImageProvider, ChatThumbnails } from "./ComposerChatImages";
 
-interface Batch { cursor: string | null; reset: boolean; messages: Message[]; truncated?: boolean }
-export type Sent = { text: string; sessionId?: string; at: number; images?: ChatImage[] };
+interface Batch { status?: "missing" | "empty" | "available"; cursor: string | null; reset: boolean; messages: Message[]; truncated?: boolean }
+export type { Sent };
 
-const Turn = memo(function Turn({ row }: { row: Message }) {
+const Turn = memo(function Turn({ row, links }: { row: Message; links: ComposerLinkTarget }) {
   const [full, setFull] = useState(false);
-  return <article data-ctx-surface="composer-chat" data-ctx-label={row.text} className={"mc-" + row.role}>
+  return <article data-ctx-surface="composer-chat" data-ctx-label={row.text} className={"mc-" + row.role + (row.phase === "final" ? " mc-final" : "")}>
     {row.images?.length ? <ChatThumbnails images={row.images} caption={row.role === "image" ? row.text : undefined}/> : null}
     {row.role === "image" ? null : row.role === "user" ? <>
       {row.text && <div className={full || (row.text.length <= 420 && row.text.split("\n").length <= 8) ? "" : "mc-truncated"}>{row.text}</div>}
       {(row.text.length > 420 || row.text.split("\n").length > 8) &&
         <button onClick={() => setFull(!full)}>{full ? "Show less" : "Show full message"}</button>}
     </> : row.role === "assistant" ?
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={{
-        img: ({alt}) => <span>{alt}</span>,
-        a: ({href, children}) => href && /^https?:\/\//i.test(href)
-          ? <a href={href} onClick={e => { e.preventDefault(); void openUrl(href); }}>{children}</a>
-          : <span>{children}</span>,
-      }}>{row.text}</ReactMarkdown> :
+      <ComposerReply row={row} target={links}/> :
       <details>
         <summary>{row.role === "agent" ? <LuBot/> : <LuSquareTerminal/>}<span>{row.text}</span><LuChevronDown/></summary>
         <pre>{row.text}{row.output && "\n\n" + row.output}</pre>
@@ -52,6 +47,8 @@ function groupCommands(rows: Message[]) {
 
 type ChatProps = ComposerTarget & {
   workingDir: string;
+  serverId?: string;
+  expectTranscript?: boolean;
   visible: boolean;
   screen: Screen;
   read: () => Promise<Screen>;
@@ -65,20 +62,28 @@ type ChatProps = ComposerTarget & {
   openTerminal: () => void;
 };
 
-export default function ComposerChat({ sessionId, terminalType, backend, workingDir, terminalId,
+export default function ComposerChat({ sessionId, terminalType, backend, workingDir, terminalId, serverId,
   screen, read, write, sent, sentImages, showImages, setShowImages, onImageCount,
-  setSent, visible, openTerminal, state }: ChatProps) {
+  setSent, visible, openTerminal, state, expectTranscript = false }: ChatProps) {
   const [rows, setRows] = useState<Message[]>([]);
   const [olderImages, setOlderImages] = useState<Message[]>([]);
   const target = useMemo(() => ({
     cli: terminalType, backend, sessionId, distro: getCachedDistro(),
     projectPath: backend === "wsl" ? toWslPath(workingDir) : workingDir,
   }), [terminalType, backend, sessionId, workingDir]);
+  const links = useMemo(() => ({
+    workingDir: target.projectPath, backend, serverId, distro: target.distro,
+  }), [target, backend, serverId]);
   const [busy, setBusy] = useState(false);
-  const [unavailable, setUnavailable] = useState(false);
-  // A session id can exist before any messages. Startup banners, terminal
-  // redraws and an empty log are not evidence of a conversation.
-  const [sentHere, setSentHere] = useState(false);
+  type ReadStatus = "loading" | "missing" | "empty" | "error" | "ready";
+  const [status, setStatus] = useState<ReadStatus>("loading");
+  const [attempt, setAttempt] = useState(0);
+  const [liveTurns, setLiveTurns] = useState<LiveTurn[]>([]);
+  const lastSent = useRef<Sent | null>(null);
+  const terminalUsed = useRef(false);
+  const generation = useRef(0);
+  const previous = useRef({ target, terminalId, serverId });
+  const lastFrame = useRef(screen);
   const [answered, setAnswered] = useState("");
   const answering = useRef(false);
   const list = useRef<HTMLDivElement>(null);
@@ -89,6 +94,59 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
   const signature = JSON.stringify(dialog);
   const terminal = useRef(openTerminal);
   terminal.current = openTerminal;
+
+  useLayoutEffect(() => {
+    const old = previous.current;
+    previous.current = { target, terminalId, serverId };
+    if (old.target === target && old.terminalId === terminalId && old.serverId === serverId) return;
+    generation.current++;
+    cursor.current = null;
+    setStatus("loading");
+    setRows([]);
+    setOlderImages([]);
+    // A first verified id belongs to this very turn. Any other switch
+    // invalidates optimistic state, even in a reused React component.
+    if (!old.target.sessionId && target.sessionId && old.terminalId === terminalId &&
+        old.serverId === serverId && old.target.cli === target.cli && old.target.backend === target.backend &&
+        old.target.projectPath === target.projectPath && old.target.distro === target.distro) return;
+    terminalUsed.current = false;
+    lastFrame.current = screen;
+    lastSent.current = null;
+    setLiveTurns([]);
+    setAnswered("");
+    follow.current = true;
+  }, [target, terminalId, serverId, screen]);
+
+  useLayoutEffect(() => {
+    if (!sent || lastSent.current === sent || (sent.sessionId && sent.sessionId !== sessionId)) return;
+    lastSent.current = sent;
+    lastFrame.current = screen;
+    terminalUsed.current = false;
+    const before = liveExchange(terminalType, screen.lines, sent.text) ?? liveExchange(terminalType, screen.lines);
+    setLiveTurns(turns => queueTurn(turns, sent, rows, before?.reply.text));
+  }, [sent, sessionId, screen, rows, terminalType]);
+
+  useEffect(() => {
+    if (rows.length) setLiveTurns(turns => reconcileTurns(turns, rows));
+  }, [rows]);
+  useEffect(() => {
+    if (!sent || lastSent.current !== sent || !rows.length) return;
+    if (liveTurns.some(turn => turn.request === sent && !turn.acknowledged)) return;
+    if (rows.some(row => row.role === "user" && row.text.trim() === sent.text.trim())) setSent(null);
+  }, [rows, liveTurns, sent, setSent]);
+
+  useEffect(() => {
+    if (!state.isCurrent()) return;
+    if (!state.chat) terminalUsed.current = true;
+    if (screen === lastFrame.current || !screen.bottom || !screen.lines.length) return;
+    lastFrame.current = screen;
+    if (dialog.kind !== "none") return;
+    // The terminal keeps rendering while Chat is hidden. Observe only this
+    // process's TUI, never prompt history or another pane's most recent log.
+    const direct = terminalUsed.current || (expectTranscript && !!sessionId && !rows.length);
+    const at = Date.now();
+    setLiveTurns(turns => observeReply(turns, rows, terminalType, screen.lines, direct, at));
+  }, [state.chat, state.isCurrent, screen, terminalType, dialog.kind, rows, expectTranscript, sessionId]);
 
   useEffect(() => {
     mounted.current = visible;
@@ -108,71 +166,83 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     return () => clearInterval(timer);
   }, [terminalId, visible]);
   useEffect(() => {
-    if (!visible || !sessionId || backend === "ssh") return;
+    if (!visible) return;
+    if (!sessionId || backend === "ssh") {
+      if (!expectTranscript) return;
+      const timer = window.setTimeout(() => setStatus("missing"), backend === "ssh" ? 0 : 2500);
+      return () => clearTimeout(timer);
+    }
+    const token = generation.current;
     let cancelled = false;
     let timer: number;
+    const stale = () => cancelled || generation.current !== token;
     const poll = async () => {
       try {
         const batch = await invoke<Batch>("composer_chat_read", {
           ...target,
           cursor: cursor.current,
         });
-        if (cancelled) return;
-        cursor.current = batch.cursor;
-        setUnavailable(!batch.cursor);
-        if (batch.reset || batch.messages.length) {
-          setRows(old => mergeMessages(batch.reset ? [] : old, batch.messages).slice(-400));
-          // Retain lightweight media references beyond the rolling text window.
-          const images = batch.messages.filter(row => row.images?.length);
-          if (batch.reset || images.length) {
-            setOlderImages(old => mergeMessages(batch.reset ? [] : old, images));
-          }
-          if (batch.truncated) {
-            void invoke<Message[]>("composer_chat_read", { ...target, allImages: true }).then(history => {
-              if (!cancelled && Array.isArray(history)) {
-                const earlier = mergeMessages([], history);
-                setOlderImages(old => mergeMessages(earlier, old));
-              }
-            }).catch(() => {});
+        if (stale()) return;
+        if (batch.status === "missing" || !batch.cursor) {
+          cursor.current = null;
+          setStatus("missing");
+        } else {
+          const initial = !cursor.current;
+          cursor.current = batch.cursor;
+          if (batch.status === "empty" || (!batch.messages.length && (initial || batch.reset))) {
+            setStatus("empty");
+          } else if (batch.messages.length) {
+            setStatus("ready");
+            setRows(old => mergeMessages(batch.reset ? [] : old, batch.messages).slice(-400));
+            const images = batch.messages.filter(row => row.images?.length);
+            if (batch.reset || images.length) {
+              setOlderImages(old => mergeMessages(batch.reset ? [] : old, images));
+            }
+            if (batch.truncated) {
+              void invoke<Message[]>("composer_chat_read", { ...target, allImages: true }).then(history => {
+                if (!stale() && Array.isArray(history)) {
+                  const earlier = mergeMessages([], history);
+                  setOlderImages(old => mergeMessages(earlier, old));
+                }
+              }).catch(() => {});
+            }
           }
         }
       } catch {
-        if (!cancelled) setUnavailable(true);
+        if (stale()) return;
+        // A temporary WSL disconnect must not erase already rendered rows.
+        // On recovery request a complete snapshot before resuming append reads.
+        cursor.current = null;
+        setStatus("error");
       }
-      if (!cancelled) timer = window.setTimeout(poll, document.hidden ? 4000 : 800);
+      if (!stale()) timer = window.setTimeout(poll, document.hidden ? 4000 : 800);
     };
     void poll();
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [visible, sessionId, backend, target]);
+  }, [visible, sessionId, backend, target, attempt, expectTranscript]);
 
-  const rendered = useMemo(() => rows.map(row => displayMessage(row, sentImages)), [rows, sentImages]);
+  function retry() {
+    generation.current++;
+    cursor.current = null;
+    setStatus("loading");
+    setAttempt(n => n + 1);
+  }
+
+  const rendered = useMemo(() => [...rows, ...visibleLiveRows(liveTurns)]
+    .map(row => displayMessage(row, sentImages)), [rows, liveTurns, sentImages]);
   const groups = useMemo(() => groupCommands(rendered), [rendered]);
-  // Once acknowledged, drop the optimistic echo permanently. Long tool runs
-  // can push the corresponding user message out of even a bounded log.
-  const acknowledged = sent && rows.some(m => m.role === "user" && m.text.trim() === sent.text.trim());
-  useEffect(() => {
-    if (acknowledged) setSent(null);
-  }, [acknowledged, setSent]);
-  const pending = sent && !acknowledged && (!sent.sessionId || sent.sessionId === sessionId);
-  const pendingRow = useMemo(() => pending && sent
-    ? displayMessage({ role: "user", text: sent.text, images: sent.images }, []) : null,
-    [pending, sent]);
-  const turns = useMemo(() => conversationTurns(rendered, pendingRow ? pendingRow.text || "Image attachment" : undefined),
-    [rendered, pendingRow]);
+  const turns = useMemo(() => conversationTurns(rendered), [rendered]);
   const mediaRows = useMemo(() => [
-    ...olderImages, ...rendered, ...(pendingRow ? [pendingRow] : []),
-    { role: "user" as const, text: "", images: sentImages },
-  ], [olderImages, rendered, pendingRow, sentImages]);
-  useEffect(() => {
-    if (pending) setSentHere(true);
-  }, [pending]);
-  const started = sentHere || !!pending || rows.length > 0;
-  const fallback = started && (unavailable || backend === "ssh" || !sessionId);
-  const live = screen.lines.join("\n").trimEnd();
+    ...olderImages, ...rendered, { role: "user" as const, text: "", images: sentImages },
+  ], [olderImages, rendered, sentImages]);
+  const started = rendered.length > 0;
+  const waiting = liveTurns.some(turn => !turn.reply);
+  const recovering = expectTranscript && !rendered.some(row => row.role === "user" || row.role === "assistant");
+  const live = liveTurns[liveTurns.length - 1]?.reply?.text;
   useLayoutEffect(() => {
     const el = list.current;
     if (visible && el && follow.current) el.scrollTop = el.scrollHeight;
-  }, [rows, sent, screen, busy, visible]);
+  }, [rendered, status, busy, visible]);
 
   async function answer(index: number) {
     if (answering.current || dialog.kind !== "question") return;
@@ -199,24 +269,28 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
       <div ref={list} className="mc-scroll" role="log" aria-label="Conversation">
         <div className="mc-thread">
           {groups.map((group, i) => group.length === 1
-            ? <Turn key={group[0].id ?? i} row={group[0]}/>
+            ? <Turn links={links} key={group[0].id ?? i} row={group[0]}/>
             : <details key={group[0].id ?? i} className="mc-commands">
                 <summary><LuSquareTerminal/>Ran {group.length} commands<LuChevronDown/></summary>
-                {group.map((row, j) => <Turn key={row.id ?? j} row={row}/>)}
+                {group.map((row, j) => <Turn links={links} key={row.id ?? j} row={row}/>)}
               </details>)}
-          {pendingRow && <Turn row={pendingRow}/>}
-          {fallback && live && dialog.kind === "none" &&
-            <details className="mc-live" open={backend === "ssh"}>
-              <summary><LuSquareTerminal/> Live terminal</summary>
-              <pre>{live}</pre>
-            </details>}
+          {recovering && <div role="status" className="mc-transcript-state">
+            <span>{backend === "ssh" ? "Session history is available in Terminal over SSH."
+              : status === "loading" ? "Loading conversation…"
+              : !sessionId ? "Waiting for the CLI to confirm this session."
+              : status === "empty" ? "No messages found in this session."
+              : "Conversation history is unavailable."}</span>
+            {sessionId && backend !== "ssh" && status !== "loading" &&
+              <button onClick={retry}>Retry</button>}
+            <button onClick={openTerminal}>Open Terminal</button>
+          </div>}
         </div>
       </div>
       <ComposerTurnRail log={list} follow={follow} turns={turns} visible={visible}/>
     </div>
-    {started && busy && <details className="mc-activity">
+    {started && busy && dialog.kind === "none" && (waiting || rendered[rendered.length - 1]?.phase !== "final") && <details className="mc-activity">
       <summary className="mc-running"><LuGrip size={12}/> 1 running <LuChevronDown size={12}/></summary>
-      <pre>{live}</pre>
+      <pre><LinkedText text={live ?? "Waiting for a response…"} target={links}/></pre>
     </details>}
     {dialog.kind === "question" && screen.bottom && answered !== signature && <div className="mc-question">
       <header><LuMessageCircleQuestion size={15}/><strong>{dialog.question}</strong>

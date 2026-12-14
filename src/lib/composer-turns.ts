@@ -9,7 +9,8 @@ export interface ChatImage {
 }
 
 export interface ChatMessage {
-  role: "user" | "assistant" | "command" | "agent" | "image";
+  role: "user" | "assistant" | "command" | "agent" | "image" | "complete";
+  phase?: "progress" | "final";
   images?: ChatImage[];
   text: string;
   id?: string;

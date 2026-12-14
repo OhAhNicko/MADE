@@ -1,3 +1,4 @@
+import { captureRecentLayouts } from "../lib/restore-sessions";
 import type { ModelChoice } from "../lib/composer-models";
 import type { StateCreator } from "zustand";
 import type { MeterMode } from "../lib/composer-usage";
@@ -1836,22 +1837,10 @@ export const createRecentProjectsSlice: StateCreator<
   /** Persist every open project tab's layout tree onto its recentProjects.lastLayout.
    *  Single atomic set() to guarantee synchronous localStorage write via Zustand persist. */
   flushTabLayoutsToRecent: (tabs) => {
-    // Key includes serverId so local and remote projects at the same path don't collide
-    const key = (path: string, serverId?: string) => `${normalizePath(path)}|${serverId ?? ""}`;
-    const latestByKey = new Map<string, PaneLayout>();
-    for (const tab of tabs) {
-      if (tab.isDevServerTab || tab.isServersTab || tab.isKanbanTab || tab.isSettingsTab) continue;
-      if (!tab.workingDir) continue;
-      if (!tab.layout) continue; // empty tab — don't overwrite saved layout with null
-      // Later tabs for the same project win — matches "last-used" intent
-      latestByKey.set(key(tab.workingDir, tab.serverId), tab.layout);
-    }
-    if (latestByKey.size === 0) return;
     set((state) => ({
-      recentProjects: state.recentProjects.map((p) => {
-        const layout = latestByKey.get(key(p.path, p.serverId));
-        return layout ? { ...p, lastLayout: layout } : p;
-      }),
+      recentProjects: captureRecentLayouts(
+        state.recentProjects, tabs, (state as RecentProjectsSlice & { activeTabId?: string }).activeTabId,
+      ),
     }));
   },
 

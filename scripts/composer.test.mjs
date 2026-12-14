@@ -304,3 +304,32 @@ test("a trust dialog or a new chat prompt ends an attached login challenge", () 
   assert.equal(loginPrompt("claude", ["Paste code here if prompted >"], true), true);
   assert.equal(loginPrompt("agy", ["Continue with Google", "Use enterprise SSO"]), false);
 });
+
+test("completion arriving in a later batch marks just the public answer", () => {
+  const initial = [{role:"user", text:"Hello"}, {role:"assistant", text:"Working", phase:"progress"},
+    {role:"command", text:"npm test"}, {role:"assistant", text:"Result"}];
+  const rows = mergeMessages(initial, [{role:"complete", text:""}]);
+  assert.equal(rows.length, 4);
+  assert.equal(rows[1].phase, "progress");
+  assert.equal(rows[3].phase, "final");
+  assert.equal(initial[3].phase, undefined);
+  assert.deepEqual(mergeMessages(rows, [{role:"complete",text:""}]), rows);
+});
+
+test("incomplete tool runs and progress stay unmarked at a turn boundary", () => {
+  const progress = {role:"assistant", text:"Checking", phase:"progress"};
+  const user = {role:"user",text:"Next task"};
+  const reply = {role:"assistant",text:"Result"};
+  for (const tail of [[progress], [reply,{role:"command",text:"echo"}], [reply,{role:"agent",text:"worker"}]]) {
+    assert.ok(!mergeMessages(tail, [user]).some(m => m.phase === "final"));
+  }
+  assert.equal(mergeMessages([reply], [user])[0].phase,"final");
+  assert.deepEqual(mergeMessages([], [{role:"complete",text:""}]), []);
+});
+
+test("multipart answers share one heading and copy target", () => {
+  const answer = {role:"assistant", phase:"final", text:"First"};
+  const second = {...answer, text:"Second"};
+  assert.deepEqual(mergeMessages([answer], [second]), [{...answer, text:"First\n\nSecond"}]);
+  assert.equal(mergeMessages([answer], [{role:"user", text:"Another task"}, second]).length,3);
+});

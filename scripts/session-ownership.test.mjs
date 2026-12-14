@@ -83,7 +83,7 @@ test("two simultaneous launches in one directory wait for their own ids and neve
   index = entries;
   a.feed(bytes("First prompt"));
   await sleep(10);
-  a.feed(bytes(title(other)));
+  a.feed(bytes("codex resume " + other));
   await sleep(10);
   assert.deepEqual(assigned, [other, mine]);
 });
@@ -109,4 +109,163 @@ test("Antigravity requires the per-launch marker and preserves review settings",
   const read = sessionTitleReader("agy", "made-run-");
   assert.equal(read(bytes("\x1b]0;made-old-" + other + "\x07")), undefined);
   assert.equal(read(bytes("\x1b]0;made-run-" + mine + "\x07")), mine);
+});
+
+test("Codex /resume replaces a bound conversation without another fresh claim", async () => {
+  const calls = [], pending = [], assigned = [];
+  const tracker = watchSessionTitle("codex", "", async (...args) => {
+    calls.push(args);
+    return entries;
+  }, (...args) => assigned.push(args), 0, undefined, undefined, (...args) => pending.push(args));
+  tracker.feed(bytes(title(mine)));
+  await sleep(10);
+  tracker.feed(bytes(title(mine) + title(other) + title(other)));
+  await sleep(10);
+  tracker.feed(bytes(title(other) + "codex resume " + mine));
+  await sleep(10);
+  tracker.stop();
+  assert.deepEqual(assigned, [[mine, false], [other, true]]);
+  assert.deepEqual(pending, [[mine.slice(0, 29), false], [other.slice(0, 29), true]]);
+  assert.deepEqual(calls, pending);
+});
+
+test("coalesced fresh and resumed titles only resolve the last as a switch", async () => {
+  const assigned = [], pending = [];
+  const tracker = watchSessionTitle("codex", "", async () => entries,
+    (...args) => assigned.push(args), 0, undefined, undefined, (...args) => pending.push(args));
+  tracker.feed(bytes(title(mine) + title(other) + "\x1b]0;" + mine + " extra text\x07"));
+  await sleep(10);
+  tracker.stop();
+  assert.deepEqual(pending, [[other.slice(0, 29), true]]);
+  assert.deepEqual(assigned, [[other, true]]);
+});
+
+test("the first fresh id need not exist on disk for an in-process switch", async () => {
+  const pending = [], assigned = [];
+  let resolveFirst;
+  const tracker = watchSessionTitle("codex", "", async (_, switching) => switching
+    ? entries : new Promise(resolve => { resolveFirst = resolve; }),
+    (...args) => assigned.push(args), 0, undefined, undefined, (...args) => pending.push(args));
+  tracker.feed(bytes(title(mine)));
+  await sleep(10);
+  tracker.feed(bytes(title(other)));
+  await sleep(10);
+  resolveFirst(entries);
+  await sleep(10);
+  tracker.stop();
+  assert.deepEqual(pending, [[mine.slice(0, 29), false], [other.slice(0, 29), true]]);
+  assert.deepEqual(assigned, [[other, true]]);
+});
+
+test("a late A response cannot settle A → B → A before the latest request", async () => {
+  const requests = [], assigned = [];
+  const tracker = watchSessionTitle("codex", "", () => new Promise(resolve => requests.push(resolve)),
+    (...args) => assigned.push(args), 0);
+  for (const id of [mine, other, mine]) {
+    tracker.feed(bytes(title(id)));
+    await sleep(10);
+  }
+  assert.equal(requests.length, 3);
+  requests[0](entries);
+  requests[1](entries);
+  await sleep(10);
+  assert.deepEqual(assigned, []);
+  requests[2](entries);
+  await sleep(10);
+  tracker.stop();
+  assert.deepEqual(assigned, [[mine, true]]);
+});
+
+test("a resumed pane immediately restores its verified id when an in-flight switch reverts", async () => {
+  const pending = [], assigned = [];
+  let resolveSwitch;
+  const tracker = watchSessionTitle("codex", "", () => new Promise(resolve => { resolveSwitch = resolve; }),
+    (...args) => assigned.push(args), 0, undefined, mine, (...args) => pending.push(args));
+  tracker.feed(bytes(title(mine) + title(other)));
+  await sleep(10);
+  tracker.feed(bytes(title(mine)));
+  assert.deepEqual(assigned, [[mine, true]]);
+  resolveSwitch(entries);
+  await sleep(10);
+  tracker.stop();
+  assert.deepEqual(pending, [[other.slice(0, 29), true]]);
+  assert.deepEqual(assigned, [[mine, true]]);
+});
+
+test("bounded idle retries handle delayed disk writes and stop cancels queued reads", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  let calls = 0;
+  const assigned = [];
+  const tracker = watchSessionTitle("codex", "", async () => ++calls === 2 ? entries : [],
+    id => assigned.push(id), 1500);
+  async function tick() {
+    t.mock.timers.tick(1500);
+    await Promise.resolve();
+  }
+  tracker.feed(bytes(title(mine)));
+  await tick();
+  await tick();
+  assert.deepEqual(assigned, [mine]);
+  tracker.feed(bytes(title(other)));
+  for (let i = 0; i < 10; i++) await tick();
+  assert.equal(calls, 6);
+  tracker.feed(bytes("activity"));
+  tracker.stop();
+  await tick();
+  assert.equal(calls, 6);
+});
+
+test("Claude accepts only a launch-marked full UUID for an active session change", async () => {
+  const marker = "made-launch-";
+  const read = sessionTitleReader("claude", marker);
+  for (const invalid of [mine, "made-other-" + mine, marker + mine.slice(0, 29), marker + mine + " extra"]) {
+    assert.equal(read(bytes("\x1b]0;" + invalid + "\x07")), undefined);
+  }
+  assert.equal(read(bytes(marker + mine)), undefined);
+  const assigned = [];
+  const tracker = watchSessionTitle("claude", marker, async () => entries,
+    (...args) => assigned.push(args), 0, () => assert.fail("Claude cannot update AGY meters"), mine);
+  const osc = id => "\x1b]2;" + marker + id + "\x1b\\";
+  for (const b of bytes(osc(mine) + osc(other))) tracker.feed(Uint8Array.of(b));
+  await sleep(10);
+  tracker.stop();
+  assert.deepEqual(assigned, [[other, true]]);
+});
+
+test("Antigravity changes conversation and keeps reporting only verified switches", async () => {
+  const samples = [], assigned = [];
+  const marker = "made-run-";
+  const frame = (id, used) => "\x1b]0;" + marker + id + JSON.stringify(["Gemini", null, 100, used, null, []]) + "\x07";
+  const tracker = watchSessionTitle("agy", marker, async () => entries,
+    (...args) => assigned.push(args), 0, sample => samples.push(sample.percentLeft), mine);
+  tracker.feed(bytes(frame(mine, 20) + frame(other, 50)));
+  assert.deepEqual(samples, [80]);
+  await sleep(10);
+  tracker.feed(bytes(frame(other, 64)));
+  tracker.stop();
+  assert.deepEqual(samples, [80, 50, 36]);
+  assert.deepEqual(assigned, [[other, true]]);
+});
+
+test("a verified process descriptor supersedes a stale lookup and is never reused as prefix proof", async () => {
+  const assigned = [];
+  let finish;
+  let calls = 0;
+  const watch = watchSessionTitle("codex", "", () => {
+    calls++;
+    return calls === 1 ? new Promise(resolve => {finish = resolve}) : Promise.resolve([]);
+  }, (id,switched) => assigned.push([id,switched]), 0);
+  watch.feed(bytes(title(mine)));
+  await sleep(12);
+  watch.verifyDescriptor(other);
+  finish(entries);
+  await sleep(12);
+  assert.deepEqual(assigned, [[other,true]]);
+  watch.feed(bytes(title(mine)));
+  await sleep(12);
+  assert.ok(calls > 1);
+  assert.deepEqual(assigned, [[other,true]]);
+  watch.stop();
+  watch.verifyDescriptor(mine);
+  assert.equal(assigned.length,1);
 });

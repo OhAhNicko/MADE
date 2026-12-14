@@ -135,6 +135,15 @@ export interface DevServer {
 // Recursive pane layout tree
 export type PaneLayout = PaneLeaf | PaneSplit | PaneBrowser | PaneEditor | PaneKanban | PaneCodeReview | PaneFileViewer | PaneGame;
 
+/** Only a validated UUID or the clipped id from this pane's own CLI title. */
+export interface PendingSession {
+  prefix: string;
+  scope: string;
+  switching: boolean;
+}
+
+export type PaneSessionUpdate = (id: string, switching?: boolean, pending?: PendingSession) => void;
+
 export interface PaneLeaf {
   type: "terminal";
   id: string;
@@ -143,6 +152,7 @@ export interface PaneLeaf {
   sessionResumeId?: string;
   /** Exact target + id assigned by this pane or deliberately selected in MADE. */
   sessionBinding?: string;
+  sessionPending?: PendingSession;
   /** Per-pane renderer choice. Absent => follow the global
    * `useNativeTerminalRenderer` setting. Persisted with the layout, so a pane
    * opened as native comes back native. See TerminalPane.tsx for precedence. */

@@ -1,3 +1,4 @@
+import { SessionHistoryPanel } from "./SessionHistoryPanel";
 import {
   useCallback,
   useEffect,
@@ -562,6 +563,9 @@ function OverlayPopup({
         <GitBranchMenu msg={msg} registerEl={registerEl} closeLocal={closeLocal} />
       );
     case "session-picker":
+      if ((msg.payload as { history?: boolean } | null)?.history) {
+        return <SessionHistoryPanel msg={msg} registerEl={registerEl} closeLocal={closeLocal}/>;
+      }
       return (
         <SessionPickerMenu
           msg={msg}

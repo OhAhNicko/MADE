@@ -32,7 +32,7 @@ import { BiSolidSend } from "react-icons/bi";
 import { AiFillCode } from "react-icons/ai";
 import { FaAngleRight, FaExpand, FaBug } from "react-icons/fa";
 import { open } from "@tauri-apps/plugin-dialog";
-import { LuImages, LuArrowUp, LuEllipsis, LuLoaderCircle, LuMic, LuPlus, LuWandSparkles } from "react-icons/lu";
+import { LuHistory, LuImages, LuArrowUp, LuEllipsis, LuLoaderCircle, LuMic, LuPlus, LuWandSparkles } from "react-icons/lu";
 import ComposerMeter from "./ComposerMeter";
 import { codexFooter } from "../lib/cli-statusline";
 import { contextLine, contextPercentage, usageLines, type AccountUsage } from "../lib/composer-usage";
@@ -154,6 +154,8 @@ function renderWithArrows(text: string): React.ReactNode {
 }
 
 interface PromptComposerProps extends ComposerTarget {
+  expectTranscript?: boolean;
+  ticketPane?: boolean;
   accountUsage?: AccountUsage | null;
   nativeId?: number | null;
   nativeCellHeight?: number;
@@ -191,7 +193,7 @@ export default function PromptComposer({
   fontSize,
   containerRef,
   terminal: xterm,
-  state, backend, sessionId, context, accountUsage, nativeId, nativeCellHeight, isTabActive, onActivate, serverId,
+  state, backend, sessionId, context, expectTranscript, ticketPane, accountUsage, nativeId, nativeCellHeight, isTabActive, onActivate, serverId,
   terminalId,
   terminalType,
   workingDir,
@@ -317,7 +319,7 @@ export default function PromptComposer({
   const waiting = signingIn || (chat && inspectDialog(screen.lines, terminalType).kind !== "none");
   const [hidden, setHidden] = useState(false);
   const hiddenRef = useRef(false);
-  const visible = !signingIn && (docked || (nativeInline ? offset != null : !hidden));
+  const visible = !signingIn && (docked ? chat : (nativeInline ? offset != null : !hidden));
   useComposerFocus(isActive && isTabActive, visible, nativeId, textareaRef, !suppressAutoFocus && (chat || !docked));
   const resizingUntilRef = useRef(0); // timestamp until which auto-hide is suppressed (resize transition)
   // Silent by default. Enable with `window.__ezyComposerDebug = true` in DevTools
@@ -499,7 +501,7 @@ export default function PromptComposer({
   // Listen for global prompt insert (from Ctrl+R search modal)
   useEffect(() => {
     const handler = (e: Event) => {
-      if (!isActiveRef.current) return;
+      if (!isActiveRef.current || !composerRef.current?.getClientRects().length) return;
       const text = (e as CustomEvent<string>).detail;
       if (text) {
         setValue(text);
@@ -515,7 +517,7 @@ export default function PromptComposer({
   // Listen for undo-clear-composer events (from UndoClearToast Ctrl+Z / Undo button)
   useEffect(() => {
     const handler = (e: Event) => {
-      if (!isActiveRef.current) return;
+      if (!isActiveRef.current || !composerRef.current?.getClientRects().length) return;
       const text = (e as CustomEvent<string>).detail;
       if (text) {
         setValue(text);
@@ -2290,17 +2292,17 @@ export default function PromptComposer({
         </button>
       </div>
     )}
-    {docked && !signingIn && <ComposerChat key={sessionId || terminalId} {...{ sessionId, backend, terminalId, terminalType, context, state, workingDir, screen, read, write, sent }}
+    {docked && !signingIn && <ComposerChat key={terminalId + terminalType} {...{ sessionId, expectTranscript, backend, terminalId, terminalType, context, state, workingDir, serverId, screen, read, write, sent }}
       visible={isTabActive && chat} openTerminal={showTerminal} setSent={setSent}
       sentImages={imageSession.current && imageSession.current !== mediaKey ? [] : sentImages} onImageCount={setImageCount} showImages={showImages} setShowImages={setShowImages}/>}
     <div
       ref={composerRef}
-      data-composer
+      data-composer={docked && !chat ? undefined : ""}
       data-terminal-id={terminalId}
       data-ctx-surface={docked ? "composer-chat" : undefined}
       className={docked ? "mc-dock" : undefined}
       onMouseDownCapture={() => { if (!isActive) onActivate(); }}
-      style={signingIn ? { display: "none" } : docked ? undefined : {
+      style={signingIn || (docked && !chat) ? { display: "none" } : docked ? undefined : {
         position: "absolute",
         ...positionStyle,
         left: cardLeft,
@@ -3025,6 +3027,10 @@ export default function PromptComposer({
       </button>
       {docked ? <>
         <ComposerMeter kind="usage" lines={usage}/>
+        {!ticketPane && <button type="button" aria-label="Agent session history" data-tooltip="Agent session history"
+          onClick={e => window.dispatchEvent(new CustomEvent("made:open-session-history", {
+            detail: { terminalId, anchor: e.currentTarget },
+          }))}><LuHistory size={15}/></button>}
         {chat && imageCount > 0 && <button className="mc-image-count" aria-label="Session images"
           data-tooltip="Session images" onClick={() => setShowImages(true)}>
           <LuImages size={13}/>{imageCount}

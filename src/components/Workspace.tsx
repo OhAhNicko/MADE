@@ -1,4 +1,4 @@
-import { getCachedDistro, wslReady } from "../lib/wsl-cache";
+import { wslReady } from "../lib/wsl-cache";
 import { paneSessionScope } from "../lib/session-dedup";
 import { boundSession, sessionBinding } from "../lib/session-ownership";
 import { useCallback, useState, useRef, useMemo, useEffect, type ReactNode } from "react";
@@ -71,7 +71,7 @@ export default function Workspace({ tab }: WorkspaceProps) {
   // launch target before deciding whether this is a fresh pane.
   const defaultBackend = useAppStore(s => s.terminalBackend);
   const usesWsl = !tab.serverId && (tab.backend ?? defaultBackend) === "wsl";
-  const [distroReady, setDistroReady] = useState(() => !!getCachedDistro());
+  const [distroReady, setDistroReady] = useState(false);
   useEffect(() => {
     if (usesWsl && !distroReady) void wslReady.then(() => setDistroReady(true));
   }, [usesWsl, distroReady]);
@@ -772,7 +772,8 @@ export default function Workspace({ tab }: WorkspaceProps) {
       // registers the ticket's session under it). Everyone else omits it and
       // gets a fresh one, exactly as before.
       const newTerminalId = (detail?.terminalId as string | undefined) ?? generateTerminalId();
-      const newLeaf = { type: "terminal" as const, id: generatePaneId(), terminalId: newTerminalId, terminalType: type, renderer };
+      const newLeaf = { type: "terminal" as const, id: generatePaneId(), terminalId: newTerminalId, terminalType: type, renderer,
+        cwd: (detail?.workingDir as string | undefined) || undefined };
 
       const focusNewPane = !useAppStore.getState().openPanesInBackground;
 
@@ -1315,12 +1316,16 @@ export default function Workspace({ tab }: WorkspaceProps) {
             onExplainError={(block) => handleTerminalExplainError(termId, block)}
             serverId={terminal.serverId}
             sessionResumeId={leaf && boundSession(leaf, scope)}
+            sessionPending={leaf?.sessionPending?.scope === scope ? leaf.sessionPending : undefined}
+            ticketPane={!!tab.isJiraProject}
             renderer={leaf?.renderer}
             backend={tab.backend}
-            onSessionResumeId={(id) => {
+            onSessionResumeId={(id, switching, pending) => {
               const binding = id ? sessionBinding(scope, id) : undefined;
-              updatePaneSessionResumeId(tab.id, termId, id || undefined, binding);
-              if (!id) return;
+              updatePaneSessionResumeId(tab.id, termId, id || undefined, binding, pending);
+              // A /resume performed in the running CLI is a deliberate
+              // choice. It never grants MADE origin to an external thread.
+              if (!id || switching) return;
               useAppStore.getState().registerProjectSession(cwd, {
                 id, type: terminal.type, name: "", isRenamed: false, createdAt: Date.now(), madeBinding: binding,
               });
