@@ -1,6 +1,12 @@
 import type { AiCli } from "./cli-catalog";
 import type { TerminalBackend } from "../types";
 
+/** Only a standalone v2 command belongs to MADE. Explicit CLI targets
+ * and mentions in a longer prompt must still reach the agent. */
+export function isHistoryCommand(text: string, chat: boolean, ticketPane?: boolean) {
+  return chat && !ticketPane && text.trim().toLowerCase() === "/resume";
+}
+
 export type HistoryScope = "workspace" | "project" | "all";
 export interface HistorySource {
   terminalId: string;

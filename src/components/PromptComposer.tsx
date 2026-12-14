@@ -1,3 +1,4 @@
+import { isHistoryCommand } from "../lib/session-history";
 import { loginPrompt } from "../lib/cli-login";
 import { isAiCli } from "../lib/cli-catalog";
 import { requestCliInstall } from "../lib/cli-install-modal";
@@ -273,6 +274,7 @@ export default function PromptComposer({
   const composerExpansion = useAppStore((s) => s.composerExpansion);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const composerRef = useRef<HTMLDivElement>(null);
+  const historyButton = useRef<HTMLButtonElement>(null);
   const isActiveRef = useRef(isActive);
   isActiveRef.current = isActive && isTabActive;
   const [value, setValue] = useState("");
@@ -1517,6 +1519,28 @@ export default function PromptComposer({
     return matches;
   }
 
+  function openSessionHistory() {
+    window.dispatchEvent(new CustomEvent("made:open-session-history", {
+      detail: { terminalId, anchor: historyButton.current },
+    }));
+  }
+
+  function runHistoryCommand(text: string) {
+    if (!isHistoryCommand(text, chat, ticketPane)) return false;
+    // Keep attachments and the live session intact if the picker is dismissed.
+    setValue("");
+    setHistoryIdx(-1);
+    draftRef.current = "";
+    imgCycleRef.current = null;
+    setGhostText("");
+    setSlashMatches([]);
+    setSlashSelectedIdx(0);
+    setSlashScrollOffset(0);
+    slashTokenRef.current = null;
+    openSessionHistory();
+    return true;
+  }
+
   function selectSlashCommand(cmd: SlashCommand) {
     const token = slashTokenRef.current;
     const insertion = "/" + cmd.name + " ";
@@ -1530,6 +1554,7 @@ export default function PromptComposer({
       newVal = insertion;
       cursorAt = insertion.length;
     }
+    if (runHistoryCommand(newVal)) return;
     setValue(newVal);
     setHistoryIdx(-1);
     imgCycleRef.current = null;
@@ -1689,13 +1714,13 @@ export default function PromptComposer({
     const ta = textareaRef.current;
     if (!ta) return;
     let text = ta.value.trim();
+    if (submitInFlightRef.current || runHistoryCommand(text)) return;
     if ((!text && (!docked || !localImages.length)) || !state.ready || waiting) return;
     // One submit at a time. Everything below can suspend — image upload,
     // reference resolution — while the text stays in the textarea, so a second
     // Enter in that window re-read it and handed the CLI the same prompt twice.
     // The flag goes up AFTER the empty check so pressing Enter on an empty
     // composer stays the no-op it has always been.
-    if (submitInFlightRef.current) return;
     submitInFlightRef.current = true;
     try {
       let attachments: ChatImage[] = [];
@@ -3052,10 +3077,8 @@ export default function PromptComposer({
       </button>
       {docked ? <>
         <ComposerMeter kind="usage" lines={usage}/>
-        {!ticketPane && <button type="button" aria-label="Agent session history" data-tooltip="Agent session history"
-          onClick={e => window.dispatchEvent(new CustomEvent("made:open-session-history", {
-            detail: { terminalId, anchor: e.currentTarget },
-          }))}><LuHistory size={15}/></button>}
+        {!ticketPane && <button ref={historyButton} type="button" aria-label="Agent session history"
+          data-tooltip="Agent session history" onClick={openSessionHistory}><LuHistory size={15}/></button>}
         {chat && imageCount > 0 && <button className="mc-image-count" aria-label="Session images"
           data-tooltip="Session images" onClick={() => setShowImages(true)}>
           <LuImages size={13}/>{imageCount}
@@ -3068,7 +3091,8 @@ export default function PromptComposer({
           <button className="mc-voice" aria-label="Voice typing" data-tooltip="Use Windows voice typing (Win+H)" onClick={() => {
             textareaRef.current?.focus(); setAttachmentError("Press Win+H to dictate into the message field.");
           }}><LuMic size={15}/></button>
-          <button className="mc-send" aria-label="Send" onClick={submit} disabled={!state.ready || waiting || (!value.trim() && !localImages.length)}>
+          <button className="mc-send" aria-label="Send" onClick={submit}
+            disabled={!isHistoryCommand(value, chat, ticketPane) && (!state.ready || waiting || (!value.trim() && !localImages.length))}>
             <LuArrowUp size={17}/>
           </button>
         </div>

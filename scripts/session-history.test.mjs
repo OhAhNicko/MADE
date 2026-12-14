@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { filterHistory, historyAction, historyPath, includesProject } from "../src/lib/session-history.ts";
+import { filterHistory, historyAction, historyPath, includesProject, isHistoryCommand } from "../src/lib/session-history.ts";
 
 const source = { terminalId: "pane", cli:"codex", backend:"wsl", cwd:"/repo" };
 const saved = { cli:"codex", cwd:"/repo", title:"Improve navigation", preview:"Updated the settings page", modifiedMs: 200, model:"gpt-test" };
@@ -31,4 +31,15 @@ test("a history choice focuses an existing pane or resumes on a matching launch 
   assert.equal(historyAction(source, {...saved,cwd:"/another"}),"new");
   assert.equal(historyAction(source, {...second,open:true}),"focus");
   assert.equal(historyAction(source, {...saved,current:true}),"focus");
+});
+
+test("bare /resume opens history in v2 Chat only, including the space added by autocomplete", () => {
+  for (const text of ["/resume", "/resume ", "  /RESUME\n"]) {
+    assert.equal(isHistoryCommand(text, true), true);
+    assert.equal(isHistoryCommand(text, false), false);
+    assert.equal(isHistoryCommand(text, true, true), false);
+  }
+  for (const text of ["/resume named-session", "/resume\nmore", "Explain /resume", "/resume-other", "/res"]) {
+    assert.equal(isHistoryCommand(text, true), false);
+  }
 });
