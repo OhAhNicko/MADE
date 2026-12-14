@@ -13,14 +13,8 @@ const choices = [
 
 type Props = Pick<ComposerTarget, "terminalId" | "terminalType" | "sessionId" | "state">;
 
-export default function ComposerPermissions({ terminalId, terminalType, state, sessionId }: Props) {
-  const box = useRef<HTMLDivElement>(null);
-  const trigger = useRef<HTMLButtonElement>(null);
-  const menu = useRef<HTMLDivElement>(null);
-  const [open, setOpen] = useState(false);
-  const active = state.launchedPermission;
-  const selected = choices.find(c => c.mode === active);
-  const details: Record<PermissionMode, string> = {
+function permissionDetails(terminalType: Props["terminalType"]): Record<PermissionMode, string> {
+  return {
     ask: "The CLI will ask you to review actions that need approval.",
     auto: terminalType === "agy"
       ? "Antigravity CLI will automatically approve workspace edits. Other tools can still ask you."
@@ -31,6 +25,37 @@ export default function ComposerPermissions({ terminalId, terminalType, state, s
       ? "Codex can run commands without approval or sandbox restrictions. Only use this in a trusted environment."
       : "The CLI can edit files and run commands without asking. Only use this in a trusted environment.",
   };
+}
+
+export async function restartWithPermission(
+  { terminalId, terminalType, state, sessionId }: Props,
+  mode: PermissionMode,
+  anchor: React.RefObject<HTMLElement | null>,
+) {
+  if (mode === state.launchedPermission || !state.isCurrent()) return;
+  const actions = getTerminalActions(terminalId);
+  const choice = choices.find(c => c.mode === mode);
+  if (!actions || !choice || !await confirmAction({
+    title: "Restart this pane with “" + choice.label + "”?",
+    detail: permissionDetails(terminalType)[mode] + " Running work will stop. " +
+      (sessionId ? "MADE will try to resume this conversation." : "A new conversation will start."),
+    confirmLabel: "Restart pane",
+    danger: mode === "full",
+  })) return;
+  if (!anchor.current?.isConnected || !state.isCurrent() || getTerminalActions(terminalId) !== actions) return;
+  state.setPermission(mode);
+  actions.restart();
+}
+
+export default function ComposerPermissions(props: Props) {
+  const { terminalType, state } = props;
+  const box = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(false);
+  const active = state.launchedPermission;
+  const selected = choices.find(c => c.mode === active);
+  const details = permissionDetails(terminalType);
 
   useEffect(() => {
     if (!open) return;
@@ -44,18 +69,7 @@ export default function ComposerPermissions({ terminalId, terminalType, state, s
   async function choose(choice: Pick<typeof choices[number], "mode" | "label">) {
     setOpen(false);
     trigger.current?.focus({ preventScroll: true });
-    if (choice.mode === active || !state.isCurrent()) return;
-    const actions = getTerminalActions(terminalId);
-    if (!actions || !await confirmAction({
-      title: "Restart this pane with “" + choice.label + "”?",
-      detail: details[choice.mode] + " Running work will stop. " +
-        (sessionId ? "MADE will try to resume this conversation." : "A new conversation will start."),
-      confirmLabel: "Restart pane",
-      danger: choice.mode === "full",
-    })) return;
-    if (!box.current?.isConnected || !state.isCurrent() || getTerminalActions(terminalId) !== actions) return;
-    state.setPermission(choice.mode);
-    actions.restart();
+    await restartWithPermission(props, choice.mode, box);
   }
 
   return <div ref={box} className="mc-permissions"

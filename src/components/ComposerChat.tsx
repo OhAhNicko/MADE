@@ -10,6 +10,7 @@ import { isTerminalActive } from "../lib/terminal-activity";
 import { inspectDialog, chooseKeys } from "../lib/composer-dialog";
 import type { Screen } from "../hooks/useComposerScreen";
 import type { ComposerTarget } from "./ComposerPicker";
+import type { ListObserver } from "./PromptList";
 import { conversationTurns, type ChatImage, type ChatMessage as Message } from "../lib/composer-turns";
 import ComposerTurnRail from "./ComposerTurnRail";
 import { displayMessage, mergeMessages } from "../lib/composer-images";
@@ -63,11 +64,12 @@ type ChatProps = ComposerTarget & {
   setShowImages: (show: boolean) => void;
   setSent: (sent: null) => void;
   openTerminal: () => void;
+  listObserver: React.RefObject<ListObserver | null>;
 };
 
 export default function ComposerChat({ sessionId, terminalType, backend, workingDir, terminalId,
   screen, read, write, sent, sentImages, showImages, setShowImages, onImageCount,
-  setSent, visible, openTerminal, state }: ChatProps) {
+  setSent, visible, openTerminal, state, listObserver }: ChatProps) {
   const [rows, setRows] = useState<Message[]>([]);
   const [olderImages, setOlderImages] = useState<Message[]>([]);
   const target = useMemo(() => ({
@@ -121,6 +123,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
         cursor.current = batch.cursor;
         setUnavailable(!batch.cursor);
         if (batch.reset || batch.messages.length) {
+          listObserver.current?.(batch.messages);
           setRows(old => mergeMessages(batch.reset ? [] : old, batch.messages).slice(-400));
           // Retain lightweight media references beyond the rolling text window.
           const images = batch.messages.filter(row => row.images?.length);
@@ -143,7 +146,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     };
     void poll();
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [visible, sessionId, backend, target]);
+  }, [visible, sessionId, backend, target, listObserver]);
 
   const rendered = useMemo(() => rows.map(row => displayMessage(row, sentImages)), [rows, sentImages]);
   const groups = useMemo(() => groupCommands(rendered), [rendered]);

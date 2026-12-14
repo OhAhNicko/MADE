@@ -45,6 +45,8 @@ import { recalledImages, rememberImages } from "../lib/composer-images";
 import ComposerChat, { type Sent } from "./ComposerChat";
 import ComposerPicker, { type ComposerTarget } from "./ComposerPicker";
 import ComposerPermissions from "./ComposerPermissions";
+import { allowsPromptList } from "../lib/composer-permissions";
+import PromptList, { type ListObserver } from "./PromptList";
 import "./composer.css";
 import ImagePreviewModal from "./ImagePreviewModal";
 
@@ -210,6 +212,8 @@ export default function PromptComposer({
   const terminal = docked ? null : xterm;
   const [tools, setTools] = useState(false);
   const [sent, setSent] = useState<Sent | null>(null);
+  const listObserver = useRef<ListObserver>(null);
+  const listKey = "made.prompt-list:" + JSON.stringify([workingDir, backend, serverId, terminalType, terminalId]);
   const mediaKey = sessionId ? JSON.stringify([backend, serverId, terminalType, sessionId]) : undefined;
   const [sentImages, setSentImages] = useState<ChatImage[]>(() => recalledImages(mediaKey));
   const [imageCount, setImageCount] = useState(0);
@@ -1654,6 +1658,31 @@ export default function PromptComposer({
     }).catch(() => null);
   }
 
+  async function pastePrompt(outgoing: string) {
+    if (!textareaRef.current?.isConnected) return false;
+    if (docked || nativeInline) {
+      const live = await read().catch(() => null);
+      if (!live || !textareaRef.current?.isConnected || inspectDialog(live.lines, terminalType).kind !== "none") {
+        if (chat) showTerminal();
+        return false;
+      }
+    }
+    return state.paste(outgoing, write, read);
+  }
+
+  // Lists have their own editor. Leave any ordinary draft, images and
+  // attachments untouched, and share the same PTY and dialog guards.
+  async function sendList(text: string) {
+    if (!state.isCurrent() || !allowsPromptList(state.launchedPermission) || waiting || submitInFlightRef.current) return false;
+    submitInFlightRef.current = true;
+    try {
+      if (!await pastePrompt(text)) return false;
+      setSent({ text, sessionId, at: Date.now() });
+      onSubmit(text);
+      return true;
+    } finally { submitInFlightRef.current = false; }
+  }
+
   async function submit() {
     const ta = textareaRef.current;
     if (!ta) return;
@@ -1765,15 +1794,7 @@ export default function PromptComposer({
           }
         }
       }
-      if (!text.trim() || !textareaRef.current?.isConnected) return;
-      if (docked || nativeInline) {
-        const live = await read().catch(() => null);
-        if (!live || !textareaRef.current?.isConnected || inspectDialog(live.lines, terminalType).kind !== "none") {
-          if (chat) showTerminal();
-          return;
-        }
-      }
-      if (!state.paste(outgoing, write, read)) return;
+      if (!text.trim() || !await pastePrompt(outgoing)) return;
       if (docked) {
         setSent({ text, sessionId, at: Date.now(), images: attachments });
         if (attachments.length) {
@@ -2291,6 +2312,7 @@ export default function PromptComposer({
       </div>
     )}
     {docked && !signingIn && <ComposerChat key={sessionId || terminalId} {...{ sessionId, backend, terminalId, terminalType, context, state, workingDir, screen, read, write, sent }}
+      listObserver={listObserver}
       visible={isTabActive && chat} openTerminal={showTerminal} setSent={setSent}
       sentImages={imageSession.current && imageSession.current !== mediaKey ? [] : sentImages} onImageCount={setImageCount} showImages={showImages} setShowImages={setShowImages}/>}
     <div
@@ -3015,6 +3037,9 @@ export default function PromptComposer({
       {docked && <>
         <button aria-label="Attach files" data-tooltip="Attach files" onClick={attachFiles}><LuPlus size={16}/></button>
         <ComposerPermissions {...{ terminalId, terminalType, state, sessionId }}/>
+        {isAgentPane && <PromptList key={listKey} ref={listObserver} storageKey={listKey}
+          target={{ terminalId, terminalType, state, sessionId }}
+          ready={state.ready && !waiting} remote={backend === "ssh"} send={sendList}/>}
       </>}
       <button type="button" className="mc-promptifier" aria-label="Promptifier"
         data-tooltip="Promptify — rewrite as detailed prompt" aria-busy={promptifying}

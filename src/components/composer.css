@@ -323,3 +323,37 @@
 .mc-user:has(.mc-image-group) { min-width: min(110px, 80%); }
 .mc-filmstrip-thumb { display: grid; place-items: center; width: 80px; height: 60px; color: #aaa; }
 .mc-filmstrip-thumb img { width: 100%; height: 100%; min-width: 0; min-height: 0; object-fit: cover; }
+
+.mc-list {
+  position: absolute; bottom: calc(100% + 6px); left: 0; z-index: 32;
+  width: min(460px, 100%); max-height: calc(100cqh - 100% - 30px); overflow: auto;
+  padding: 14px; background: #191919; border: 1px solid #393939; border-radius: 12px;
+  box-shadow: 0 12px 32px #0006; outline: none; line-height: 1.45;
+}
+.mc-list :is(header, footer) { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.mc-list header strong, .mc-list footer small { margin-right: auto; }
+.mc-list header strong { font-size: 15px; }
+.mc-surface .mc-list button { padding: 5px 8px; background: #292929; font-size: 12px; }
+.mc-surface .mc-list button.mc-list-run { background: #e5e5e5; color: #141414; font-weight: 600; padding-inline: 12px; }
+.mc-surface .mc-list button.mc-list-run:hover:not(:disabled) { background: white; color: #141414; }
+.mc-list button:disabled { opacity: .5; }
+.mc-list p, .mc-list small { font-size: 12px; color: #ababab; }
+.mc-list p { margin: 10px 0; }
+.mc-list p[role=alert] { color: #ffa4a4; }
+.mc-list textarea, .mc-list pre {
+  display: block; width: 100%; padding: 10px; margin: 8px 0; font: inherit; color: inherit;
+  white-space: pre-wrap; overflow-wrap: anywhere; user-select: text;
+  background: #111; border: 1px solid #373737; border-radius: 8px;
+}
+.mc-list textarea { height: clamp(90px, 20cqh, 210px); resize: none; }
+.mc-list textarea:focus { outline: 1px solid #888; }
+.mc-list ol { margin: 12px 0; padding: 0; counter-reset: item; max-height: 18cqh; overflow: auto; }
+.mc-list li { display: flex; align-items: baseline; gap: 8px; padding: 4px 0; border-top: 1px solid var(--mc-line); }
+.mc-list li::before { counter-increment: item; content: counter(item, decimal-leading-zero); color: var(--mc-dim); font-variant-numeric: tabular-nums; }
+.mc-list li span { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@container (max-width: 380px) {
+  .mc-list { padding: 10px; }
+  .mc-list ol { max-height: 11cqh; margin-block: 6px; }
+  .mc-list p { margin-block: 6px; }
+  .mc-list footer small { flex: 1; }
+}

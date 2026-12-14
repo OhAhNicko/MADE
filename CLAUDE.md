@@ -210,7 +210,6 @@ Expected last line:
 
 ## UI/UX design work
 <!-- Adjust banned patterns per project. These are battle-tested defaults. -->
-- **All visual UI/UX changes MUST use the `frontend-design` skill / plugin.** This includes: component styling, layout changes, animations, hover states, color/theme adjustments, spacing tweaks, and any design polish work — even "tiny" CSS changes. Do not attempt UI/UX fixes without invoking the skill first.
 - **NEVER use soft/tinted badges** (`bg-red-500/10 text-red-400` translucent style). Always use **solid opaque backgrounds** with white/light text (e.g. `bg-red-600 text-white`, `bg-neutral-700 text-white`). Applies to all badges, chips, pills, action buttons, tag elements, AND success/warning/info banners.
 - **NEVER use pulsating/ping animations** (`animate-ping`, `animate-pulse`) — annoying for users. Use static indicators or single-fire animations only.
 - **NEVER use emojis in the UI** — no emoji characters in rendered components. Use inline SVG icons instead.
