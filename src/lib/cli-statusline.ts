@@ -103,7 +103,7 @@ export function codexFooter(lines: string[]) {
   const percentLeft = ctx ? parseStatuslineContext(ctx)?.percentLeft : undefined;
   const rateLimitWeekly = reading(/^weekly\s+([\d.]+)%\s+(left|used)\b/i);
   const rateLimitFiveHour = reading(/^5h\s+([\d.]+)%\s+(left|used)\b/i);
-  const model = parts.map(part => /^(gpt-[a-z\d.-]+|o\d[a-z\d.-]*)\s*(minimal|low|medium|high|xhigh|max|ultra|persistent)?$/i.exec(part)).find(Boolean);
+  const model = parts.map(part => /^(gpt-[a-z\d.-]+|o\d[a-z\d.-]*)\s*(minimal|low|medium|high|xhigh|max|ultra|persistent)?(?:\s+(fast|standard))?$/i.exec(part)).find(Boolean);
   // A paging hint can justify offering recovery, never a session binding.
   const hasHistory = prompt >= 0 && (
     footer.slice(prompt + 1).some(line => /^Earlier messages available\b.*enter\/esc latest/i.test(line)) ||
@@ -111,6 +111,7 @@ export function codexFooter(lines: string[]) {
   );
   return {
     hasHistory, percentLeft, rateLimitWeekly, rateLimitFiveHour,
+    fast: model ? model[3]?.toLowerCase() === "fast" : undefined,
     model: model ? { id: model[1], effort: model[2] } : undefined,
   };
 }

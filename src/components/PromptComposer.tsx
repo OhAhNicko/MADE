@@ -243,6 +243,9 @@ export default function PromptComposer({
     return () => clearTimeout(timer);
   }, [sessionId, sent]);
   const [attachmentError, setAttachmentError] = useState("");
+  const [modelBusy, setModelBusy] = useState(false);
+  const notifyChat = useRef<((text: string) => void) | null>(null);
+  const compactRequest = useRef<{ expires: number; count: number } | null>(null);
   const contextMode = useAppStore(s => s.composerContextMode);
   const usageMode = useAppStore(s => s.composerUsageMode);
   function showTerminal() {
@@ -285,6 +288,15 @@ export default function PromptComposer({
   const { screen, offset, read } = useComposerScreen(nativeId, xterm, isTabActive, docked, chat, nativeCellHeight, containerRef, composerRef, terminalType);
   const live = docked && state.ready && terminalType === "codex" ? codexFooter(screen.lines) : null;
   const agy = terminalType === "agy" && state.ready ? state.agyReading : undefined;
+  // Some Antigravity versions acknowledge /compact only in the terminal.
+  const compactCount = terminalType === "agy" ? screen.lines.filter(line =>
+    /^\s*(?:[✓✔●✦]\s*)?Conversation compacted\.?\s*$/i.test(line)).length : 0;
+  useEffect(() => {
+    const pending = compactRequest.current;
+    if (!pending || !screen.bottom || pending.count >= compactCount) return;
+    compactRequest.current = null;
+    if (pending.expires > Date.now()) notifyChat.current?.("Context compacted");
+  }, [screen.bottom, compactCount]);
   const tokens = (terminalType === "agy" ? null : contextLine(context, contextMode))
     ?? contextPercentage(agy?.percentLeft ?? live?.percentLeft ?? accountUsage?.percentLeft, contextMode);
   const account = terminalType === "agy" ? agy : accountUsage ?? context;
@@ -322,7 +334,7 @@ export default function PromptComposer({
     offered.current = false;
     return () => { authDialog.current?.abort(); };
   }, [state.isCurrent]);
-  const waiting = signingIn || (chat && inspectDialog(screen.lines, terminalType).kind !== "none");
+  const waiting = modelBusy || signingIn || (chat && inspectDialog(screen.lines, terminalType).kind !== "none");
   const [hidden, setHidden] = useState(false);
   const hiddenRef = useRef(false);
   const visible = !signingIn && (docked ? chat : (nativeInline ? offset != null : !hidden));
@@ -1823,7 +1835,11 @@ export default function PromptComposer({
       }
       if (!text.trim() || !await pastePrompt(outgoing)) return;
       if (docked) {
-        setSent({ text, sessionId, at: Date.now(), images: attachments });
+        compactRequest.current = terminalType === "agy" && /^\/compact(?:\s|$)/i.test(text)
+          ? { expires: Date.now() + 120000, count: compactCount } : null;
+        if (!/^\/(?:clear|new|compact)(?:\s|$)/i.test(text) && !(terminalType === "claude" && text === "/reset")) {
+          setSent({ text, sessionId, at: Date.now(), images: attachments });
+        } else setSent(null);
         if (attachments.length) {
           // Keep the wire-to-local mapping across the first session id
           // assignment, without retaining full-size image bytes in history.
@@ -2340,7 +2356,7 @@ export default function PromptComposer({
     )}
     {docked && !signingIn && <ComposerChat key={terminalId + terminalType} {...{ sessionId, expectTranscript, backend, terminalId, terminalType, context, state, workingDir, serverId, screen, read, write, sent }}
       hasHistory={live?.hasHistory} openHistory={ticketPane ? undefined : openSessionHistory}
-      listObserver={listObserver}
+      listObserver={listObserver} notifyChat={notifyChat}
       visible={isTabActive && chat} openTerminal={showTerminal} setSent={setSent}
       sentImages={imageSession.current && imageSession.current !== mediaKey ? [] : sentImages} onImageCount={setImageCount} showImages={showImages} setShowImages={setShowImages}/>}
     <div
@@ -3087,7 +3103,10 @@ export default function PromptComposer({
         {hasExtraTools && <button aria-label="More prompt tools" data-tooltip="More prompt tools"
           aria-expanded={tools} onClick={() => setTools(!tools)}><LuEllipsis size={15}/></button>}
         <div className="mc-send-tools">
-          <ComposerPicker key={terminalType} liveModel={agy?.model ?? live?.model} {...{ sessionId, backend, terminalId, terminalType, context, state }}/>
+          <ComposerPicker key={terminalType} liveModel={agy?.model ?? live?.model} liveFast={live?.fast}
+            {...{ sessionId, backend, terminalId, terminalType, context, state, read, write }}
+            blocked={waiting || submitInFlightRef.current} onBusy={setModelBusy} onError={setAttachmentError}
+            onChange={text => notifyChat.current?.(text)}/>
           <ComposerMeter kind="context" lines={tokens ? [tokens] : []}/>
           <button className="mc-voice" aria-label="Voice typing" data-tooltip="Use Windows voice typing (Win+H)" onClick={() => {
             textareaRef.current?.focus(); setAttachmentError("Press Win+H to dictate into the message field.");

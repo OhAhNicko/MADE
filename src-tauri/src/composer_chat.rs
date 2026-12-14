@@ -7,6 +7,7 @@ use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+mod activity;
 mod history;
 pub(crate) use history::{claude_project_dir, session_root};
 
@@ -270,9 +271,24 @@ fn user_message(out: &mut Vec<Value>, body: &Value, images: Vec<Value>) {
     out[before]["images"] = Value::Array(images);
 }
 
+// Codex can persist a replacement history, a notification and a completed
+// item for one compaction. Never copy their content into public messages.
+fn context_compacted(out: &mut Vec<Value>) {
+    let last = out.iter().rev().find(|row| row["role"] != "complete");
+    if !last.is_some_and(|row| row["role"] == "event" && row["text"] == "Context compacted") {
+        out.push(json!({"role":"event","text":"Context compacted"}));
+    }
+}
+
 fn codex(out: &mut Vec<Value>, row: &Value) {
+    // The internal summary can look exactly like a normal assistant reply.
+    if row["metadata"]["compaction_output"] == true {
+        return;
+    }
     let p = &row["payload"];
     match (row["type"].as_str(), p["type"].as_str()) {
+        (Some("compacted"), _) if p.is_object() => context_compacted(out),
+        (Some("event_msg"), Some("context_compacted")) => context_compacted(out),
         (Some("event_msg"), Some("user_message")) => {
             let mut images: Vec<Value> = p["images"]
                 .as_array()
@@ -297,6 +313,7 @@ fn codex(out: &mut Vec<Value>, row: &Value) {
         (Some("event_msg"), Some("item_completed")) => {
             let item = &p["item"];
             match item["type"].as_str() {
+                Some("ContextCompaction") => context_compacted(out),
                 Some("UserMessage") => {
                     user_message(out, &item["content"], part_images(&item["content"]))
                 }
@@ -354,6 +371,10 @@ fn claude(out: &mut Vec<Value>, row: &Value) {
     if row["isMeta"] == true || row["isSidechain"] == true || row["isCompactSummary"] == true {
         return;
     }
+    if row["type"] == "system" && row["subtype"] == "compact_boundary" {
+        context_compacted(out);
+        return;
+    }
     if (row["type"] == "system" && row["subtype"] == "turn_duration")
         || (row["type"] == "result" && row["subtype"] == "success" && row["is_error"] != true)
     {
@@ -364,6 +385,15 @@ fn claude(out: &mut Vec<Value>, row: &Value) {
         return;
     };
     let body = &row["message"]["content"];
+    // Claude logs local slash commands and their console output as user
+    // messages. They are control records and can contain private settings.
+    if role == "user" && body.as_str().is_some_and(|text| {
+        let text = text.trim_start();
+        ["<local-command-stdout>", "<local-command-stderr>", "<local-command-caveat>", "<command-name>"]
+            .iter().any(|tag| text.starts_with(tag))
+    }) {
+        return;
+    }
     let has_tool = body.as_array().is_some_and(|parts| {
         parts.iter().any(|part| matches!(
             part["type"].as_str(),
@@ -405,6 +435,16 @@ fn agy(out: &mut Vec<Value>, row: &Value) {
         return;
     }
     match (row["type"].as_str(), row["source"].as_str()) {
+        // CHECKPOINT alone also covers intent-only snapshots. Require a
+        // completed system record with an explicit compaction marker.
+        (Some("CHECKPOINT"), Some("SYSTEM")) => {
+            let body = row["content"].as_str().unwrap_or("").trim();
+            if body == "Conversation compacted"
+                || (body.starts_with("<COMPACTED_HISTORY>") && body.ends_with("</COMPACTED_HISTORY>"))
+            {
+                context_compacted(out);
+            }
+        }
         (Some("USER_INPUT"), Some("USER_EXPLICIT")) => {
             let Some(raw) = row["content"].as_str() else {
                 return;
@@ -519,7 +559,10 @@ fn read_image(cli: &str, path: &Path, [offset, len, index]: [u64; 3]) -> Result<
 
 // Commit through the last newline only. A JSONL writer can flush midway
 // through a record (including midway through a UTF-8 code point).
-fn lines(cli: &str, bytes: &[u8], start: u64, skip_first: bool, out: &mut Vec<Value>) -> u64 {
+fn lines(
+    cli: &str, bytes: &[u8], start: u64, skip_first: bool,
+    out: &mut Vec<Value>, mut updates: Option<&mut Vec<Value>>,
+) -> u64 {
     let mut consumed = 0;
     for (i, line) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
         if line.last() != Some(&b'\n') {
@@ -527,7 +570,12 @@ fn lines(cli: &str, bytes: &[u8], start: u64, skip_first: bool, out: &mut Vec<Va
         }
         if i != 0 || !skip_first {
             let at = out.len();
-            parse_record(cli, line, out);
+            if let Ok(row) = serde_json::from_slice::<Value>(line) {
+                parse_public(cli, &row, out);
+                if let Some(events) = updates.as_deref_mut() {
+                    activity::collect(cli, &row, events);
+                }
+            }
             mark_images(&mut out[at..], start + consumed, line.len());
         }
         consumed += line.len() as u64;
@@ -558,7 +606,7 @@ fn gallery(cli: &str, path: &Path) -> Result<Value, String> {
             continue;
         }
         let mut chunk = vec![];
-        lines(cli, &line, offset, false, &mut chunk);
+        lines(cli, &line, offset, false, &mut chunk, None);
         rows.extend(chunk.into_iter().filter(|row| row["images"].is_array()));
         offset += n as u64;
     }
@@ -620,7 +668,8 @@ fn read_chat(cli: &str, path: &Path, previous: &str) -> Result<Value, String> {
     file.take(size - start)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    let committed = start + lines(cli, &bytes, start, partial, &mut rows);
+    let mut activity = Vec::new();
+    let committed = start + lines(cli, &bytes, start, partial, &mut rows, Some(&mut activity));
     let truncated = rows.len() > KEEP || (reset && size > TAIL);
     if rows.len() > KEEP {
         rows.drain(..rows.len() - KEEP);
@@ -637,7 +686,7 @@ fn read_chat(cli: &str, path: &Path, previous: &str) -> Result<Value, String> {
         "available"
     };
     Ok(json!({"cursor":format!("{committed}{suffix}"),"status":status,
-        "reset":reset,"truncated":truncated,"messages":rows}))
+        "reset":reset,"truncated":truncated,"messages":rows,"activity":activity}))
 }
 
 /// Requested ids come from the scoped session list. A batch never launches
@@ -826,6 +875,64 @@ secret = "private"
     }
 
     #[test]
+    fn codex_compaction_emits_one_public_boundary_without_the_replacement_history() {
+        let marker = json!({"role":"event","text":"Context compacted"});
+        let mut out = vec![];
+        codex(&mut out, &json!({"type":"event_msg","payload":{
+            "type":"item_started","item":{"type":"ContextCompaction"}
+        }}));
+        codex(&mut out, &json!({"type":"compacted","payload":null}));
+        codex(&mut out, &json!({"type":"response_item","metadata":{"compaction_output":true},
+            "payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"private"}]}}));
+        assert!(out.is_empty());
+        for record in [
+            json!({"type":"compacted","payload":{"message":"hidden","replacement_history":["private"]}}),
+            json!({"type":"event_msg","payload":{"type":"context_compacted"}}),
+            json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"ContextCompaction"}}}),
+        ] {
+            let mut alone = vec![];
+            codex(&mut alone, &record);
+            assert_eq!(alone, [marker.clone()]);
+            codex(&mut out, &record);
+        }
+        assert_eq!(out, [marker.clone()]);
+        codex(&mut out, &json!({"type":"event_msg","payload":{"type":"user_message","message":"next"}}));
+        codex(&mut out, &json!({"type":"event_msg","payload":{"type":"context_compacted"}}));
+        assert_eq!(out, [marker.clone(), json!({"role":"user","text":"next"}), marker]);
+    }
+
+    #[test]
+    fn claude_compaction_excludes_subagents_private_summary_and_partial_steps() {
+        let mut out = vec![];
+        for body in ["<command-name>/clear</command-name>", "<local-command-stdout>private</local-command-stdout>"] {
+            claude(&mut out, &json!({"type":"user","message":{"content":body}}));
+        }
+        claude(&mut out, &json!({"type":"system","subtype":"compact_boundary","isSidechain":true}));
+        claude(&mut out, &json!({"type":"system","subtype":"microcompact_boundary"}));
+        claude(&mut out, &json!({"type":"user","message":{"content":"hidden"},"isCompactSummary":true}));
+        assert!(out.is_empty());
+        claude(&mut out, &json!({"type":"system","subtype":"compact_boundary","content":"hidden"}));
+        assert_eq!(out, [json!({"role":"event","text":"Context compacted"})]);
+    }
+
+    #[test]
+    fn agy_only_accepts_explicit_completed_system_compactions() {
+        let mut out = vec![];
+        let mut step = json!({"type":"CHECKPOINT","status":"DONE","source":"SYSTEM","content":"snapshot"});
+        agy(&mut out, &step);
+        step["content"] = json!("<COMPACTED_HISTORY>hidden</COMPACTED_HISTORY>");
+        step["status"] = json!("RUNNING");
+        agy(&mut out, &step);
+        step["status"] = json!("DONE");
+        step["source"] = json!("MODEL");
+        agy(&mut out, &step);
+        assert!(out.is_empty());
+        step["source"] = json!("SYSTEM");
+        agy(&mut out, &step);
+        assert_eq!(out, [json!({"role":"event","text":"Context compacted"})]);
+    }
+
+    #[test]
     fn codex_exposes_only_public_messages_and_completed_records() {
         let data = concat!(
             "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"developer\",\"content\":[{\"type\":\"text\",\"text\":\"hidden\"}]}}\n",
@@ -835,7 +942,7 @@ secret = "private"
             "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"half"
         );
         let mut out = vec![];
-        let next = lines("codex", data.as_bytes(), 0, false, &mut out);
+        let next = lines("codex", data.as_bytes(), 0, false, &mut out, None);
         assert_eq!(
             out,
             vec![
@@ -1016,7 +1123,7 @@ secret = "private"
         let mut out = vec![];
         let partial = format!("{bytes}{{\"source\":\"MODEL\"");
         assert_eq!(
-            lines("agy", partial.as_bytes(), 0, false, &mut out),
+            lines("agy", partial.as_bytes(), 0, false, &mut out, None),
             bytes.len() as u64
         );
         assert_eq!(

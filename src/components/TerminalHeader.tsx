@@ -841,6 +841,7 @@ export default function TerminalHeader({
   return (
     <div
       className="flex items-center select-none ezy-pane-header"
+      data-chat-history={showSessionPicker && composerView === "chat" && !jiraOwner && isResumable ? "" : undefined}
       style={{
         height: 28,
         backgroundColor: headerBg,
@@ -1385,11 +1386,11 @@ export default function TerminalHeader({
               onKeyDown={e => {
                 if (e.key === "Enter" || e.key === " ") {
                   e.preventDefault();
-                  historyAnchor.current = sessionNameRef.current;
+                  historyAnchor.current = e.currentTarget;
                   setShowSessionPicker(v => !v);
                 }
               }}
-              onClick={() => { historyAnchor.current = sessionNameRef.current; setShowSessionPicker(v => !v); }}
+              onClick={e => { historyAnchor.current = e.currentTarget; setShowSessionPicker(v => !v); }}
               onDoubleClick={() => {
                 if (sessionResumeId) {
                   // Capped: the input is 120px wide, and seeding it with a

@@ -142,6 +142,13 @@ const WORKING_MARKERS: Partial<Record<TerminalType, RegExp[]>> = {
   agy: [/esc to cancel/i],
 };
 
+/** The live composer sees full frames, including a spinner during a quiet
+ * tool call. Use the same CLI signals as the pane's activity detector. */
+export function hasWorkingMarker(type: TerminalType, lines: string[]): boolean {
+  const tail = lines.slice(-14).join(" ");
+  return WORKING_MARKERS[type]?.some(marker => marker.test(tail)) ?? false;
+}
+
 export function recordTerminalWrite(terminalId: string): void {
   lastInputAt.set(terminalId, Date.now());
   const s = state.get(terminalId);

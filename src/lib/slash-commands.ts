@@ -103,6 +103,7 @@ export const SLASH_COMMANDS: Partial<Record<string, SlashCommand[]>> = {
     { name: "antigravity-guide", description: "Open the Antigravity guide" },
     { name: "btw", description: "Ask a side question" },
     { name: "changelog", description: "See recent CLI changes" },
+    { name: "clear", description: "Start fresh and clear the active context" },
     { name: "compact", description: "Summarize the conversation" },
     { name: "context", description: "Inspect context usage" },
     { name: "credits", description: "Check AI credits" },

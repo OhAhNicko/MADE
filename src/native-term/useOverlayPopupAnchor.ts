@@ -35,12 +35,14 @@ export function useOverlayPopupAnchor(opts: {
   kind: string;
   open: boolean;
   anchorRef: { current: HTMLElement | null };
+  /** Optional placement surface. Outside-click dismissal still uses the trigger. */
+  positionElement?: HTMLElement | null;
   /** Kind-specific data forwarded to the overlay renderer (must be JSON-safe). */
   payload?: unknown;
   /** Called with actions the overlay popup bounces back (interactive popups). */
   onAction?: (action: string, data?: unknown) => void;
 }): void {
-  const { id, kind, anchorRef } = opts;
+  const { id, kind, anchorRef, positionElement } = opts;
   // MUST be called unconditionally. Writing this as
   //     opts.open && !useAnyModalOpen()
   // short-circuits: when `opts.open` is false the hook never runs, so the hook
@@ -119,7 +121,7 @@ export function useOverlayPopupAnchor(opts: {
       // not orphan a popup forever. Re-emit periodically so the overlay's
       // ghost-sweep (OverlayRoot) can drop popups whose owner went silent.
       if (++frame % 45 === 0) lastJson = "";
-      const el = anchorRef.current;
+      const el = positionElement ?? anchorRef.current;
       const b = el?.getBoundingClientRect();
       if (!el || !b || b.width <= 0 || b.height <= 0) {
         // Inactive tabs are display:none (App.tsx), which zeroes the anchor
@@ -190,5 +192,5 @@ export function useOverlayPopupAnchor(opts: {
     return () => {
       cancelAnimationFrame(raf);
     };
-  }, [id, kind, open, anchorRef, payloadJson]);
+  }, [id, kind, open, anchorRef, positionElement, payloadJson]);
 }

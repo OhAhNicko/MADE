@@ -1,27 +1,30 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import ComposerReply, { LinkedText } from "./ComposerReply";
+import { memo, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
+import ComposerReply from "./ComposerReply";
+import ComposerActivity from "./ComposerActivity";
+import { emptyActivity, showActivity, updateActivity, type ActivityUpdate } from "../lib/composer-activity";
 import type { ComposerLinkTarget } from "../lib/composer-links";
 import { liveExchange, observeReply, queueTurn, reconcileTurns, visibleLiveRows, type LiveTurn, type Sent } from "../lib/composer-live";
 import { invoke } from "@tauri-apps/api/core";
-import { LuBot, LuChevronDown, LuGrip, LuMessageCircleQuestion, LuPencil, LuSquareTerminal, LuX } from "react-icons/lu";
+import { LuBot, LuChevronDown, LuMessageCircleQuestion, LuPencil, LuSquareTerminal, LuX } from "react-icons/lu";
 import { refreshPaneSession } from "../lib/session-probe";
 import { getCachedDistro } from "../lib/wsl-cache";
 import { toWslPath } from "../lib/terminal-config";
-import { isTerminalActive } from "../lib/terminal-activity";
+import { hasWorkingMarker, isTerminalActive } from "../lib/terminal-activity";
 import { inspectDialog, chooseKeys } from "../lib/composer-dialog";
 import type { Screen } from "../hooks/useComposerScreen";
 import type { ComposerTarget } from "./ComposerPicker";
 import type { ListObserver } from "./PromptList";
-import { conversationTurns, type ChatImage, type ChatMessage as Message } from "../lib/composer-turns";
+import { beforeClear, conversationTurns, withChatNotices, type ChatNotice, type ChatImage, type ChatMessage as Message } from "../lib/composer-turns";
 import ComposerTurnRail from "./ComposerTurnRail";
 import { displayMessage, mergeMessages } from "../lib/composer-images";
 import { ChatImageProvider, ChatThumbnails } from "./ComposerChatImages";
 
-interface Batch { status?: "missing" | "empty" | "available"; cursor: string | null; reset: boolean; messages: Message[]; truncated?: boolean }
+interface Batch { status?: "missing" | "empty" | "available"; cursor: string | null; reset: boolean; truncated?: boolean; messages: Message[]; activity?: ActivityUpdate[] }
 export type { Sent };
 
 const Turn = memo(function Turn({ row, links }: { row: Message; links: ComposerLinkTarget }) {
   const [full, setFull] = useState(false);
+  if (row.role === "event") return <div className="mc-event" role="separator" aria-label={row.text}>{row.text}</div>;
   return <article data-ctx-surface="composer-chat" data-ctx-label={row.text} className={"mc-" + row.role + (row.phase === "final" ? " mc-final" : "")}>
     {row.images?.length ? <ChatThumbnails images={row.images} caption={row.role === "image" ? row.text : undefined}/> : null}
     {row.role === "image" ? null : row.role === "user" ? <>
@@ -65,14 +68,22 @@ type ChatProps = ComposerTarget & {
   setSent: (sent: null) => void;
   openTerminal: () => void;
   listObserver: React.RefObject<ListObserver | null>;
+  notifyChat: React.RefObject<((text: string) => void) | null>;
 };
 
 export default function ComposerChat({ sessionId, terminalType, backend, workingDir, terminalId, serverId,
   screen, read, write, sent, sentImages, showImages, setShowImages, onImageCount,
   setSent, visible, openTerminal, state, listObserver, expectTranscript = false,
-  hasHistory = false, openHistory }: ChatProps) {
+  hasHistory = false, openHistory, notifyChat }: ChatProps) {
   const expectHistory = expectTranscript || hasHistory;
   const [rows, setRows] = useState<Message[]>([]);
+  const [archive, setArchive] = useState<Message[]>([]);
+  const [notices, setNotices] = useState<ChatNotice[]>([]);
+  const displayed = useRef<Message[]>([]);
+  const lastClear = useRef(state.clearVersion);
+  useImperativeHandle(notifyChat, () => text => {
+    setNotices(previous => [...previous.slice(-39), { at: rows.length, text }]);
+  }, [rows.length]);
   const [olderImages, setOlderImages] = useState<Message[]>([]);
   const target = useMemo(() => ({
     cli: terminalType, backend, sessionId, distro: getCachedDistro(),
@@ -82,6 +93,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     workingDir: target.projectPath, backend, serverId, distro: target.distro,
   }), [target, backend, serverId]);
   const [busy, setBusy] = useState(false);
+  const [activity, setActivity] = useState(emptyActivity);
   type ReadStatus = "loading" | "missing" | "empty" | "error" | "ready";
   const [status, setStatus] = useState<ReadStatus>("loading");
   const [attempt, setAttempt] = useState(0);
@@ -105,28 +117,34 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
   useLayoutEffect(() => {
     const old = previous.current;
     previous.current = { target, terminalId, serverId };
-    if (old.target === target && old.terminalId === terminalId && old.serverId === serverId) return;
+    const cleared = lastClear.current !== state.clearVersion;
+    lastClear.current = state.clearVersion;
+    if (!cleared && old.target === target && old.terminalId === terminalId && old.serverId === serverId) return;
     generation.current++;
     cursor.current = null;
     setStatus("loading");
     setRows([]);
+    setActivity(emptyActivity());
     setOlderImages([]);
     // A first verified id belongs to this very turn. Any other switch
     // invalidates optimistic state, even in a reused React component.
-    if (!old.target.sessionId && target.sessionId && old.terminalId === terminalId &&
+    if (!cleared && !old.target.sessionId && target.sessionId && old.terminalId === terminalId &&
         old.serverId === serverId && old.target.cli === target.cli && old.target.backend === target.backend &&
         old.target.projectPath === target.projectPath && old.target.distro === target.distro) return;
+    setArchive(cleared ? beforeClear(displayed.current, old.target.sessionId) : []);
+    setNotices([]);
     terminalUsed.current = false;
     lastFrame.current = screen;
     lastSent.current = null;
     setLiveTurns([]);
     setAnswered("");
     follow.current = true;
-  }, [target, terminalId, serverId, screen]);
+  }, [target, terminalId, serverId, screen, state.clearVersion]);
 
   useLayoutEffect(() => {
     if (!sent || lastSent.current === sent || (sent.sessionId && sent.sessionId !== sessionId)) return;
     lastSent.current = sent;
+    setActivity(old => old.ended ? emptyActivity() : old);
     lastFrame.current = screen;
     terminalUsed.current = false;
     const before = liveExchange(terminalType, screen.lines, sent.text) ?? liveExchange(terminalType, screen.lines);
@@ -179,6 +197,13 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
   }, [terminalId, visible, state.ready, hasHistory, attempt]);
 
   useEffect(() => {
+    if (!state.ready) {
+      // A model or permission restart can reuse the same verified id.
+      // Keep the transcript but discard the previous process's activity.
+      cursor.current = null;
+      setActivity(emptyActivity());
+      return;
+    }
     if (!visible) return;
     if (!sessionId || backend === "ssh") {
       if (!expectHistory) return;
@@ -199,9 +224,15 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
         if (batch.status === "missing" || !batch.cursor) {
           cursor.current = null;
           setStatus("missing");
+          setActivity(emptyActivity());
         } else {
           const initial = !cursor.current;
           cursor.current = batch.cursor;
+          // Completion can be the only update in this batch.
+          if (initial || batch.reset || batch.activity?.length) {
+            const now = Date.now();
+            setActivity(old => updateActivity(old, batch.activity ?? [], initial || batch.reset, now));
+          }
           if (batch.status === "empty" || (!batch.messages.length && (initial || batch.reset))) {
             setStatus("empty");
           } else if (batch.messages.length) {
@@ -228,12 +259,13 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
         // On recovery request a complete snapshot before resuming append reads.
         cursor.current = null;
         setStatus("error");
+        setActivity(emptyActivity());
       }
       if (!stale()) timer = window.setTimeout(poll, document.hidden ? 4000 : 800);
     };
     void poll();
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [visible, sessionId, backend, target, attempt, expectHistory, listObserver]);
+  }, [visible, sessionId, backend, target, attempt, expectHistory, listObserver, state.ready]);
 
   function retry() {
     generation.current++;
@@ -242,21 +274,26 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     setAttempt(n => n + 1);
   }
 
-  const rendered = useMemo(() => [...rows, ...visibleLiveRows(liveTurns)]
-    .map(row => displayMessage(row, sentImages)), [rows, liveTurns, sentImages]);
+  const rendered = useMemo(() => [
+    ...archive, ...withChatNotices(rows, notices), ...visibleLiveRows(liveTurns),
+  ].map(row => displayMessage(row, sentImages)), [archive, rows, notices, liveTurns, sentImages]);
+  useLayoutEffect(() => { displayed.current = rendered; }, [rendered]);
   const groups = useMemo(() => groupCommands(rendered), [rendered]);
   const turns = useMemo(() => conversationTurns(rendered), [rendered]);
   const mediaRows = useMemo(() => [
     ...olderImages, ...rendered, { role: "user" as const, text: "", images: sentImages },
   ], [olderImages, rendered, sentImages]);
-  const started = rendered.length > 0;
+  const started = rows.length > 0 || liveTurns.length > 0 || activity.agents.length > 0;
   const waiting = liveTurns.some(turn => !turn.reply);
   const recovering = (expectHistory || (!!sessionId && status === "error")) && !rendered.some(row => row.role === "user" || row.role === "assistant");
-  const live = liveTurns[liveTurns.length - 1]?.reply?.text;
+  const currentTurn = liveTurns[liveTurns.length - 1];
+  const final = (currentTurn?.reply ?? rows[rows.length - 1])?.phase === "final";
+  const running = visible && state.ready && started && dialog.kind === "none" &&
+    showActivity(activity, busy, screen.bottom && hasWorkingMarker(terminalType, screen.lines), waiting, final);
   useLayoutEffect(() => {
     const el = list.current;
     if (visible && el && follow.current) el.scrollTop = el.scrollHeight;
-  }, [rendered, status, busy, visible]);
+  }, [rendered, status, running, visible]);
 
   async function answer(index: number) {
     if (answering.current || dialog.kind !== "question") return;
@@ -304,10 +341,8 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
       </div>
       <ComposerTurnRail log={list} follow={follow} turns={turns} visible={visible}/>
     </div>
-    {started && busy && dialog.kind === "none" && (waiting || rendered[rendered.length - 1]?.phase !== "final") && <details className="mc-activity">
-      <summary className="mc-running"><LuGrip size={12}/> 1 running <LuChevronDown size={12}/></summary>
-      <pre><LinkedText text={live ?? "Waiting for a response…"} target={links}/></pre>
-    </details>}
+    {running && <ComposerActivity cli={terminalType} activity={activity} links={links}
+      sentAt={currentTurn?.request.at} preview={currentTurn?.reply?.text}/>}
     {dialog.kind === "question" && screen.bottom && answered !== signature && <div className="mc-question">
       <header><LuMessageCircleQuestion size={15}/><strong>{dialog.question}</strong>
         <span>{dialog.progress}</span><button aria-label="Answer in Terminal" onClick={openTerminal}><LuX/></button></header>

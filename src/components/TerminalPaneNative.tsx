@@ -1546,18 +1546,19 @@ export default function TerminalPaneNative({
         return;
       }
       if (id && sessionResumeIdPropRef.current === id) return;
-      if (switching) {
-        setExpectTranscript(true);
-        if (pending || sessionResumeIdPropRef.current) {
+      if (switching && (pending || sessionResumeIdPropRef.current)) {
+        const cleared = composer.consumeClear();
+        setExpectTranscript(!cleared);
+        setContextInfo(null);
+        if (!cleared) {
           composer.setModel(undefined);
-          setContextInfo(null);
           setConversationKey(value => value + 1);
         }
       }
       sessionResumeIdPropRef.current = id || undefined;
       onSessionResumeIdRef.current?.(id, switching, pending);
     },
-    [terminalId, setContextInfo, composer.setModel],
+    [terminalId, setContextInfo, composer.setModel, composer.consumeClear],
   );
 
   const { write: ptyWrite } = usePtyNative({

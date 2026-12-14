@@ -5,7 +5,7 @@ import { LuArrowDown, LuArrowUp, LuCheck, LuChevronDown, LuChevronRight, LuFilte
 import { SiClaude, SiOpenai } from "react-icons/si";
 import { AntigravityIcon } from "../components/AntigravityIcon";
 import { type OverlayPopupMsg, emitOverlayAction, emitOverlayFocus } from "../lib/overlay-bridge";
-import { type HistoryPayload, type HistoryRow, filterHistory } from "../lib/session-history";
+import { type HistoryPayload, type HistoryRow, filterHistory, historyPanelBounds } from "../lib/session-history";
 import { relativeShort } from "../lib/relative-time";
 import "./session-history.css";
 
@@ -98,16 +98,11 @@ export function SessionHistoryPanel({ msg, registerEl, closeLocal }: {
     return () => document.removeEventListener("keydown", keydown);
   });
 
-  const width = Math.min(552, window.innerWidth - 20);
-  const height = Math.min(644, window.innerHeight - 20);
-  const above = anchor.y > window.innerHeight / 2;
-  const top = Math.max(10, Math.min(window.innerHeight - height - 10,
-    above ? anchor.y - height - 8 : anchor.y + anchor.height + 8));
-  const left = Math.max(10, Math.min(window.innerWidth - width - 10, anchor.x + anchor.width - width));
+  const bounds = historyPanelBounds(anchor, p.fromComposer, window.innerWidth, window.innerHeight);
   const disabled = p.busy || !!p.confirmKey;
   return <div onPointerDown={close} className="sh-mask">
     <section ref={ref} role="dialog" aria-label="Agent Session History" className="sh-panel"
-      style={{ top, left, width, height }} onPointerDown={e => e.stopPropagation()} onContextMenu={e => e.preventDefault()}>
+      style={bounds} onPointerDown={e => e.stopPropagation()} onContextMenu={e => e.preventDefault()}>
       <header className="sh-top">
         <div><strong>Agent Session History</strong><small>{p.external ? "External history" : "Indexed history"}</small></div>
         <span className="sh-host"><LuServer/>{p.target}</span>

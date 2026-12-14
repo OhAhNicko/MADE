@@ -52,7 +52,8 @@ export function pathKey(raw: string) {
 }
 
 export function imageKey(image: ChatImage) {
-  return image.path ? pathKey(image.path) : image.localPath || image.source?.join(":") || "";
+  return image.path ? pathKey(image.path) : image.localPath ||
+    (image.source ? (image.sourceSession ? image.sourceSession + ":" : "") + image.source.join(":") : "");
 }
 
 export function isCapture(image: ChatImage, captures: ReadonlySet<string>) {
@@ -65,6 +66,8 @@ export function mergeMessages(previous: ChatMessage[], incoming: ChatMessage[]) 
   const rows = [...previous];
   const byId = new Map(rows.map((row, i) => [row.id, i]));
   for (const row of incoming) {
+    // Compaction can be recorded by both the tool and the CLI across polls.
+    if (row.role === "event" && rows[rows.length - 1]?.role === "event" && rows[rows.length - 1]?.text === row.text) continue;
     // Older logs separate a turn's completion from its public text. Fold
     // that signal into the last eligible reply, even across poll boundaries.
     // Activity after a reply and explicit progress are never an answer.

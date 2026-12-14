@@ -111,14 +111,17 @@ export default function ComposerHistory({ source, anchorRef, onSwitch, onClose }
     }
   }
 
+  // The clock and /resume share a trigger. Follow the whole dock when
+  // the user resizes a split or the message field grows.
+  const dock = anchorRef.current?.closest<HTMLElement>(".mc-dock");
   const payload: HistoryPayload = {
-    history: true, rows: listed, scope, external, loading, busy, notice, restore,
+    history: true, fromComposer: !!dock, rows: listed, scope, external, loading, busy, notice, restore,
     target: backendLabel(backend, serverById(serverId)), confirmKey: confirm,
     confirmRunning: !!confirm && (confirm === "new" || warnRunning),
   };
   useOverlayPopupAnchor({
     id: "agent-history-" + terminalId + "-" + id,
-    kind: "session-picker", open: true, anchorRef, payload,
+    kind: "session-picker", open: true, anchorRef, positionElement: dock, payload,
     onAction(action, data) {
       if (action === "__dismiss__") { onClose(); return; }
       if (checking.current) return;

@@ -89,3 +89,16 @@ test("a narrow pane keeps the reply on screen during an unbound long-running tur
   assert.doesNotMatch(rows[1].text,/tool calls|interrupt|Ask Codex/);
   assert.equal(rows[1].phase,"progress");
 });
+
+test("a wrapped terminal prompt does not replay the same final answer after transcript sync", () => {
+  const lines = ["› Verify the button", "  on desktop and mobile.", "• All tests passed.", "› "];
+  const prompt = "Verify the button on desktop and mobile.";
+  const saved = [user(prompt), reply("All tests passed.")];
+  const turns = observeReply([], [], "codex", lines, true, 1);
+  assert.equal(visibleLiveRows(turns)[0].text, prompt);
+  assert.deepEqual(reconcileTurns(turns, saved), []);
+  assert.deepEqual(observeReply([], saved, "codex", lines, true, 2), []);
+  const other = [user("Verify the button on a tablet."), reply("All tests passed.")];
+  assert.equal(reconcileTurns(turns, other), turns);
+  assert.equal(liveExchange("codex", ["› Test", "  ▸ 6 tool calls", "• Done.", "› "]).prompt, "Test");
+});

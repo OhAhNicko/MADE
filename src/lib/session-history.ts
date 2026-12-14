@@ -37,6 +37,7 @@ export interface HistoryRow extends HistorySummary {
 }
 export interface HistoryPayload {
   history: true;
+  fromComposer: boolean;
   target: string;
   scope: HistoryScope;
   rows: HistoryRow[];
@@ -47,6 +48,29 @@ export interface HistoryPayload {
   restore: boolean;
   confirmKey?: string;
   confirmRunning?: boolean;
+}
+
+/** Anchor is either the complete composer or the header's Resume button.
+ * Shrink to fit short windows before covering the trigger. */
+export function historyPanelBounds(
+  anchor: { x: number; y: number; width: number; height: number },
+  fromComposer: boolean, viewportWidth: number, viewportHeight: number,
+) {
+  const edge = 10;
+  const gap = 8;
+  const preferredWidth = fromComposer ? Math.max(300, anchor.width) : 552;
+  const width = Math.min(552, preferredWidth, Math.max(0, viewportWidth - edge * 2));
+  const above = anchor.y - gap - edge;
+  const below = viewportHeight - edge - (anchor.y + anchor.height + gap);
+  const placeAbove = fromComposer ? above >= 320 || above >= below : below < 320 && above > below;
+  const height = Math.min(644, Math.max(0, viewportHeight - edge * 2), Math.max(280, placeAbove ? above : below));
+  const x = fromComposer ? anchor.x + (anchor.width - width) / 2 : anchor.x;
+  const y = placeAbove ? anchor.y - height - gap : anchor.y + anchor.height + gap;
+  return {
+    left: Math.max(edge, Math.min(x, viewportWidth - edge - width)),
+    top: Math.max(edge, Math.min(y, viewportHeight - edge - height)),
+    width, height,
+  };
 }
 
 export function historyPath(path: string, backend: TerminalBackend) {

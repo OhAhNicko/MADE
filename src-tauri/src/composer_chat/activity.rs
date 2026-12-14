@@ -1,0 +1,244 @@
+//! Sparse activity updates from the same verified transcript and cursor as
+//! Chat. Never open child sessions or forward tool arguments and results.
+use super::limited;
+use serde_json::{json, Value};
+
+fn identifier(value: &Value) -> Option<&str> {
+    value.as_str().filter(|s| !s.is_empty() && s.len() <= 160 && !s.chars().any(char::is_control))
+}
+
+fn timestamp(row: &Value) -> Option<&str> {
+    row["timestamp"].as_str().filter(|s| {
+        s.len() <= 40 && s.bytes().all(|b| b.is_ascii_digit() || b"-T:.+Z".contains(&b))
+    })
+}
+
+fn start(out: &mut Vec<Value>, id: &str, name: &str, row: &Value, ms: Option<u64>) {
+    let name = limited(name.trim(), 100);
+    out.push(json!({"kind":"start", "id":id, "name":name, "at":ms.map(Value::from)
+        .unwrap_or_else(|| json!(timestamp(row)))}));
+}
+
+fn boundary(out: &mut Vec<Value>, kind: &str, row: &Value) {
+    // When reading history, only the most recent turn is relevant.
+    out.clear();
+    out.push(json!({"kind":kind,"at":timestamp(row)}));
+}
+
+fn codex(out: &mut Vec<Value>, row: &Value) {
+    let p = &row["payload"];
+    if row["type"] == "response_item" && p["type"] == "function_call" && p["name"] == "followup_task" {
+        if let Some(call) = identifier(&p["call_id"]) {
+            out.push(json!({"kind":"followup","call":call}));
+        }
+        return;
+    }
+    if row["type"] == "response_item" && p["type"] == "message" && p["role"] == "user" {
+        // Only a CLI-tagged notification can end an older background task.
+        // Ordinary prompt text may contain the same envelope as an example.
+        let kinds = &p["internal_chat_message_metadata_passthrough"]["content_item_kinds"];
+        for (i, part) in p["content"].as_array().into_iter().flatten().enumerate() {
+            if kinds[i] != "multi_agent.subagent_notification" { continue; }
+            let Some(body) = part["text"].as_str().map(str::trim)
+                .and_then(|s| s.strip_prefix("<subagent_notification>"))
+                .and_then(|s| s.strip_suffix("</subagent_notification>")) else { continue };
+            let Ok(note) = serde_json::from_str::<Value>(body) else { continue };
+            let Some(id) = identifier(&note["agent_path"]) else { continue };
+            if note["status"].get("completed").is_some() || note["status"].get("errored").is_some() {
+                out.push(json!({"kind":"finish","id":id}));
+            }
+        }
+        return;
+    }
+    if row["type"] != "event_msg" { return; }
+    match p["type"].as_str() {
+        Some("task_started" | "turn_started") => boundary(out, "turn", row),
+        Some("task_complete" | "turn_complete" | "turn_aborted") => boundary(out, "end", row),
+        Some("item_completed") if p["item"]["type"] == "CollabAgentToolCall" => {
+            // Older Codex versions report the child states in a map. The
+            // tool's own status can be completed while every child is busy.
+            let item = &p["item"];
+            let closed = item["tool"] == "close_agent" && item["status"] == "completed";
+            for child in item["receiver_thread_ids"].as_array().into_iter().flatten() {
+                let Some(id) = identifier(child) else { continue };
+                let state = &item["agents_states"][id];
+                if closed || state.is_object()
+                    || matches!(state.as_str(), Some("shutdown" | "errored" | "not_found"))
+                {
+                    out.push(json!({"kind":"finish","id":id}));
+                } else if matches!(state.as_str(), Some("pending_init" | "running")) {
+                    let name = item["receiver_agents"].as_array().into_iter().flatten()
+                        .find(|agent| agent["thread_id"] == id)
+                        .and_then(|agent| identifier(&agent["agent_nickname"]))
+                        .unwrap_or("Agent");
+                    start(out, id, name, row, p["started_at_ms"].as_u64());
+                }
+            }
+        }
+        Some("item_completed") if p["item"]["type"] == "SubAgentActivity" => {
+            let item = &p["item"];
+            // The completion has a different item id from the original call.
+            let Some(id) = identifier(&item["agent_thread_id"]) else { return };
+            match item["kind"].as_str() {
+                Some("started" | "interacted") => {
+                    let name = identifier(&item["agent_path"])
+                        .and_then(|path| path.rsplit('/').find(|s| !s.is_empty()))
+                        .unwrap_or("Agent");
+                    start(out, id, name, row, p["started_at_ms"].as_u64());
+                    // Both send_message and followup_task emit interacted.
+                    // Only the latter starts a new run for a finished child.
+                    if item["kind"] == "interacted" {
+                        if let Some(event) = out.last_mut() {
+                            event["kind"] = json!("interacted");
+                            event["call"] = json!(identifier(&item["id"]));
+                        }
+                    }
+                }
+                Some("completed" | "failed" | "closed" | "cancelled" | "interrupted") => {
+                    out.push(json!({"kind":"finish","id":id}));
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+fn claude(out: &mut Vec<Value>, row: &Value) {
+    if row["isSidechain"] == true || row["isMeta"] == true || row["isCompactSummary"] == true {
+        return;
+    }
+    let message = &row["message"];
+    if (row["type"] == "system" && row["subtype"] == "turn_duration")
+        || row["type"] == "result"
+        || (row["type"] == "assistant" && message["stop_reason"] == "end_turn")
+    {
+        boundary(out, "end", row);
+        return;
+    }
+    let Some(parts) = message["content"].as_array() else { return };
+    for part in parts {
+        if row["type"] == "assistant" && part["type"] == "tool_use"
+            && matches!(part["name"].as_str(), Some("Agent" | "Task"))
+        {
+            let Some(id) = identifier(&part["id"]) else { continue };
+            let args = &part["input"];
+            let name = identifier(&args["name"]).or_else(|| identifier(&args["subagent_type"]))
+                .unwrap_or("Agent");
+            start(out, id, name, row, None);
+        } else if row["type"] == "user" && part["type"] == "tool_result" {
+            // The matching call might have arrived in a previous poll.
+            if let Some(id) = identifier(&part["tool_use_id"]) {
+                out.push(json!({"kind":"finish","id":id}));
+            }
+        }
+    }
+}
+
+pub(super) fn collect(cli: &str, row: &Value, out: &mut Vec<Value>) {
+    match cli {
+        "codex" => codex(out, row),
+        "claude" => claude(out, row),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_uses_child_identity_across_different_call_ids() {
+        let mut events = vec![];
+        for kind in ["started", "interacted", "completed", "interrupted"] {
+            collect("codex", &json!({"type":"event_msg","payload":{
+                "type":"item_completed","started_at_ms":2000,
+                "item":{"type":"SubAgentActivity","kind":kind,"id":format!("call-{kind}"),
+                    "agent_thread_id":"child-id","agent_path":"/root/reviewer","message":"private"}
+            }}), &mut events);
+        }
+        let start = json!({"kind":"start","id":"child-id","name":"reviewer","at":2000});
+        let finish = json!({"kind":"finish","id":"child-id"});
+        let interacted = json!({"kind":"interacted","call":"call-interacted",
+            "id":"child-id","name":"reviewer","at":2000});
+        assert_eq!(events, [start, interacted, finish.clone(), finish]);
+    }
+
+    #[test]
+    fn completed_spawn_does_not_finish_a_running_child() {
+        let mut events = vec![];
+        let mut record = json!({"type":"event_msg","payload":{"type":"item_completed","item":{
+            "type":"CollabAgentToolCall","tool":"spawn_agent","status":"completed",
+            "receiver_thread_ids":["worker"],"receiver_agents":[{"thread_id":"worker","agent_nickname":"Ada"}],
+            "agents_states":{"worker":"running"}
+        }}});
+        collect("codex", &record, &mut events);
+        record["payload"]["item"]["agents_states"]["worker"] = json!({"completed":"private"});
+        collect("codex", &record, &mut events);
+        assert_eq!(events, [
+            json!({"kind":"start","id":"worker","name":"Ada","at":null}),
+            json!({"kind":"finish","id":"worker"}),
+        ]);
+    }
+
+    #[test]
+    fn only_a_tagged_notification_ends_a_background_agent() {
+        let mut events = vec![];
+        let text = r#"<subagent_notification>{"agent_path":"worker","status":{"completed":"private"}}</subagent_notification>"#;
+        let mut record = json!({"type":"response_item","payload":{"type":"message","role":"user",
+            "content":[{"type":"input_text","text":text}]}});
+        collect("codex", &record, &mut events);
+        assert!(events.is_empty());
+        record["payload"]["internal_chat_message_metadata_passthrough"] =
+            json!({"content_item_kinds":["multi_agent.subagent_notification"]});
+        collect("codex", &record, &mut events);
+        assert_eq!(events, [json!({"kind":"finish","id":"worker"})]);
+    }
+
+    #[test]
+    fn ordinary_calls_and_failed_spawns_are_not_agents() {
+        let mut events = vec![];
+        for payload in [
+            json!({"type":"function_call","name":"spawn_agent","call_id":"call-1"}),
+            json!({"type":"function_call_output","call_id":"call-1","output":"failed"}),
+            json!({"type":"agent_message","message":"3 running"}),
+        ] {
+            collect("codex", &json!({"type":"response_item","payload":payload}), &mut events);
+        }
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn claude_tracks_tool_ids_without_copying_prompts_or_results() {
+        let mut events = vec![];
+        let tool = json!({"type":"tool_use","id":"a","name":"Agent",
+            "input":{"name":"check","prompt":"private"}});
+        collect("claude", &json!({"type":"assistant","isSidechain":true,
+            "message":{"content":[tool]}}), &mut events);
+        collect("claude", &json!({"type":"assistant","timestamp":"2026-12-14T12:12:00Z",
+            "message":{"content":[tool]}}), &mut events);
+        collect("claude", &json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"a","content":"private"}
+        ]}}), &mut events);
+        assert_eq!(events, [
+            json!({"kind":"start","id":"a","name":"check","at":"2026-12-14T12:12:00Z"}),
+            json!({"kind":"finish","id":"a"}),
+        ]);
+    }
+
+    #[test]
+    fn activity_only_cursor_updates_never_create_chat_messages() {
+        let mut messages = vec![];
+        let mut events = vec![];
+        let input = concat!(
+            r#"{"type":"event_msg","payload":{"type":"task_started"}}"#, "\n",
+            r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"SubAgentActivity","kind":"started","agent_thread_id":"a"}}}"#, "\n",
+        );
+        let offset = super::super::lines("codex", input.as_bytes(), 0, false, &mut messages, Some(&mut events));
+        assert_eq!(events.len(), 2);
+        let done = b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\"}}\n";
+        super::super::lines("codex", done, offset, false, &mut messages, Some(&mut events));
+        assert!(messages.is_empty());
+        assert_eq!(events, [json!({"kind":"end","at":null})]);
+    }
+}

@@ -20,6 +20,16 @@ export function useMadeComposer(type: TerminalType, available: boolean, nativeId
   // card replies and delayed Enter as soon as the pane changes process.
   const current = useRef<symbol | null>(null);
   const [pty, setPty] = useState<symbol | null>(null);
+  const clearUntil = useRef(0);
+  const [clearVersion, setClearVersion] = useState(0);
+  // A new title alone can also mean /resume or /new. Only retain prior
+  // messages after our own /clear and a switch in this same process.
+  const consumeClear = useCallback(() => {
+    const requested = clearUntil.current > Date.now();
+    clearUntil.current = 0;
+    if (requested) setClearVersion(n => n + 1);
+    return requested;
+  }, []);
   const [agyReading, setAgyReading] = useState<AgyReading>();
   const [launchedModel, setLaunchedModel] = useState<ModelChoice>();
   const [launchedPermission, setLaunchedPermission] = useState<PermissionMode>();
@@ -28,6 +38,7 @@ export function useMadeComposer(type: TerminalType, available: boolean, nativeId
     setSelection(mode ? { type, mode } : undefined);
   }, [type]);
   const setReady = useCallback((ready: boolean, mode?: PermissionMode, choice?: ModelChoice) => {
+    clearUntil.current = 0;
     if (!ready) setAgyReading(undefined);
     setLaunchedModel(ready ? choice : undefined);
     if (ready) setLaunchedPermission(mode);
@@ -83,11 +94,14 @@ export function useMadeComposer(type: TerminalType, available: boolean, nativeId
         setTerminal(true);
         return;
       }
+      const clear = /^\/clear$/i.test(text.trim()) || (type === "claude" && text.trim() === "/reset");
+      clearUntil.current = docked && clear ? Date.now() + 15000 : 0;
       write("\r");
     }, delay);
     return true;
   }
-  return { agyReading, setAgyReading, launchedModel, launchedPermission, setPermission, permissionOverride: selection?.type === type ? selection.mode : undefined,
+  return { clearVersion, consumeClear, isPasting: () => !!pty && pasting.current === pty,
+    agyReading, setAgyReading, launchedModel, launchedPermission, setPermission, permissionOverride: selection?.type === type ? selection.mode : undefined,
     ready: pty !== null, setReady, isCurrent, paste, setModel, args: model?.type === type ? model.args : undefined,
     open, docked, chat: docked && !showTerminal, alwaysVisible: automatic,
     toggleRef, setTerminal, close: useCallback(() => setOverride(false), []) };

@@ -3,18 +3,46 @@
 export interface ChatImage {
   path?: string;
   source?: [number, number, number];
+  sourceSession?: string;
   localPath?: string;
   capture?: boolean;
   dataUri?: string;
 }
 
 export interface ChatMessage {
-  role: "user" | "assistant" | "command" | "agent" | "image" | "complete";
+  role: "user" | "assistant" | "command" | "agent" | "image" | "complete" | "event";
   phase?: "progress" | "final";
   images?: ChatImage[];
   text: string;
   id?: string;
   output?: string;
+}
+
+/** Local presentation events live only for this open conversation. Keep
+ * their positions independent of cursor resets and partial transcript reads. */
+export type ChatNotice = { at: number; text: string };
+
+export function withChatNotices(rows: ChatMessage[], notices: readonly ChatNotice[]) {
+  if (!notices.length) return rows;
+  const result = [...rows];
+  for (let i = notices.length - 1; i >= 0; i--) {
+    const { at, text } = notices[i];
+    const index = Math.min(rows.length, at);
+    if ([rows[index], rows[index - 1]].some(row => row?.role === "event" && row.text === text)) continue;
+    result.splice(index, 0, { role: "event", text });
+  }
+  return result;
+}
+
+/** Never send these rows back to the CLI. Keep image byte offsets attached
+ * to the file they came from, even after the active session changes. */
+export function beforeClear(rows: ChatMessage[], sessionId?: string): ChatMessage[] {
+  const prior = rows.slice(-399).map(row => !row.images ? row : {
+    ...row,
+    images: row.images.map(image => image.source && !image.sourceSession
+      ? { ...image, sourceSession: sessionId } : image),
+  });
+  return [...prior, { role: "event", text: "Context cleared" }];
 }
 
 export interface ChatTurn {

@@ -47,12 +47,21 @@ export function liveExchange(cli: TerminalType, lines: string[], expected?: stri
   let plain = false;
   let needsIdlePrompt = false;
   let finished = false;
-  for (const row of rows) {
+  for (const [index, row] of rows.entries()) {
     const input = row.match(prompt);
     if (input) {
       // The final editable line can contain a suggestion. Don't treat it as
       // submitted until a new reply has actually followed it.
       latestInput = input[1];
+      // In a narrow Codex terminal the prompt continues under the chevron.
+      // Keep those contiguous lines so the saved turn matches the live one.
+      if (cli === "codex" && !expected && latestInput && row.startsWith("›")) {
+        for (let i = index + 1; i < rows.length && /^ {2,}\S/.test(lines[i]); i++) {
+          const part = rows[i];
+          if (!part || prompt.test(part) || marker.test(part) || chrome.test(part) || tool.test(part) || busy.test(part)) break;
+          latestInput += " " + part;
+        }
+      }
       if (answer.length) finished = true;
       // Some redraws omit the leading bullet. A full echoed submission
       // from this composer can anchor a plain reply, never a suggestion.

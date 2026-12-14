@@ -1,3 +1,5 @@
+import { changeLive, type ChangeKind } from "../lib/composer-control";
+import type { Screen } from "../hooks/useComposerScreen";
 import { useAppStore } from "../store";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -24,31 +26,53 @@ export interface ComposerTarget {
 
 const effortName = (s: string) => s === "xhigh" ? "Extra high" : s.charAt(0).toUpperCase() + s.slice(1);
 
-export default function ComposerPicker({ terminalId, terminalType: cli, backend, sessionId, context, state, liveModel }: ComposerTarget) {
+interface PickerProps extends ComposerTarget {
+  liveFast?: boolean;
+  read: () => Promise<Screen>;
+  write: (keys: string) => void;
+  blocked: boolean;
+  onBusy: (busy: boolean) => void;
+  onChange: (text: string) => void;
+  onError: (message: string) => void;
+}
+
+const agyEfforts = ["default", "none", "low", "medium", "high", "xhigh", "max"];
+const same = (a?: string, b?: string) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
+type Selection = { model: ComposerModel; choice: ModelChoice; fast: boolean; args: string[]; announce: boolean };
+
+export default function ComposerPicker({ terminalId, terminalType: cli, backend, sessionId, context, state,
+  liveModel, liveFast, read, write, blocked, onBusy, onChange, onError }: PickerProps) {
   const box = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const [filter, setFilter] = useState("");
   const [models, setModels] = useState<ComposerModel[]>(builtinModels[cli] ?? []);
   const [loading, setLoading] = useState(false);
-  const [draft, setDraft] = useState<ComposerModel>();
+  const label = useRef<HTMLButtonElement>(null);
+  const observed = useRef(liveModel);
+  observed.current = liveModel;
+  const changing = useRef(false);
+  const dragging = useRef(false);
+  const keyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const restart = useRef<Selection | null>(null);
+  const [confirmed, setConfirmed] = useState<Selection>();
   const [effort, setEffort] = useState("");
-  const [fast, setFast] = useState(false);
+  const fast = confirmed?.fast ?? liveFast ?? !!state.args?.includes("service_tier=fast");
   const [highlight, setHighlight] = useState(0);
   const Logo = cli === "codex" ? SiOpenai : cli === "claude" ? SiClaude : AntigravityIcon;
-  const active = liveModel?.id || context?.model || state.launchedModel?.id || "";
-  const current = models.find(m => m.id === active || m.name === active) ??
-    models.find(m => cli !== "codex" && active.toLowerCase().includes(m.id));
-  const modelName = current?.name || active.replace(/^gpt-/, "GPT-").replace(/-[a-z]/g, s => s.toUpperCase()) || (cli === "codex" ? "Codex" : cli === "claude" ? "Claude" : "Antigravity CLI");
-  const model = draft ?? current ?? models[0];
-  const options = model?.efforts ?? [];
-  const activeEffort = liveModel?.effort || context?.effort ||
-    (state.launchedModel?.id === active ? state.launchedModel.effort : "");
-  const level = [effort, cli === "agy" && draft ? "default" : activeEffort, model?.defaultEffort, "high"].find(e => e && options.includes(e)) ?? options[0] ?? "";
+  const reported = liveModel?.id || context?.model || state.launchedModel?.id || "";
+  const active = confirmed?.choice.id || reported;
+  const current = models.find(m => same(m.id, active) || same(m.name, active)) ??
+    models.find(m => cli !== "codex" && active.toLowerCase().includes(m.id)) ??
+    confirmed?.model ?? (cli === "agy" && validSlug(active) ? { id: active, name: active, efforts: agyEfforts } : undefined);
+  const modelName = current?.name || active.replace(/^gpt-/, "GPT-").replace(/-[a-z]/g, s => s.toUpperCase()) ||
+    (cli === "codex" ? "Codex" : cli === "claude" ? "Claude" : "Antigravity CLI");
+  const options = current?.efforts ?? [];
+  const activeEffort = confirmed ? confirmed.choice.effort :
+    liveModel?.effort || context?.effort || (same(state.launchedModel?.id, active) ? state.launchedModel?.effort : "");
+  const level = [effort, activeEffort, current?.defaultEffort, "high"].find(e => e && options.includes(e)) ?? options[0] ?? "";
   const shown = models.filter(m => (m.name + " " + m.id).toLowerCase().includes(filter.trim().toLowerCase()));
   const custom = !shown.length && validSlug(filter);
-  const customModel = { id: filter, name: filter, efforts: cli === "agy"
-    ? ["default", "none", "low", "medium", "high", "xhigh", "max"] : [] };
-  const dirty = !!draft || !!effort || fast !== !!state.args?.includes("service_tier=fast");
+  const customModel = { id: filter, name: filter, efforts: cli === "agy" ? agyEfforts : [] };
 
   useEffect(() => {
     if (cli !== "codex" || backend === "ssh" || !open) return;
@@ -70,38 +94,102 @@ export default function ComposerPicker({ terminalId, terminalType: cli, backend,
     return () => window.removeEventListener("pointerdown", dismiss, true);
   }, [open]);
 
-  function select(m: ComposerModel) {
-    setDraft(m);
-    setEffort("");
-    if (!m.fast) setFast(false);
-    setFilter("");
+  useEffect(() => () => clearTimeout(keyTimer.current), [open]);
+
+  function finish(pick: Selection) {
+    setConfirmed(pick);
+    useAppStore.getState().rememberComposerModel(cli, pick.choice);
+    state.setModel({ type: cli, args: pick.args });
+    if (pick.announce) onChange("Model changed to " + pick.model.name);
+    if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      label.current?.animate([{ backgroundColor: "#474747" }, { backgroundColor: "transparent" }],
+        { duration: 250, easing: "ease-out" });
+    }
   }
 
-  async function apply() {
-    if (!model || !state.ready) return;
-    const args = modelArgs(cli, model, cli === "agy" && !effort ? "" : level, fast);
-    if (!args.length) return;
-    setOpen(false);
-    const target = getTerminalActions(terminalId);
-    if (!target || !await confirmAction({
-      title: "Restart this pane with " + model.name + "?",
-      detail: (sessionId ? "MADE will try to resume this conversation." : "No session ID yet. A new conversation will start.") +
-        " Running work will stop." + (fast && model.fast ? " Fast mode may cost more." : ""),
-      confirmLabel: "Restart pane",
-    })) return;
-    if (!box.current?.isConnected || !state.isCurrent() || getTerminalActions(terminalId) !== target) return;
+  // A restart is a request until the replacement PTY actually spawns.
+  useEffect(() => {
+    const pick = restart.current;
+    if (!state.ready) { setConfirmed(undefined); return; }
+    if (!pick || !same(pick.choice.id, state.launchedModel?.id)) return;
+    restart.current = null;
+    finish(pick);
+  }, [state.ready, state.launchedModel]);
+
+  // Once the live status catches up, follow future terminal changes again.
+  useEffect(() => {
+    if (confirmed && same(liveModel?.id, confirmed.choice.id) &&
+        (liveFast == null || liveFast === confirmed.fast) &&
+        (!confirmed.choice.effort || liveModel?.effort === confirmed.choice.effort)) setConfirmed(undefined);
+  }, [confirmed, liveModel?.id, liveModel?.effort, liveFast]);
+
+  async function commit(model: ComposerModel, kind: ChangeKind, selected?: string) {
+    if (changing.current || !state.isCurrent() || blocked || state.isPasting()) return;
+    clearTimeout(keyTimer.current);
+    const nextFast = !!model.fast && (kind === "speed" ? !fast : fast);
+    const nextEffort = selected ?? (model.efforts.includes(activeEffort || "") ? activeEffort :
+      cli === "codex" ? model.defaultEffort : undefined);
+    const args = modelArgs(cli, model, nextEffort || "", nextFast);
     const choice = choiceFromArgs(args);
-    if (choice) useAppStore.getState().rememberComposerModel(cli, choice);
-    state.setModel({ type: cli, args });
-    target.restart();
+    if (!choice) return;
+    const different = !same(model.id, current?.id ?? active);
+    if ((kind === "model" && !different) || (kind === "effort" && selected === activeEffort)) {
+      setOpen(false);
+      return;
+    }
+    const pick = { model, args, choice, fast: nextFast, announce: different };
+    setOpen(false);
+    setEffort("");
+    onError("");
+    const target = getTerminalActions(terminalId);
+    const valid = () => !!box.current?.isConnected && state.isCurrent() && getTerminalActions(terminalId) === target;
+    changing.current = true;
+    onBusy(true);
+    try {
+      const result = await changeLive(cli, {
+        choice, kind, speed: fast === nextFast ? undefined : nextFast ? "fast" : "standard",
+      }, { read, write, observed: () => observed.current,
+        current: () => valid() && !!box.current?.getClientRects().length });
+      if (!valid() || result === "cancelled") return;
+      if (result === "applied") { finish(pick); return; }
+      if (result === "rejected") {
+        onError("The CLI rejected this setting. Check Terminal for details.");
+        return;
+      }
+      if (result === "review") {
+        onError("The CLI hasn’t confirmed this change. Check Terminal before trying again.");
+        return;
+      }
+      if (!target || !await confirmAction({
+        title: "Restart this pane with " + model.name + "?",
+        detail: "Live switching is unavailable right now. " +
+          (sessionId ? "MADE will try to resume this conversation." : "A new conversation will start.") +
+          " Running work will stop." + (nextFast ? " Fast mode may cost more." : ""),
+        confirmLabel: "Restart pane",
+      })) return;
+      if (!valid()) return;
+      restart.current = pick;
+      state.setModel({ type: cli, args });
+      target.restart();
+    } finally {
+      changing.current = false;
+      onBusy(false);
+    }
+  }
+
+  function select(m: ComposerModel) { void commit(m, "model"); }
+
+  function commitEffort(index: number) {
+    clearTimeout(keyTimer.current);
+    if (current && options[index]) void commit(current, "effort", options[index]);
   }
 
   return <div ref={box} className="mc-picker">
-    <button className="mc-model" aria-label="Choose model" aria-expanded={open}
+    <button ref={label} className="mc-model" aria-label="Choose model" aria-expanded={open}
+      disabled={!state.ready || blocked} aria-busy={changing.current}
       data-tooltip={[modelName, effortName(activeEffort || "")].filter(Boolean).join(" · ")}
       onClick={() => {
-      setOpen(!open); setFilter(""); setDraft(undefined); setHighlight(0); setEffort("");
-      setFast(!!state.args?.includes("service_tier=fast"));
+      setOpen(!open); setFilter(""); setHighlight(0); setEffort(""); dragging.current = false;
     }}>
       <Logo size={12}/><strong>{modelName}</strong>
       {activeEffort && <span>{effortName(activeEffort)}</span>}<LuChevronDown size={12}/>
@@ -128,23 +216,42 @@ export default function ComposerPicker({ terminalId, terminalType: cli, backend,
         <div className="mc-models">
           {shown.map((m, i) => <button key={m.id} onPointerMove={() => setHighlight(i)}
             className={highlight === i ? "highlight" : ""} onClick={() => select(m)}>
-            {m.name}{(draft ?? current)?.id === m.id && <LuCheck size={14}/>}
+            {m.name}{current?.id === m.id && <LuCheck size={14}/>}
           </button>)}
           {!shown.length && (custom ? <button onClick={() => select(customModel)}>Use {filter}</button>
             : cli === "agy" ? <p>Run agy models for available IDs or use /model in the terminal.</p>
             : <p>{loading ? "Reading CLI models…" : "Enter an exact model ID to use it."}</p>)}
         </div>
       </div>
-      {(options.length > 0 || model?.fast) && <div className="mc-effort">
+      {(options.length > 0 || current?.fast) && <div className="mc-effort">
         {options.length > 0 && <><strong>{effortName(level)}</strong>
           <div className="mc-rail" style={{ "--level": (100 * options.indexOf(level) / Math.max(1, options.length - 1)) + "%" } as React.CSSProperties}>
             {options.map(o => <i key={o}/>)}
             <input aria-label="Reasoning effort" type="range" min={0} max={options.length - 1}
-              value={options.indexOf(level)} aria-valuetext={level} onChange={e => setEffort(options[Number(e.target.value)])}/>
+              value={options.indexOf(level)} aria-valuetext={level}
+              onPointerDown={e => {
+                dragging.current = true;
+                clearTimeout(keyTimer.current);
+                e.currentTarget.setPointerCapture(e.pointerId);
+              }}
+              onPointerUp={e => {
+                if (!dragging.current) return;
+                dragging.current = false;
+                commitEffort(Number(e.currentTarget.value));
+              }}
+              onPointerCancel={() => { dragging.current = false; setEffort(""); }}
+              onChange={e => {
+                const index = Number(e.currentTarget.value);
+                setEffort(options[index]);
+                if (!dragging.current) {
+                  clearTimeout(keyTimer.current);
+                  keyTimer.current = setTimeout(() => commitEffort(index), 250);
+                }
+              }}/>
           </div></>}
-        {model?.fast && <button aria-pressed={fast} onClick={() => setFast(!fast)}><LuZap size={12}/> Fast</button>}
+        {current?.fast && <button aria-pressed={fast} data-tooltip="Fast mode may cost more"
+          onClick={() => void commit(current, "speed")}><LuZap size={12}/> Fast</button>}
       </div>}
-      {dirty && model && <button className="mc-apply" disabled={!state.ready} onClick={apply}>Apply {model.name}…</button>}
     </div>}
   </div>;
 }

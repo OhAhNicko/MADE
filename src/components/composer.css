@@ -23,6 +23,16 @@
   overflow: hidden;
 }
 .mc-surface > :first-child, .mc-chat { grid-area: 1 / 1; }
+/* History renders in a separate webview. Soften only its owning chat,
+   keeping the pane header, adjacent splits and the popup itself sharp. */
+.ezy-pane-header[data-chat-history] ~ .mc-surface::after {
+  content: ""; position: absolute; inset: 0; z-index: 40; pointer-events: none;
+  background: rgba(0, 0, 0, .28);
+  backdrop-filter: blur(2px);
+}
+@media (prefers-reduced-transparency: reduce) {
+  .ezy-pane-header[data-chat-history] ~ .mc-surface::after { backdrop-filter: none; }
+}
 .mc-dock, .mc-chat {
   font: calc(var(--mc-scale) * 13px)/1.6 var(--ezy-font-ui, system-ui);
   letter-spacing: -.015em;
@@ -188,8 +198,9 @@
 .mc-rail input { appearance: none; cursor: pointer; position: absolute; inset: -4px 0; width: 100%; background: transparent; margin: 0; }
 .mc-rail input::-webkit-slider-thumb { appearance: none; width: 24px; height: 24px; border-radius: 50%; background: #191919; border: 1px solid #707070; }
 .mc-surface .mc-effort button { margin-left: auto; padding: 1px 9px; color: #aaa; border: 1px solid var(--mc-line); }
-.mc-surface .mc-effort button[aria-pressed=true], .mc-surface .mc-model-dialog .mc-apply { background: #363636; color: white; }
-.mc-surface .mc-model-dialog .mc-apply { margin: 0 8px 7px; min-height: 26px; }
+.mc-surface .mc-effort button[aria-pressed=true] { background: #363636; color: white; }
+.mc-model[aria-busy=true] { opacity: .7; }
+.mc-rail input { touch-action: none; }
 .mc-chat { min-width: 0; min-height: 0; position: relative; z-index: 12; display: flex; flex-direction: column; background: var(--mc-canvas); }
 .mc-chat[hidden] { display: none; }
 .mc-history {
@@ -256,6 +267,14 @@
 .mc-answer-heading > svg { color: #84dab0; }
 .mc-answer-heading > div { height: 1px; background: #373737; flex: 1; margin-left: 6px; }
 .mc-surface .mc-answer-heading button { width: 26px; height: 26px; color: #949494; }
+.mc-event {
+  display: flex; align-items: center; gap: 12px; margin: 22px 4%;
+  font-size: calc(12px * var(--mc-scale)); line-height: 1.5;
+  color: #a0a0a0; text-align: center; overflow-wrap: anywhere;
+}
+.mc-event::before, .mc-event::after {
+  content: ""; height: 1px; min-width: 16px; flex: 1; background: #2b2b2b;
+}
 .mc-reply > :first-child { margin-top: 0; }
 .mc-reply > :last-child { margin-bottom: 0; }
 .mc-reply :where(p, ul, ol, blockquote, pre, table) { margin: .65em 0; }
@@ -305,10 +324,61 @@
 .mc-question, .mc-activity {
   align-self: stretch; margin: 0 var(--mc-dock-gutter); min-width: 0; overflow-wrap: anywhere;
 }
-.mc-activity { overflow: auto; flex-shrink: 0; max-height: 28%; }
-.mc-activity[open] { display: flex; flex-direction: column-reverse; }
-.mc-activity pre { font-size: inherit; max-height: 18cqh; }
-.mc-chat .mc-running { color: #ddd; display: flex; align-items: center; gap: 8px; width: fit-content; margin: 12px auto 0; padding: 2px 12px; border-radius: 99px; border: 1px solid #303030; background: #202020; font-size: calc(var(--mc-scale) * 12px); }
+.mc-activity {
+  position: relative; flex: none; display: flex; justify-content: center;
+  margin-top: 8px; z-index: 4; font-size: calc(var(--mc-scale) * 12px);
+}
+.mc-chat .mc-activity .mc-running {
+  gap: 8px; min-height: 26px; padding: 3px 11px 3px 13px;
+  color: #e2e2e2; background: #212121; border: 1px solid #383838;
+  border-radius: 999px; font-weight: 550; line-height: 1.4;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.mc-running svg { color: #a8a8a8; transform: rotate(180deg); }
+.mc-chat .mc-activity .mc-running[aria-expanded=true] {
+  background: #343434; border-color: #727272; box-shadow: inset 0 0 0 1px #505050;
+}
+.mc-running[aria-expanded=true] svg { transform: none; color: #ddd; }
+/* A single moving highlight behind a fixed 3 by 3 mask. */
+.mc-activity-grid {
+  flex: none; width: 12px; height: 12px;
+  background: linear-gradient(90deg, #836832 35%, #f5ce70 50%, #836832 65%) 100% 50% / 300% 100%;
+  mask: radial-gradient(circle, #000 1px, transparent 1.28px) 0 0 / 4px 4px;
+  animation: mc-activity-sweep 1.65s linear infinite;
+}
+@keyframes mc-activity-sweep {
+  0% { background-position: 100% 50%; }
+  85%, 100% { background-position: 0 50%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mc-activity-grid { animation: none; background: #d6ad56; }
+}
+.mc-work-list {
+  position: absolute; bottom: calc(100% + 9px); width: min(580px, 100%);
+  max-height: min(280px, 42cqh); overflow-y: auto; overscroll-behavior: contain;
+  padding: 6px; background: #1f1f1f; border: 1px solid #363636; border-radius: 14px;
+  box-shadow: 0 10px 32px #0005, 0 2px 6px #0003; scrollbar-width: thin;
+}
+.mc-work-list:focus-visible { outline: 1px solid #868686; outline-offset: -2px; }
+.mc-work-list ul { margin: 0; padding: 0; list-style: none; }
+.mc-work-list li {
+  display: grid; grid-template-columns: 11px minmax(0, 1fr) auto; align-items: center;
+  gap: 11px; min-height: 32px; border-radius: 8px; padding: 5px 10px;
+}
+.mc-work-list li:hover { background: #292929; }
+.mc-work-list strong {
+  font-size: calc(13px * var(--mc-scale)); font-weight: 580;
+  color: #e8e8e8; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+}
+.mc-work-indicator {
+  width: 11px; height: 11px; border: 1.5px solid #67552b;
+  border-top-color: #e5ba54; border-left-color: #b39343; border-radius: 50%;
+}
+.mc-work-time { color: #ababab; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.mc-work-preview {
+  margin: 0 10px 5px 32px; color: #b7b7b7; white-space: pre-wrap;
+  max-height: 12cqh; overflow: auto;
+}
 .mc-question { flex-shrink: 0; border: 1px solid #555; background: #202020; border-radius: 14px; overflow: auto; max-height: 80%; }
 .mc-question header, .mc-question footer { display: flex; align-items: center; gap: 10px; padding: 9px 14px; }
 .mc-question header { background: #303030; }
@@ -318,7 +388,6 @@
 .mc-surface .mc-question > .mc-other { color: #aaa; padding: 8px 16px; gap: 14px; justify-content: flex-start; }
 .mc-question small { margin-left: 3px; background: #216548; color: white; border-radius: 8px; padding: 0 6px; }
 .mc-question footer { justify-content: flex-end; padding: 2px 14px 14px; }
-.mc-activity + .mc-question { margin-top: 8px; max-height: 62%; }
 .mc-surface .mc-question footer button { padding: 5px 16px; min-width: 92px; border: 1px solid #383838; }
 @container (max-width: 420px) {
   .mc-picker .mc-model-dialog { right: 0; width: 100%; }

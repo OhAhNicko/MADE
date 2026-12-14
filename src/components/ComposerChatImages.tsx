@@ -129,8 +129,9 @@ export function ChatImageProvider({
   const read = useCallback<Reader>(async image => {
     const path = image.localPath || (image.path && localImagePath(image.path, target.backend, target.projectPath, target.distro));
     if (image.dataUri) return { dataUri: image.dataUri, path };
-    if (image.source && target.sessionId && target.backend !== "ssh") {
-      const uri = await invoke<string>("composer_chat_read", { ...target, image: image.source }).catch(() => null);
+    const sessionId = image.sourceSession ?? target.sessionId;
+    if (image.source && sessionId && target.backend !== "ssh") {
+      const uri = await invoke<string>("composer_chat_read", { ...target, sessionId, image: image.source }).catch(() => null);
       if (typeof uri === "string" && uri.startsWith("data:image/")) return { dataUri: uri };
     }
     if (!path) return null;
