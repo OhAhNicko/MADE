@@ -1,4 +1,6 @@
-import { liveSessionIds, sanitizeSessions } from "../lib/session-ownership";
+import { isSystemTab, restoreLayout, tabsToRestore } from "../lib/restore-sessions";
+import { toWslPath } from "../lib/terminal-config";
+import { detectBackendForPath } from "../lib/platform";
 import { migrateAntigravity } from "../lib/migrate-antigravity";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
@@ -22,14 +24,10 @@ import { createVoiceSlice, type VoiceSlice } from "./voiceSlice";
 import { createNativeRendererSlice, type NativeRendererSlice } from "./nativeRendererSlice";
 import { createModalCoordinationSlice, type ModalCoordinationSlice } from "./modalCoordinationSlice";
 import { createKnowledgeSlice, type KnowledgeSlice } from "./knowledgeSlice";
-import { stripGamePanes } from "../lib/layout-utils";
+import { findAllTerminalLeaves, stripGamePanes } from "../lib/layout-utils";
 import type { Tab } from "../types";
 
 export type AppStore = TabSlice & TerminalSlice & ServerSlice & ThemeSlice & KanbanSlice & LaunchConfigSlice & SnippetSlice & HistorySlice & SidebarSlice & RecentProjectsSlice & GameSlice & SessionSlice & AiTimeSlice & FloatingPanesSlice & LayoutSlice & VoiceSlice & NativeRendererSlice & ModalCoordinationSlice & KnowledgeSlice;
-
-function isSystemTab(tab: Tab): boolean {
-  return !!(tab.isDevServerTab || tab.isServersTab || tab.isKanbanTab || tab.isSettingsTab);
-}
 
 export const useAppStore = create<AppStore>()(
   persist(
@@ -278,20 +276,11 @@ export const useAppStore = create<AppStore>()(
       merge: (persisted, current) => {
         const state = persisted as Partial<AppStore> | undefined;
         if (!state) return current;
+        const legacyBackend = !state.antigravityProbed;
         migrateAntigravity(state);
 
-        // When restoreLastSession is on, keep ALL tabs; otherwise only system + pinned
-        let filteredTabs = state.tabs
-          ? state.restoreLastSession
-            ? state.tabs
-            : state.tabs.filter((tab) => isSystemTab(tab) || tab.isPinned)
-          : current.tabs;
-
-        // Keep old history for manual recovery. Bare ids may be guesses.
-        const restored = new Set<string>();
-        for (const tab of filteredTabs) sanitizeSessions(tab.layout, restored);
-        for (const project of state.recentProjects ?? []) sanitizeSessions(project.lastLayout);
-        for (const config of state.launchConfigs ?? []) sanitizeSessions(config.layout);
+        const restoreLastSession = state.restoreLastSession ?? current.restoreLastSession;
+        let filteredTabs = tabsToRestore(state.tabs ?? current.tabs, restoreLastSession);
 
         // Ensure system tabs always exist (may be missing from old persisted state)
         for (const sysTab of current.tabs.filter(isSystemTab)) {
@@ -343,21 +332,17 @@ export const useAppStore = create<AppStore>()(
           (state as Record<string, unknown>).panePromptHistory = {};
         }
 
-        // One-shot migration: drop ALL "windows"-stamped backends from
-        // recentProjects[].preferredBackend and tabs[].backend left over
-        // from v0.1.33–v0.1.38. Those versions tried to auto-stamp Windows-
-        // filesystem projects to backend "windows", which routed the CLIs
-        // through `.cmd` shims that ConPTY/CreateProcessW can't run
-        // reliably ("[Process exited]"). v0.1.39 reverts to v0.1.34 behavior:
-        // every tab uses the global terminalBackend ("wsl" by default), which
-        // is the path that's been working for users for months.
-        if (state.recentProjects && Array.isArray(state.recentProjects)) {
-          state.recentProjects = state.recentProjects.map((p) => {
-            if (p.preferredBackend !== "windows" || liveSessionIds([{ layout: p.lastLayout }]).size) return p;
-            const { preferredBackend, ...rest } = p;
-            void preferredBackend;
-            return rest;
-          });
+        // Only old envelopes predate the removal of the automatic Windows
+        // backend stamps in v0.1.39. Preserve deliberate choices on restart.
+        if (legacyBackend) {
+          const hasTarget = (layout: Tab["layout"] | undefined) => layout &&
+            findAllTerminalLeaves(layout).some(leaf => leaf.sessionBinding || leaf.sessionPending);
+          for (const project of state.recentProjects ?? []) {
+            if (project.preferredBackend === "windows" && !hasTarget(project.lastLayout)) delete project.preferredBackend;
+          }
+          for (const tab of filteredTabs) {
+            if (tab.backend === "windows" && !hasTarget(tab.layout)) delete tab.backend;
+          }
         }
 
         // Seed serverCommands from the single serverCommand a project was
@@ -421,12 +406,6 @@ export const useAppStore = create<AppStore>()(
             }
           }
         }
-        filteredTabs = filteredTabs.map((t) => {
-          if (t.backend !== "windows" || liveSessionIds([t]).size) return t;
-          const { backend, ...rest } = t;
-          void backend;
-          return rest as typeof t;
-        });
 
         // Migrate legacy RemoteServer fields → single host
         if (state.servers) {
@@ -442,6 +421,27 @@ export const useAppStore = create<AppStore>()(
             return server as unknown as typeof state.servers extends (infer T)[] ? T : never;
           }) as typeof state.servers;
         }
+
+        // Check the decoded launch target before reserving an id. A stale
+        // sibling must never displace a valid pane, including a sleeping one.
+        const env = {
+          terminalBackend: state.terminalBackend ?? current.terminalBackend,
+          servers: state.servers ?? current.servers, wslDistro: state.wslDistro,
+          projectsDir: state.projectsDir, toWslPath,
+        };
+        const taken = new Set<string>();
+        const active = filteredTabs.find(tab => tab.id === activeTabId);
+        if (active) restoreLayout(active.layout, active, env, taken);
+        for (const tab of filteredTabs) {
+          if (tab !== active) restoreLayout(tab.layout, tab, env, taken);
+        }
+        for (const p of state.recentProjects ?? []) {
+          restoreLayout(p.lastLayout, {
+            workingDir: p.path, serverId: p.serverId,
+            backend: p.preferredBackend ?? detectBackendForPath(p.path, env.terminalBackend),
+          }, env);
+        }
+        for (const config of state.launchConfigs ?? []) restoreLayout(config.layout, null, env);
 
         // Default Claude sign-in to the preferred Keychain mode (2026-07). Any
         // stored OAuth token stays in place as the re-selectable fallback.
@@ -511,6 +511,7 @@ export const useAppStore = create<AppStore>()(
           ...current,
           ...state,
           tabs: filteredTabs,
+          restoreLastSession,
           activeTabId,
           activeColorPresetId,
           cliYolo,
@@ -524,7 +525,7 @@ export const useAppStore = create<AppStore>()(
           gameSidebarOpen,
           gameSidebarGame,
           // When session restore is off, reset all panel/sidebar state to defaults
-          ...(!state.restoreLastSession && {
+          ...(!restoreLastSession && {
             devServerPanelOpen: false,
             sidebarOpen: false,
             gameSidebarOpen: false,

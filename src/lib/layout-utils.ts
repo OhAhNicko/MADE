@@ -500,16 +500,17 @@ export function setSessionResumeIdInLayout(
   terminalId: string,
   sessionResumeId: string | undefined,
   sessionBinding?: string,
+  sessionPending?: PaneLeaf["sessionPending"],
 ): PaneLayout {
   if (layout.type === "terminal" && layout.terminalId === terminalId) {
-    return { ...layout, sessionResumeId, sessionBinding };
+    return { ...layout, sessionResumeId, sessionBinding, sessionPending };
   }
   if (layout.type === "split") {
     return {
       ...layout,
       children: [
-        setSessionResumeIdInLayout(layout.children[0], terminalId, sessionResumeId, sessionBinding),
-        setSessionResumeIdInLayout(layout.children[1], terminalId, sessionResumeId, sessionBinding),
+        setSessionResumeIdInLayout(layout.children[0], terminalId, sessionResumeId, sessionBinding, sessionPending),
+        setSessionResumeIdInLayout(layout.children[1], terminalId, sessionResumeId, sessionBinding, sessionPending),
       ] as [PaneLayout, PaneLayout],
     };
   }
@@ -766,6 +767,7 @@ export function cloneLayoutWithFreshIds(
           terminalType: node.terminalType,
           sessionResumeId: resumeId,
           sessionBinding: resumeId ? node.sessionBinding : undefined,
+          sessionPending: opts?.stripResume ? undefined : node.sessionPending,
           cwd: node.cwd,
           // Carry the per-pane renderer choice into the clone, so duplicating a
           // tab reproduces its native/xterm mix.

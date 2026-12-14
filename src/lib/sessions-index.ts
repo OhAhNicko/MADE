@@ -30,6 +30,7 @@ export async function readSessionsIndex(
    */
   terminalType: TerminalType = "claude",
   sessionPrefix?: string,
+  sessionSwitch = false,
 ): Promise<SessionIndexEntry[]> {
   try {
     let raw: string;
@@ -38,19 +39,19 @@ export async function readSessionsIndex(
         const server = useAppStore.getState().servers.find(s => s.id === serverId);
         if (!server?.sshKeyPath || server.authMethod !== "ssh-key") return [];
         raw = await invoke<string>(terminalType === "agy" ? "read_agy_sessions_index_ssh" : "read_codex_sessions_index_ssh", {
-          sessionPrefix,
+          sessionPrefix, sessionSwitch,
           host: server.host, username: server.username, identityFile: server.sshKeyPath,
           remoteProjectPath: projectPath,
         });
         return JSON.parse(raw) as SessionIndexEntry[];
       }
       if (backend === "native") {
-        raw = await invoke<string>("read_cli_sessions_index_native", { terminalType, projectPath, sessionPrefix });
+        raw = await invoke<string>("read_cli_sessions_index_native", { terminalType, projectPath, sessionSwitch, sessionPrefix });
       } else if (backend === "windows") {
-        raw = await invoke<string>("read_cli_sessions_index_windows", { terminalType, projectPath, sessionPrefix });
+        raw = await invoke<string>("read_cli_sessions_index_windows", { terminalType, projectPath, sessionSwitch, sessionPrefix });
       } else {
         const distro = getCachedDistro();
-        raw = await invoke<string>("read_cli_sessions_index", { terminalType, projectPath, sessionPrefix, distro: distro || null });
+        raw = await invoke<string>("read_cli_sessions_index", { terminalType, projectPath, sessionSwitch, sessionPrefix, distro: distro || null });
       }
       if (!raw || raw === "[]") return [];
       return JSON.parse(raw) as SessionIndexEntry[];

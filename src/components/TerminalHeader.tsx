@@ -1,3 +1,5 @@
+import ComposerHistory from "./ComposerHistory";
+import { isAiCli } from "../lib/cli-catalog";
 import { AntigravityIcon } from "./AntigravityIcon";
 import { useId, useState, useEffect, useRef, useMemo, useCallback, type CSSProperties } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -626,6 +628,7 @@ export default function TerminalHeader({
     onClose: () => setShowTypePicker(false),
   });
   const [showSessionPicker, setShowSessionPicker] = useState(false);
+  const historyAnchor = useRef<HTMLElement | null>(null);
   const [showPromptHistory, setShowPromptHistory] = useState(false);
   const [promptEntries, setPromptEntries] = useState<PromptEntry[]>([]);
   const promptHistoryBtnRef = useRef<HTMLButtonElement>(null);
@@ -712,6 +715,16 @@ export default function TerminalHeader({
     }
     return undefined;
   }, [allTabs, terminalId]);
+  useEffect(() => {
+    const show = (event: Event) => {
+      const detail = (event as CustomEvent).detail;
+      if (!composerView || jiraOwner || detail?.terminalId !== terminalId) return;
+      historyAnchor.current = detail.anchor;
+      setShowSessionPicker(v => !v);
+    };
+    window.addEventListener("made:open-session-history", show);
+    return () => window.removeEventListener("made:open-session-history", show);
+  }, [composerView, terminalId, jiraOwner]);
   const jiraTicket = jiraOwner?.ticket;
   const jiraCliGroups = useAppStore((s) => s.jiraCliGroups ?? []);
   const jiraSnapshot = useAppStore((s) =>
@@ -1372,10 +1385,11 @@ export default function TerminalHeader({
               onKeyDown={e => {
                 if (e.key === "Enter" || e.key === " ") {
                   e.preventDefault();
+                  historyAnchor.current = sessionNameRef.current;
                   setShowSessionPicker(v => !v);
                 }
               }}
-              onClick={() => setShowSessionPicker((v) => !v)}
+              onClick={() => { historyAnchor.current = sessionNameRef.current; setShowSessionPicker(v => !v); }}
               onDoubleClick={() => {
                 if (sessionResumeId) {
                   // Capped: the input is 120px wide, and seeding it with a
@@ -1724,7 +1738,16 @@ export default function TerminalHeader({
           but a stale `showSessionPicker` left over from before a pane became a
           Jira pane must not re-open it. */}
       {showSessionPicker && isResumable && !jiraOwner && (
-        <SessionPicker
+        composerView && isAiCli(terminalType) && workingDir ? (
+          <ComposerHistory
+            key={JSON.stringify([terminalId, terminalType, sessionResumeId, workingDir, backend, serverId])}
+            source={{ terminalId, cli: terminalType, cwd: workingDir,
+              backend: serverId ? "ssh" : backend ?? useAppStore.getState().terminalBackend ?? "wsl", serverId }}
+            anchorRef={historyAnchor}
+            onSwitch={id => onSwitchSession?.(id)}
+            onClose={() => setShowSessionPicker(false)}
+          />
+        ) : <SessionPicker
           key={JSON.stringify([terminalId, terminalType, sessionResumeId, workingDir, backend, serverId])}
           terminalId={terminalId}
           sessions={sessions}

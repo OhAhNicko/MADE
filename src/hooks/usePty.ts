@@ -4,7 +4,8 @@ import type { TerminalType } from "../types";
 import { prepareModelLaunch } from "../lib/composer-launch";
 import type { AgyReading } from "../lib/agy-meter";
 import type { ModelChoice } from "../lib/composer-models";
-import { trackNewSession } from "../lib/session-dedup";
+import type { PaneSessionUpdate, PendingSession } from "../types";
+import { recoverSession, sessionInUse, trackNewSession } from "../lib/session-dedup";
 import { sessionStillExists } from "../lib/session-exists";
 import { claudeSessionIdArgs, firstPromptArgs, getTerminalConfig, getPooledInitCommand, isWslTerminal, toWslPath, getSshCommand, safePaneId } from "../lib/terminal-config";
 import { launchPermission, permissionArgs, type PermissionMode } from "../lib/composer-permissions";
@@ -33,14 +34,15 @@ interface UsePtyOptions {
   serverId?: string;
   sessionResumeId?: string;
   /** Claude launch id or a verified title from this PTY generation. */
-  onSessionIdAssigned?: (id: string) => void;
+  onSessionIdAssigned?: PaneSessionUpdate;
+  sessionPending?: PendingSession;
   /** Fired once the PTY process actually exists — the first moment `write()`
    *  can deliver instead of silently dropping (it no-ops while ptyIdRef is
    *  null). Consumers that need to send an initial command (dev-server
    *  auto-start) MUST key on this, not on React mount: on cold boot the spawn
    *  awaits WSL/CLI caches for seconds, so anything mount-timed writes into
    *  the void. */
-  onSpawned?: (permission?: PermissionMode, choice?: ModelChoice) => void;
+  onSpawned?: (permission?: PermissionMode, choice?: ModelChoice, resumed?: boolean) => void;
   injectShellIntegration?: boolean;
   /** When false, PTY spawn is deferred until the terminal has measured
    *  its real dimensions via fitAddon.fit(). This prevents spawning at
@@ -69,6 +71,7 @@ export function usePty({
   onExit,
   serverId,
   sessionResumeId,
+  sessionPending,
   onSessionIdAssigned,
   onSpawned,
   injectShellIntegration = false,
@@ -149,12 +152,27 @@ export function usePty({
       } else if (backend === "windows") {
         await windowsReady;
         if (isStale()) return;
-      } else if (isWslTerminal(terminalType, backend) && sessionResumeIdRef.current) {
+      } else if (isWslTerminal(terminalType, backend) && (sessionResumeIdRef.current || sessionPending)) {
         // For WSL resume spawns, wait for WSL to boot before invoking wsl.exe.
         // Fresh spawns can race ahead and use the pool (or start wsl.exe cold).
         await wslReady;
         if (isStale()) return;
       }
+      // Only resolve proof captured by this exact pane. Do this before
+      // building the command or selecting a pooled fresh shell.
+      if (sessionPending && !sessionResumeIdRef.current) {
+        const recovered = await recoverSession(sessionPending, terminalType, currentWorkingDir, backend, currentServerId);
+        if (isStale() || sessionResumeIdRef.current) return;
+        if (recovered && !sessionInUse(recovered, termId)) {
+          sessionResumeIdRef.current = recovered;
+          onSessionIdAssignedRef.current?.(recovered, sessionPending.switching);
+        } else {
+          onSessionIdAssignedRef.current?.("");
+        }
+      }
+      const probe = terminalType === "codex" && !currentServerId && (backend === "wsl" || backend === "native")
+        ? crypto.randomUUID().replace(/-/g, "") : undefined;
+      let resuming = !!sessionResumeIdRef.current;
       let launchedModel: ModelChoice | undefined;
       let command: string;
       let args: string[];
@@ -191,11 +209,11 @@ export function usePty({
 
       const track = (args: string[], resumeId?: string) => trackNewSession(
         terminalType, currentWorkingDir, backend, currentServerId, args,
-        id => {
-          if (!isStale() && !sessionResumeIdRef.current) onSessionIdAssignedRef.current?.(id);
+        (id, switching, pending) => {
+          if (!isStale()) onSessionIdAssignedRef.current?.(id, switching, pending);
         },
         reading => { if (!isStale()) onAgyReading?.(reading); },
-        resumeId,
+        resumeId ?? assignedId, probe,
       );
       if (currentServerId) {
         const server = useAppStore.getState().servers.find((s) => s.id === currentServerId);
@@ -234,7 +252,6 @@ export function usePty({
         // parked first prompt as the positional LAST argument. Without these
         // a remote ticket pane spawned silently promptless and railless.
         const remoteClaudeArgs = permissionArgs(terminalType, permission);
-        tracker = track(remoteClaudeArgs, sessionResumeIdRef.current);
         if (parkedTicket && terminalType !== "claude") {
           // Ticket model overrides use the CLI’s own model flag.
           if (parkedTicket.model) remoteClaudeArgs.push(terminalType === "agy" ? "--model" : "-m", parkedTicket.model);
@@ -280,6 +297,7 @@ export function usePty({
         if (isStale()) return;
         launchedModel = launch.display;
         remoteClaudeArgs.push(...launch.args);
+        tracker = track(remoteClaudeArgs, sessionResumeIdRef.current);
         const remotePendingPrompt = takePendingPrompt(termId);
         if (remotePendingPrompt) remoteClaudeArgs.push(...firstPromptArgs(terminalType, remotePendingPrompt));
         const ssh = getSshCommand(
@@ -358,6 +376,7 @@ export function usePty({
             console.warn(
               `[SessionResume] ${resumeId.slice(0, 8)} no longer exists — starting a fresh session instead of dropping into the CLI's resume picker`,
             );
+            resuming = false;
             const missingId = resumeId;
             resumeId = undefined;
             sessionResumeIdRef.current = undefined;
@@ -372,7 +391,6 @@ export function usePty({
         // the fact (see claudeSessionIdArgs). No-op for every other pane type
         // and for resumes. A fork pane already fixed its id above — passing it
         // as the "resume" id suppresses minting a second one.
-        tracker = track(extraArgs, resumeId);
         const assigned = claudeSessionIdArgs(
           terminalType,
           resumeId ?? parkedTicket?.fork?.newSessionId,
@@ -394,6 +412,7 @@ export function usePty({
         if (isStale()) return;
         launchedModel = launch.display;
         extraArgs.push(...launch.args);
+        tracker = track(extraArgs, resumeId);
         const pendingPrompt = takePendingPrompt(termId);
         if (pendingPrompt) extraArgs.push(...firstPromptArgs(terminalType, pendingPrompt));
         cwd = currentWorkingDir || undefined;
@@ -444,7 +463,7 @@ export function usePty({
           const psMode = terminalType === "shell"
             ? shellPsModeFor(currentWorkingDir, currentServerId, backend)
             : undefined;
-          const config = getTerminalConfig(terminalType, resumeId, extraArgs, cwdForConfig, undefined, termProgram, termProgramVersion, psMode, termId);
+          const config = getTerminalConfig(terminalType, resumeId, extraArgs, cwdForConfig, undefined, termProgram, termProgramVersion, psMode, termId, probe);
           command = config.command;
 
           args = [...config.args];
@@ -493,7 +512,7 @@ export function usePty({
           // `--session-id <uuid>`, which the pane has ALREADY committed to via
           // onSessionIdAssigned. Rebuilding a yolo-only list here is what made
           // MADE's stored id and Claude's real id diverge.
-          const initCmd = getPooledInitCommand(terminalType, wslCwd, sessionResumeIdRef.current, extraArgs, backend, termId);
+          const initCmd = getPooledInitCommand(terminalType, wslCwd, sessionResumeIdRef.current, extraArgs, backend, termId, probe);
           if (initCmd) {
             console.log(`[PTY] using pool for ${terminalType}`, extraArgs.length ? `extraArgs: ${extraArgs.join(" ")}` : "(no extra args)");
             try {
@@ -530,7 +549,7 @@ export function usePty({
               TERM: "xterm-256color",
               COLORTERM: "truecolor",
               ...(terminalType === "claude" || terminalType === "codex" || terminalType === "agy"
-                ? { MADE_PANE_ID: safePaneId(termId) }
+                ? { MADE_PANE_ID: safePaneId(termId), ...(probe && { MADE_SESSION_PROBE: probe }) }
                 : {}),
             },
             onData: onDataChan,
@@ -554,7 +573,7 @@ export function usePty({
           invoke("pty_resize", { ptyId: id, cols: pc, rows: pr });
         }
 
-        onSpawnedRef.current?.(permission, launchedModel);
+        onSpawnedRef.current?.(permission, launchedModel, resuming);
 
         if (currentInjectShellIntegration) {
           setTimeout(() => {
@@ -567,6 +586,7 @@ export function usePty({
           }, 300);
         }
       } catch (e) {
+        tracker?.stop();
         console.error("Failed to spawn PTY:", e);
         if (!isStale()) {
           onExitRef.current(1);

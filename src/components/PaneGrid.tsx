@@ -1,4 +1,5 @@
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useRef } from "react";
+import { createPortal } from "react-dom";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -236,6 +237,15 @@ export default function PaneGrid({
     return () => window.removeEventListener("made:close-codereview", handler);
   }, [layout, onLayoutChange, tabId, redistributeOnClose]);
 
+  // A new leaf has no event listener until it mounts. Deliver the first
+  // request after the layout commit, without persisting a cursor in the layout.
+  const pendingOpen = useRef<CustomEvent | null>(null);
+  useEffect(() => {
+    const event = pendingOpen.current;
+    pendingOpen.current = null;
+    if (event) window.dispatchEvent(event);
+  }, [layout]);
+
   // Listen for file-open events (sidebar click, terminal Ctrl+Click, code
   // review, markdown link) and route them to the tabbed file viewer.
   //
@@ -333,6 +343,11 @@ export default function PaneGrid({
         files: [filePath],
         activeFile: filePath,
       };
+      if (detail.lineNumber != null || detail.markdownPreview) {
+        pendingOpen.current = new CustomEvent("made:fileviewer-add", {
+          detail: { ...detail, viewerId: viewerPane.id, toggle: false },
+        });
+      }
       const newLayout: PaneLayout = {
         type: "split",
         id: generatePaneId(),
@@ -389,11 +404,11 @@ export default function PaneGrid({
   useEffect(() => {
     const handler = (e: Event) => {
       const detail = (e as CustomEvent).detail;
-      if (!detail?.filePath || !detail?.serverId) return;
+      if (!detail?.filePath || !detail?.serverId || useAppStore.getState().activeTabId !== tabId) return;
       const filePath: string = detail.filePath;
       const serverId: string = detail.serverId;
 
-      // If an editor for this exact remote file is already open, just focus-ish (no-op for now).
+      // Reuse the live remote buffer, including any unsaved edits.
       const findEditor = (node: PaneLayout): string | null => {
         if (node.type === "editor" && node.filePath === filePath && node.serverId === serverId) return node.id;
         if (node.type === "split") {
@@ -401,11 +416,18 @@ export default function PaneGrid({
         }
         return null;
       };
-      if (findEditor(layout)) return;
+      const existingId = findEditor(layout);
+      const viewerId = existingId ?? generatePaneId();
+      if (detail.lineNumber != null) {
+        const event = new CustomEvent("made:editor-navigate", { detail: { ...detail, viewerId } });
+        if (existingId) window.dispatchEvent(event);
+        else pendingOpen.current = event;
+      }
+      if (existingId) return;
 
       const editorPane = {
         type: "editor" as const,
-        id: generatePaneId(),
+        id: viewerId,
         filePath,
         serverId,
       };
@@ -420,8 +442,19 @@ export default function PaneGrid({
     };
     window.addEventListener("made:open-remote-editor", handler);
     return () => window.removeEventListener("made:open-remote-editor", handler);
-  }, [layout, onLayoutChange]);
+  }, [layout, onLayoutChange, tabId]);
 
+  // A file or preview link can wrap the entire grid in a new split. Keep
+  // mounted editors in stable slots across that change so their live
+  // CodeMirror documents, selections and undo histories survive.
+  const editorHosts = useRef(new Map<string, HTMLDivElement>());
+  const editors: React.ReactPortal[] = [];
+  const mountedEditors = new Set<string>();
+  useEffect(() => {
+    for (const id of editorHosts.current.keys()) {
+      if (!mountedEditors.has(id)) editorHosts.current.delete(id);
+    }
+  });
   const renderPane = (node: PaneLayout): React.ReactNode => {
     // Skip leaves that are currently expanded/floating/closing — siblings reflow.
     const resolved = resolveNodeForRender(node, paneModes, closingPanes);
@@ -444,17 +477,26 @@ export default function PaneGrid({
       return <BrowserSlotHost key={node.id} paneId={node.id} />;
     }
 
-    if (node.type === "editor") {
+    if (node.type === "editor" || node.type === "fileviewer") {
+      const id = node.id;
+      let slot = editorHosts.current.get(id);
+      if (!slot) {
+        slot = document.createElement("div");
+        slot.className = "h-full w-full";
+        editorHosts.current.set(id, slot);
+      }
+      mountedEditors.add(id);
+      const editor = node.type === "editor" ? (
+        <EditorPane paneId={id} filePath={node.filePath} language={node.language}
+          serverId={node.serverId} onClose={() => handleClose(id)}/>
+      ) : (
+        <FileViewerPane paneId={id} initialFiles={node.files} initialActive={node.activeFile}
+          onClose={() => handleClose(id)}/>
+      );
+      editors.push(createPortal(editor, slot, id));
       return (
-        <div key={node.id} data-pane-id={node.id} className="h-full w-full">
-          <EditorPane
-            paneId={node.id}
-            filePath={node.filePath}
-            language={node.language}
-            serverId={node.serverId}
-            onClose={() => handleClose(node.id)}
-          />
-        </div>
+        <div key={id} data-pane-id={id} className="h-full w-full"
+          ref={host => { if (host && slot.parentElement !== host) host.appendChild(slot); }}/>
       );
     }
 
@@ -475,19 +517,6 @@ export default function PaneGrid({
       return (
         <div key={node.id} data-pane-id={node.id} className="h-full w-full">
           <CodeReviewPane paneId={node.id} onClose={() => handleClose(node.id)} />
-        </div>
-      );
-    }
-
-    if (node.type === "fileviewer") {
-      return (
-        <div key={node.id} data-pane-id={node.id} className="h-full w-full">
-          <FileViewerPane
-            paneId={node.id}
-            initialFiles={node.files}
-            initialActive={node.activeFile}
-            onClose={() => handleClose(node.id)}
-          />
         </div>
       );
     }
@@ -532,6 +561,7 @@ export default function PaneGrid({
   return (
     <div data-grid-root className="h-full w-full" style={{ backgroundColor: "var(--ezy-bg)" }}>
       {renderPane(layout)}
+      {editors}
     </div>
   );
 }

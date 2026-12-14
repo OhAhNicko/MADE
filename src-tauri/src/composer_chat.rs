@@ -5,8 +5,10 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
+
+mod history;
+pub(crate) use history::{claude_project_dir, session_root};
 
 // Image-bearing JSONL records can exceed the old 4 MiB transcript tail.
 const TAIL: u64 = 24 * 1024 * 1024;
@@ -19,115 +21,6 @@ fn valid_id(id: &str) -> bool {
             8 | 13 | 18 | 23 => b == b'-',
             _ => b.is_ascii_hexdigit(),
         })
-}
-
-fn rollout(root: &Path, id: &str) -> Option<PathBuf> {
-    let dir = root.join("sessions");
-    let suffix = format!("-{id}.jsonl");
-    let matches = |p: &Path| {
-        p.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|s| s.starts_with("rollout-") && s.ends_with(&suffix))
-    };
-    // A v7 id contains its creation time. Rollout directories use the
-    // machine's local date, which can differ from UTC by a day.
-    if id.as_bytes()[14] == b'7' {
-        let ms = u64::from_str_radix(&id[..13].replace('-', ""), 16).ok()?;
-        for t in [ms, ms.saturating_sub(86400000), ms + 86400000] {
-            let date = super::iso8601_utc(t);
-            let folder = dir.join(date[..10].replace('-', "/"));
-            if let Ok(entries) = std::fs::read_dir(folder) {
-                if let Some(hit) = entries.flatten().map(|e| e.path()).find(|p| matches(p)) {
-                    return Some(hit);
-                }
-            }
-        }
-    }
-    let mut files = Vec::new();
-    super::walk_jsonl(&dir, &mut files);
-    files.into_iter().map(|(p, _)| p).find(|p| matches(p))
-}
-
-fn locate(
-    cli: &str,
-    backend: &str,
-    project: &str,
-    id: &str,
-    distro: Option<&str>,
-) -> Option<PathBuf> {
-    // Metadata-only cache. A newly minted id may not have a file yet.
-    type Cache = HashMap<String, (Instant, Option<PathBuf>)>;
-    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = format!("{backend}:{cli}:{distro:?}:{project}:{id}");
-    let hit = cache.lock().ok().and_then(|map| map.get(&key).cloned());
-    if let Some((at, path)) = hit {
-        if at.elapsed() < Duration::from_secs(if path.is_some() { 60 } else { 3 }) {
-            return path;
-        }
-    }
-    let resolve = || -> Option<PathBuf> {
-        if backend == "wsl" && cli == "claude" {
-            return super::resolve_wsl_session_jsonl(&project.replace('\\', "/"), id, distro);
-        }
-        let home = match backend {
-            "wsl" => super::resolve_wsl_home_for(
-                if cli == "codex" {
-                    super::JiraCli::Codex
-                } else {
-                    super::JiraCli::Agy
-                },
-                distro,
-            )?,
-            "windows" => PathBuf::from(std::env::var_os("USERPROFILE")?),
-            "native" => PathBuf::from(std::env::var_os("HOME")?),
-            _ => return None,
-        };
-        match cli {
-            "codex" => {
-                let root = std::env::var_os("CODEX_HOME")
-                    .map(PathBuf::from)
-                    .filter(|p| backend != "wsl" && p.is_absolute())
-                    .unwrap_or_else(|| home.join(".codex"));
-                rollout(&root, id)
-            }
-            "agy" => {
-                let logs = home
-                    .join(".gemini/antigravity-cli/brain")
-                    .join(id)
-                    .join(".system_generated/logs");
-                // The smaller log can truncate long requests and replies.
-                ["transcript_full.jsonl", "transcript.jsonl"]
-                    .into_iter()
-                    .map(|name| logs.join(name))
-                    .find(|path| path.is_file())
-            }
-            "claude" => {
-                let name = format!("{id}.jsonl");
-                let normalized = project.replace('\\', "/");
-                let encoded = normalized.replace(['/', ':'], "-");
-                let exact = home.join(".claude/projects").join(encoded).join(&name);
-                if exact.is_file() {
-                    return Some(exact);
-                }
-                let folder = super::find_claude_project_dir(
-                    home.to_str()?,
-                    &normalized.replace('/', "\\"),
-                    ':',
-                )?;
-                Some(folder.join(name)).filter(|p| p.is_file())
-            }
-            _ => None,
-        }
-    };
-    let path = resolve();
-    if let Ok(mut map) = cache.lock() {
-        if map.len() >= 128 {
-            map.clear();
-        }
-        map.insert(key, (Instant::now(), path.clone()));
-    }
-    path
 }
 
 fn limited(s: &str, max: usize) -> String {
@@ -186,6 +79,16 @@ fn message(out: &mut Vec<Value>, role: &str, body: &Value) {
     }
     if !text.trim().is_empty() && !text.starts_with("<system-reminder>") {
         out.push(json!({"role": role, "text": text}));
+    }
+}
+
+// Preserve missing phase information for legacy logs. A boundary can arrive
+// in a later poll, so the renderer resolves those rows after merging batches.
+fn assistant_message(out: &mut Vec<Value>, body: &Value, phase: Option<&str>) {
+    let at = out.len();
+    message(out, "assistant", body);
+    if let (Some(row), Some(phase)) = (out.get_mut(at), phase) {
+        row["phase"] = json!(phase);
     }
 }
 
@@ -387,6 +290,10 @@ fn codex(out: &mut Vec<Value>, row: &Value) {
             );
             user_message(out, &p["message"], images);
         }
+        (Some("event_msg"), Some("task_complete" | "turn_complete")) => {
+            // last_agent_message repeats the answer. Only expose the boundary.
+            out.push(json!({"role":"complete","text":""}));
+        }
         (Some("event_msg"), Some("item_completed")) => {
             let item = &p["item"];
             match item["type"].as_str() {
@@ -417,7 +324,12 @@ fn codex(out: &mut Vec<Value>, row: &Value) {
         (Some("response_item"), Some("message"))
             if p["role"] == "assistant" && p["phase"] != "analysis" =>
         {
-            message(out, "assistant", &p["content"]);
+            let phase = match p["phase"].as_str() {
+                Some("final_answer") => Some("final"),
+                Some("commentary" | "partial_answer") => Some("progress"),
+                _ => None,
+            };
+            assistant_message(out, &p["content"], phase);
             image_activity(out, &p["id"], true, part_images(&p["content"]));
         }
         (Some("response_item"), Some("function_call" | "custom_tool_call")) => {
@@ -442,17 +354,37 @@ fn claude(out: &mut Vec<Value>, row: &Value) {
     if row["isMeta"] == true || row["isSidechain"] == true || row["isCompactSummary"] == true {
         return;
     }
+    if (row["type"] == "system" && row["subtype"] == "turn_duration")
+        || (row["type"] == "result" && row["subtype"] == "success" && row["is_error"] != true)
+    {
+        out.push(json!({"role":"complete","text":""}));
+        return;
+    }
     let Some(role @ ("user" | "assistant")) = row["type"].as_str() else {
         return;
     };
     let body = &row["message"]["content"];
+    let has_tool = body.as_array().is_some_and(|parts| {
+        parts.iter().any(|part| matches!(
+            part["type"].as_str(),
+            Some("tool_use" | "server_tool_use" | "tool_result")
+        ))
+    });
+    let phase = match row["message"]["stop_reason"].as_str() {
+        _ if has_tool => Some("progress"),
+        Some("end_turn") => Some("final"),
+        Some("tool_use" | "pause_turn" | "max_tokens" | "model_context_window_exceeded") => Some("progress"),
+        _ => None,
+    };
     if role == "user" {
         user_message(out, body, part_images(body));
     }
     if let Some(parts) = body.as_array() {
         for p in parts {
             match p["type"].as_str() {
-                Some("text") if role == "assistant" => message(out, role, &p["text"]),
+                Some("text") if role == "assistant" && p["thought"] != true => {
+                    assistant_message(out, &p["text"], phase)
+                }
                 Some("image") if role == "assistant" => {
                     image_activity(out, &Value::Null, true, part_images(p))
                 }
@@ -462,7 +394,7 @@ fn claude(out: &mut Vec<Value>, row: &Value) {
             }
         }
     } else if role == "assistant" {
-        message(out, role, body);
+        assistant_message(out, body, phase);
     }
 }
 
@@ -490,7 +422,14 @@ fn agy(out: &mut Vec<Value>, row: &Value) {
         }
         (Some("PLANNER_RESPONSE"), Some("MODEL")) => {
             if row["content"].is_string() {
-                message(out, "assistant", &row["content"]);
+                // DONE also applies to intermediate steps that start tools.
+                let phase = match &row["tool_calls"] {
+                    Value::Null => Some("final"),
+                    Value::Array(tools) if tools.is_empty() => Some("final"),
+                    Value::Array(_) => Some("progress"),
+                    _ => None,
+                };
+                assistant_message(out, &row["content"], phase);
             }
             for tool in row["tool_calls"].as_array().into_iter().flatten() {
                 // Short transcripts JSON-encode each argument separately.
@@ -531,10 +470,14 @@ fn parse_record(cli: &str, bytes: &[u8], out: &mut Vec<Value>) {
     let Ok(row) = serde_json::from_slice::<Value>(bytes) else {
         return;
     };
+    parse_public(cli, &row, out);
+}
+
+fn parse_public(cli: &str, row: &Value, out: &mut Vec<Value>) {
     match cli {
-        "codex" => codex(out, &row),
-        "claude" => claude(out, &row),
-        "agy" => agy(out, &row),
+        "codex" => codex(out, row),
+        "claude" => claude(out, row),
+        "agy" => agy(out, row),
         _ => {}
     }
 }
@@ -662,20 +605,60 @@ fn read_chat(cli: &str, path: &Path, previous: &str) -> Result<Value, String> {
     } else {
         offset
     };
-    file.seek(SeekFrom::Start(start))
-        .map_err(|e| e.to_string())?;
+    // A tail can start exactly on a record boundary. Drop a partial
+    // record only when the byte before the window is not a newline.
+    let mut partial = false;
+    if reset && start > 0 {
+        let mut previous_byte = [0];
+        file.seek(SeekFrom::Start(start - 1)).map_err(|e| e.to_string())?;
+        file.read_exact(&mut previous_byte).map_err(|e| e.to_string())?;
+        partial = previous_byte[0] != b'\n';
+    } else {
+        file.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
+    }
     let mut bytes = Vec::new();
     file.take(size - start)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    let committed = start + lines(cli, &bytes, start, reset && start > 0, &mut rows);
+    let committed = start + lines(cli, &bytes, start, partial, &mut rows);
     let truncated = rows.len() > KEEP || (reset && size > TAIL);
     if rows.len() > KEEP {
         rows.drain(..rows.len() - KEEP);
     }
-    Ok(
-        json!({"cursor":format!("{committed}{suffix}"),"reset":reset,"truncated":truncated,"messages":rows}),
-    )
+    if reset && truncated && !rows.iter().any(|r| matches!(r["role"].as_str(), Some("assistant" | "user"))) {
+        let mut previous = history::older_turns(cli, path, size).map_err(|e| e.to_string())?;
+        rows.truncate(KEEP.saturating_sub(previous.len()));
+        previous.extend(rows);
+        rows = previous;
+    }
+    let status = if reset && rows.iter().all(|row| row["role"] == "complete") {
+        "empty"
+    } else {
+        "available"
+    };
+    Ok(json!({"cursor":format!("{committed}{suffix}"),"status":status,
+        "reset":reset,"truncated":truncated,"messages":rows}))
+}
+
+/// Requested ids come from the scoped session list. A batch never launches
+/// the CLI, changes the live pane or scans other projects' conversations.
+#[tauri::command]
+pub async fn composer_session_summaries(
+    cli: String,
+    backend: String,
+    project_path: String,
+    distro: Option<String>,
+    session_ids: Vec<String>,
+) -> Result<Vec<Value>, String> {
+    if !history::valid_target(&cli, &backend, &project_path, distro.as_deref())
+        || session_ids.len() > 24 || session_ids.iter().any(|id| !valid_id(id))
+    {
+        return Err("Invalid chat summary request".into());
+    }
+    if session_ids.is_empty() { return Ok(Vec::new()); }
+    tauri::async_runtime::spawn_blocking(move || {
+        history::summaries(&cli, &backend, &project_path, distro.as_deref(), &session_ids)
+    }).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -689,27 +672,13 @@ pub async fn composer_chat_read(
     image: Option<[u64; 3]>,
     all_images: Option<bool>,
 ) -> Result<Value, String> {
-    if !valid_id(&session_id)
-        || !matches!(cli.as_str(), "claude" | "codex" | "agy")
-        || !matches!(backend.as_str(), "wsl" | "windows" | "native")
-        || distro
-            .as_deref()
-            .is_some_and(|d| d.contains(['/', '\\', ':']) || d == "..")
-        || matches!(project_path.as_str(), "." | "..")
-        || project_path.contains('\0')
-        || project_path.len() > 32768
-    {
+    if !valid_id(&session_id) || !history::valid_target(&cli, &backend, &project_path, distro.as_deref()) {
         return Err("Invalid chat session".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let Some(path) = locate(
-            &cli,
-            &backend,
-            &project_path,
-            &session_id,
-            distro.as_deref(),
-        ) else {
-            return Ok(json!({"cursor":cursor,"reset":false,"messages":[]}));
+        let root = session_root(&cli, &backend, distro.as_deref()).ok_or("Missing CLI profile")?;
+        let Some(path) = history::locate(&cli, &root, &project_path, &session_id) else {
+            return Ok(json!({"status":"missing","cursor":null,"reset":false,"messages":[]}));
         };
         if let Some(reference) = image {
             return read_image(&cli, &path, reference);
@@ -813,16 +782,7 @@ pub async fn composer_codex_models(
     distro: Option<String>,
 ) -> Result<Vec<Value>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let home = match backend.as_str() {
-            "wsl" if !distro.as_deref().is_some_and(|d| d.contains(['/', '\\', ':']) || d == "..") =>
-                super::resolve_wsl_home_for(super::JiraCli::Codex, distro.as_deref()),
-            "windows" => std::env::var_os("USERPROFILE").map(PathBuf::from),
-            "native" => std::env::var_os("HOME").map(PathBuf::from),
-            _ => None,
-        }.ok_or("Missing CLI home")?;
-        let root = std::env::var_os("CODEX_HOME").map(PathBuf::from)
-            .filter(|p| backend != "wsl" && p.is_absolute())
-            .unwrap_or_else(|| home.join(".codex"));
+        let root = session_root("codex", &backend, distro.as_deref()).ok_or("Missing CLI profile")?;
         let file = File::open(root.join("models_cache.json")).map_err(|e| e.to_string())?;
         let data: Value = serde_json::from_reader(std::io::BufReader::new(file.take(16*1024*1024)))
             .map_err(|e| e.to_string())?;
@@ -887,6 +847,64 @@ secret = "private"
             &data[next as usize..],
             "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"half"
         );
+    }
+
+    #[test]
+    fn codex_distinguishes_progress_and_final_without_repeating_completion_text() {
+        let mut out = vec![];
+        for phase in ["commentary", "partial_answer", "final_answer", "analysis"] {
+            codex(&mut out, &json!({"type":"response_item","payload":{
+                "type":"message","role":"assistant","phase":phase,"content":"same"
+            }}));
+        }
+        assert_eq!(out, vec![
+            json!({"role":"assistant","text":"same","phase":"progress"}),
+            json!({"role":"assistant","text":"same","phase":"progress"}),
+            json!({"role":"assistant","text":"same","phase":"final"}),
+        ]);
+        for kind in ["task_complete", "turn_complete"] {
+            let mut next = vec![];
+            codex(&mut next, &json!({"type":"event_msg","payload":{
+                "type":kind,"last_agent_message":"duplicate"
+            }}));
+            assert_eq!(next, vec![json!({"role":"complete","text":""})]);
+        }
+    }
+
+    #[test]
+    fn claude_retains_explicit_phase_and_does_not_promote_tool_text() {
+        let mut out = vec![];
+        claude(&mut out, &json!({"type":"assistant","message":{"stop_reason":"tool_use",
+            "content":[{"type":"text","text":"Checking"}]}}));
+        claude(&mut out, &json!({"type":"assistant","message":{"content":[
+            {"type":"text","text":"Running"},
+            {"type":"tool_use","id":"cmd","name":"Bash","input":{"command":"ls"}}
+        ]}}));
+        claude(&mut out, &json!({"type":"assistant","message":{"stop_reason":"end_turn",
+            "content":[{"type":"thinking","thinking":"hidden"},{"type":"text","text":"Answer"}]}}));
+        claude(&mut out, &json!({"type":"system","subtype":"turn_duration"}));
+        claude(&mut out, &json!({"type":"result","subtype":"error_during_execution"}));
+        assert_eq!(out, vec![
+            json!({"role":"assistant","text":"Checking","phase":"progress"}),
+            json!({"role":"assistant","text":"Running","phase":"progress"}),
+            json!({"role":"command","id":"cmd","text":"ls"}),
+            json!({"role":"assistant","text":"Answer","phase":"final"}),
+            json!({"role":"complete","text":""}),
+        ]);
+    }
+
+    #[test]
+    fn agy_finished_tool_steps_are_progress() {
+        let mut out = vec![];
+        agy(&mut out, &json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+            "content":"Checking","tool_calls":[{"id":"a","name":"search"}]}));
+        agy(&mut out, &json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+            "content":"Answer","tool_calls":[]}));
+        assert_eq!(out, vec![
+            json!({"role":"assistant","text":"Checking","phase":"progress"}),
+            json!({"role":"command","id":"a","text":"search"}),
+            json!({"role":"assistant","text":"Answer","phase":"final"}),
+        ]);
     }
 
     #[test]
@@ -1007,7 +1025,7 @@ secret = "private"
                 json!({"role":"user","text":"Check the build"}),
                 json!({"role":"command","id":null,"text":"npm run build"}),
                 json!({"role":"image","id":null,"text":"Viewed image","images":[{"path":"/tmp/shot.png"}]}),
-                json!({"role":"assistant","text":"Passed"}),
+                json!({"role":"assistant","text":"Passed","phase":"final"}),
             ]
         );
     }

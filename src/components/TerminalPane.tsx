@@ -1,3 +1,4 @@
+import type { PaneSessionUpdate, PendingSession } from "../types";
 // Selector between xterm.js and native (wgpu) renderers.
 //
 // Precedence, highest first:
@@ -56,7 +57,9 @@ interface TerminalPaneProps {
   onToggleCollapse?: () => void;
   serverId?: string;
   sessionResumeId?: string;
-  onSessionResumeId?: (id: string) => void;
+  onSessionResumeId?: PaneSessionUpdate;
+  sessionPending?: PendingSession;
+  ticketPane?: boolean;
   onSwitchSession?: (newSessionId: string | undefined) => void;
   backend?: TerminalBackend;
   /** This pane's persisted renderer choice (from its layout leaf). */

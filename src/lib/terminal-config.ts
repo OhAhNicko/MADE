@@ -360,7 +360,8 @@ export function claudeSessionIdArgs(
   return { args: ["--session-id", sessionId], sessionId };
 }
 
-export function getTerminalConfig(type: TerminalType, sessionResumeId?: string, extraArgs?: string[], wslCwd?: string, backend?: TerminalBackend, termProgram = "", termProgramVersion = "", psMode?: "wsl" | "windows", paneId?: string): TerminalConfig {
+export function getTerminalConfig(type: TerminalType, sessionResumeId?: string, extraArgs?: string[], wslCwd?: string, backend?: TerminalBackend, termProgram = "", termProgramVersion = "", psMode?: "wsl" | "windows", paneId?: string, probe?: string): TerminalConfig {
+  const identity = type === "codex" && probe && /^[a-f0-9]{32}$/.test(probe) ? "MADE_SESSION_PROBE=" + probe : "";
   // Advertised terminal identity (see termProgramEnvPairs). Only the AI CLIs
   // consult it; shell/devserver panes are left exactly as they were.
   const idEnv = type === "shell" || type === "devserver" ? [] : termProgramEnvPairs(termProgram, termProgramVersion);
@@ -462,6 +463,7 @@ export function getTerminalConfig(type: TerminalType, sessionResumeId?: string, 
       // Pane tagging (hibernation idle gate): /usr/bin/env plants it in the
       // Linux process env, so every descendant — claude, its subagents, their
       // tools — inherits it and the /proc sweep can attribute their CPU.
+      ...(identity ? [identity] : []),
       ...(paneId ? [`MADE_PANE_ID=${safePaneId(paneId)}`] : []),
       ...idEnv,
     ];
@@ -491,11 +493,11 @@ export function getTerminalConfig(type: TerminalType, sessionResumeId?: string, 
     // The WSLENV export is a SEPARATE statement after the joint export, so the
     // `${WSLENV:+…}` expansion reads the value the login shell actually has.
     const paneExport = paneId
-      ? ` MADE_PANE_ID=${safePaneId(paneId)}; ${WSLENV_PANE_EXPORT}`
+      ? ` ${identity} MADE_PANE_ID=${safePaneId(paneId)}; ${WSLENV_PANE_EXPORT}`
       : "";
     return {
       ...base,
-      args: [...distroArgs, "--", "bash", "-lic", `export TERM=xterm-256color COLORTERM=truecolor${paneExport}; ${idExport}${pathExport}${cdPart}exec ${fullCmd}`],
+      args: [...distroArgs, "--exec", "bash", "-lic", `export TERM=xterm-256color COLORTERM=truecolor${paneExport}; ${idExport}${pathExport}${cdPart}exec ${fullCmd}`],
     };
   }
 
@@ -527,7 +529,7 @@ export function toWslPath(winPath: string): string {
   // Standard drive path: C:\foo\bar → /mnt/c/foo/bar
   return winPath
     .replace(
-      /^([A-Za-z]):\\/,
+      /^([A-Za-z]):[\\/]/,
       (_m, drive: string) => `/mnt/${drive.toLowerCase()}/`
     )
     .replace(/\\/g, "/");
@@ -538,7 +540,7 @@ export function toWslPath(winPath: string): string {
  * Returns null if we don't have the absolute CLI path cached
  * (pooled bash has --norc --noprofile, so it can't resolve CLI names).
  */
-export function getPooledInitCommand(type: TerminalType, wslCwd?: string, sessionResumeId?: string, extraArgs?: string[], backend?: TerminalBackend, paneId?: string): string | null {
+export function getPooledInitCommand(type: TerminalType, wslCwd?: string, sessionResumeId?: string, extraArgs?: string[], backend?: TerminalBackend, paneId?: string, probe?: string): string | null {
   if (type === "shell") return null;
   if (backend === "windows") return null; // No WSL pool in Windows mode
   if (backend === "native") return null;  // No WSL pool on macOS/Linux
@@ -569,6 +571,7 @@ export function getPooledInitCommand(type: TerminalType, wslCwd?: string, sessio
   // or missing cache over it would only hurt.
   if (!loginFallback) parts.push(`export PATH=${sh(cachedPath!)}`);
   parts.push("export TERM=xterm-256color COLORTERM=truecolor");
+  if (type === "codex" && probe && /^[a-f0-9]{32}$/.test(probe)) parts.push("export MADE_SESSION_PROBE=" + probe);
   // Pane tagging must ride the pooled path too — it is the COMMON path for
   // fresh AI panes, and the `--session-id` regression proved that a spawn
   // detail present only on the non-pooled path silently vanishes for most

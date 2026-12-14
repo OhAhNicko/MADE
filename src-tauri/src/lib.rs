@@ -2,6 +2,7 @@ mod agy_sessions;
 mod browser_view;
 mod cli_install;
 mod composer_chat;
+mod pane_identity;
 mod debug_log;
 mod jira_poll;
 mod knowledge;
@@ -111,13 +112,16 @@ mod win32_border {
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
     const DWMWCP_DONOTROUND: u32 = 1;
-    const DWMWCP_ROUND: u32 = 2;
+    // The full Windows 11 arc blends a bright pixel into WebView2 at
+    // (4,1) and (1,4) in each corner. The small native arc stays smooth
+    // and avoids this fringe without a region or a transparent main HWND.
+    const DWMWCP_ROUNDSMALL: u32 = 3;
     const DWMWA_BORDER_COLOR: u32 = 34;
     const DWMWA_CAPTION_COLOR: u32 = 35;
     /// Special COLORREF telling DWM to draw NO window border at all (not just a
     /// matching color). This suppresses the Windows 11 accent border line on all
     /// four sides (border #1). The window is opaque and borderless with rounded
-    /// corners (DWMWCP_ROUND) but has NO drop shadow: no WS_THICKFRAME is added
+    /// corners (DWMWCP_ROUNDSMALL) but has NO drop shadow: no WS_THICKFRAME is added
     /// and `shadow: false` in tauri.conf.json, so DWM composites no native shadow
     /// frame — which is what produced the intermittent 1px top line on resize
     /// (border #2). We use the top-line diagnosis from
@@ -164,8 +168,49 @@ mod win32_border {
     const SWP_ASYNCWINDOWPOS: u32 = 0x4000;
     const MONITOR_DEFAULTTONEAREST: u32 = 2;
     const SUBCLASS_ID: usize = 1;
+    const WM_STYLECHANGING: u32 = 0x007C;
+    const GWL_EXSTYLE: i32 = -20;
     const GWL_STYLE: i32 = -16;
     const WS_VISIBLE: isize = 0x1000_0000;
+
+    #[repr(C)]
+    struct StyleChange {
+        old: u32,
+        new: u32,
+    }
+
+    // tao includes caption and window-edge bits even for an undecorated
+    // top-level window. Suppress those at the source while preserving the
+    // system menu, taskbar, clip, minimize, maximize and visibility flags.
+    fn frameless_style(index: i32, bits: u32) -> u32 {
+        const WS_CAPTION: u32 = 0x00C0_0000;
+        const WS_THICKFRAME: u32 = 0x0004_0000;
+        const WS_EX_WINDOWEDGE: u32 = 0x0000_0100;
+        const WS_EX_CLIENTEDGE: u32 = 0x0000_0200;
+        const WS_EX_DLGMODALFRAME: u32 = 0x0000_0001;
+        const WS_EX_STATICEDGE: u32 = 0x0002_0000;
+        match index {
+            GWL_STYLE => bits & !(WS_CAPTION | WS_THICKFRAME),
+            GWL_EXSTYLE => bits & !(WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE),
+            _ => bits,
+        }
+    }
+
+    #[cfg(test)]
+    mod frame_tests {
+        use super::*;
+
+        #[test]
+        fn keep_window_controls_and_state_without_a_system_frame() {
+            // Actual restored MADE styles, plus a native resize frame.
+            assert_eq!(frameless_style(GWL_STYLE, 0x14cf_0000), 0x140b_0000);
+            assert_eq!(frameless_style(GWL_EXSTYLE, 0x0004_0110), 0x0004_0010);
+            for state in [0x1000_0000, 0x0100_0000, 0x2000_0000, 0x8000_0000] {
+                assert_eq!(frameless_style(GWL_STYLE, state | 0x00c4_0000), state);
+            }
+            assert_eq!(frameless_style(0, u32::MAX), u32::MAX);
+        }
+    }
 
     #[repr(C)]
     #[derive(Copy, Clone)]
@@ -239,7 +284,6 @@ mod win32_border {
             flags: u32,
         ) -> i32;
         fn GetClientRect(hwnd: *mut c_void, rect: *mut RECT) -> i32;
-        fn GetWindowRect(hwnd: *mut c_void, rect: *mut RECT) -> i32;
         fn IsZoomed(hwnd: *mut c_void) -> i32;
         fn IsIconic(hwnd: *mut c_void) -> i32;
         fn GetForegroundWindow() -> *mut c_void;
@@ -357,13 +401,8 @@ mod win32_border {
         }
     }
 
-    /// Delayed accent-frame retry timers. The posted recomposite below runs
-    /// right after the message burst — but a maximize→restore plays a DWM
-    /// ANIMATION that outlasts the burst, and DWM composites the stale accent
-    /// frame AFTER our nudge. Nothing retried, so the red line stuck until a
-    /// manual resize. Two staggered retries (post-animation, then a settle
-    /// margin) make the clear stick; the nudge is net-zero (+1/−1 px) and
-    /// invisible, so re-running it is free.
+    /// Refresh the frame after Windows finishes a maximize or restore
+    /// animation. Never change the window's size to trigger a refresh.
     const NC_RETRY_TIMER_1: usize = 0x4E31; // 'N1'
     const NC_RETRY_TIMER_2: usize = 0x4E32; // 'N2'
     const NC_RETRY_1_MS: u32 = 450;
@@ -400,52 +439,16 @@ mod win32_border {
         }
     }
 
-    /// Force DWM to drop a stale accent non-client frame left behind by a
-    /// maximize/restore, drag/resize, or DPI/monitor transition. Re-asserts the
-    /// border suppression, then performs a net-zero +1/-1 width nudge: only a
-    /// real geometry change forces DWM to recomposite the NC area (this is
-    /// exactly why the user's manual "resize again" clears the border). The
-    /// nudge's own WM_SIZE/WM_WINDOWPOSCHANGED never re-enters here because
-    /// recomposites are only queued from settling edges, never from WM_SIZE.
-    #[inline]
+    /// Commit only the frame. Resizing by a pixel and back exposes the
+    /// background while WebView2 and the native panes catch up.
     unsafe fn force_nc_recomposite(hwnd: *mut c_void) {
-        // There's no visible frame to fix while iconic.
-        if IsIconic(hwnd) != 0 {
-            return;
-        }
-
+        if IsIconic(hwnd) != 0 { return; }
         apply_border_suppression(hwnd);
-
-        // Never nudge a maximized window — a size change would un-maximize it.
-        // Instead, a pure frame-changed re-runs WM_NCCALCSIZE so the client rect
-        // snaps back to the (now fresh) monitor work area after DPI / display /
-        // work-area transitions; without this a stale overshooting client rect
-        // sticks until the user re-maximizes (content clipped at screen edges).
-        if IsZoomed(hwnd) != 0 {
-            SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                0, 0, 0, 0,
-                SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-            return;
-        }
-
-        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        if GetWindowRect(hwnd, &mut r) == 0 {
-            return;
-        }
-        let x = r.left;
-        let y = r.top;
-        let w = r.right - r.left;
-        let h = r.bottom - r.top;
-        if w <= 1 || h <= 1 {
-            return;
-        }
-
-        let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
-        SetWindowPos(hwnd, std::ptr::null_mut(), x, y, w + 1, h, flags);
-        SetWindowPos(hwnd, std::ptr::null_mut(), x, y, w, h, flags);
+        set_corner_preference(hwnd, true);
+        SetWindowPos(
+            hwnd, std::ptr::null_mut(), 0, 0, 0, 0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
     }
 
     #[inline]
@@ -478,8 +481,7 @@ mod win32_border {
         // Moves are unaffected: screen-position changes are notified from the
         // WM_MOVE / WM_MOVING arm, which calls
         // NotifyParentWindowPositionChanged directly. Real size changes
-        // (resize, maximize/restore, DPI, display transitions, the +1/-1
-        // recomposite nudge) all differ from the cache and sync as before.
+        // (resize, maximize/restore, DPI, display transitions) still sync.
         if state.last_synced_px == Some((width, height)) {
             return;
         }
@@ -534,6 +536,15 @@ mod win32_border {
             return DefSubclassProc(hwnd, msg, wparam, lparam);
         }
 
+        // Apply the same rule to every later style rewrite, including
+        // changes made by tao while showing/restoring the main window.
+        if msg == WM_STYLECHANGING && lparam != 0 {
+            let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+            let change = &mut *(lparam as *mut StyleChange);
+            change.new = frameless_style(wparam as i32, change.new);
+            return result;
+        }
+
         // ---- Structural suppression of ALL default non-client rendering ----
         // (Chromium HWNDMessageHandler pattern — the mechanism VS Code/Discord
         // windows use; DWM border attributes alone are not what keeps their
@@ -543,7 +554,7 @@ mod win32_border {
         // 1) WM_NCPAINT + the undocumented theme-engine draw messages are
         //    swallowed outright. There is no NC area (WM_NCCALCSIZE claims the
         //    full rect), so there is nothing legitimate for them to draw.
-        //    Blocking WM_NCPAINT does NOT affect DWMWCP_ROUND corners —
+        //    Blocking WM_NCPAINT does NOT affect DWM corners —
         //    Chromium does both.
         if msg == WM_NCPAINT || msg == WM_NCUAHDRAWCAPTION || msg == WM_NCUAHDRAWFRAME {
             return 0;
@@ -682,10 +693,8 @@ mod win32_border {
                 queue_webview_bounds_sync(hwnd, state);
             }
 
-            // Settling edges only — NOT WM_SIZE/WM_WINDOWPOSCHANGED (those fire
-            // during the nudge and would risk a feedback loop). Each of these
-            // leaves a stale accent NC frame that only a real geometry change
-            // clears; defer a one-shot recomposite past the message burst.
+            // Only settle after transitions. WM_WINDOWPOSCHANGED also fires
+            // during SWP_FRAMECHANGED and would cause a feedback loop.
             if msg == WM_EXITSIZEMOVE || msg == WM_DPICHANGED
                || msg == WM_DISPLAYCHANGE
             {
@@ -743,13 +752,7 @@ mod win32_border {
                         }
                         state.was_maximized = true;
                     }
-                    let corner_pref = DWMWCP_DONOTROUND;
-                    DwmSetWindowAttribute(
-                        hwnd,
-                        DWMWA_WINDOW_CORNER_PREFERENCE,
-                        &corner_pref as *const u32 as *const c_void,
-                        std::mem::size_of::<u32>() as u32,
-                    );
+                    set_corner_preference(hwnd, false);
                 } else if wparam == SIZE_RESTORED {
                     let was_maximized = if state_ptr.is_null() {
                         false
@@ -760,13 +763,7 @@ mod win32_border {
                     if was_maximized {
                         // Only re-apply rounded corners on the actual maximize ->
                         // restore edge, not on every drag tick.
-                        let corner_pref = DWMWCP_ROUND;
-                        DwmSetWindowAttribute(
-                            hwnd,
-                            DWMWA_WINDOW_CORNER_PREFERENCE,
-                            &corner_pref as *const u32 as *const c_void,
-                            std::mem::size_of::<u32>() as u32,
-                        );
+                        set_corner_preference(hwnd, true);
                         // A synchronous SWP_FRAMECHANGED with no size delta runs
                         // too early (inside the restore burst) and leaves DWM's
                         // stale accent frame. Defer a real recomposite instead.
@@ -782,11 +779,7 @@ mod win32_border {
         // Both wparam forms are claimed: wparam==1 passes NCCALCSIZE_PARAMS,
         // wparam==0 a bare RECT — rgrc[0] sits at offset 0, so one pointer
         // serves both (Chromium's HWNDMessageHandler relies on the same
-        // aliasing). A wparam==0 pass MUST NOT reach DefWindowProc: tao keeps
-        // WS_CAPTION|WS_SYSMENU on the live style of every undecorated
-        // top-level window, so DefWindowProc would carve a caption-height NC
-        // strip at the top that the swallowed WM_NCPAINT/UAH handlers then
-        // never repaint — a default light title-bar band over the dark app.
+        // aliasing). Keep the entire client even while styles are changing.
         // (The overlay guard already claims both forms; main was asymmetric.)
         if msg == WM_NCCALCSIZE {
             let r = &mut *(lparam as *mut RECT);
@@ -826,14 +819,14 @@ mod win32_border {
         }
         // Default NC rendering is suppressed structurally above (WM_NCPAINT /
         // WM_NCACTIVATE / UAH messages); DWMWA_COLOR_NONE stays applied as the
-        // documented belt-and-suspenders layer. DWMWCP_ROUND corners are a DWM
+        // documented belt-and-suspenders layer. DWM corners are a DWM
         // composition feature and are unaffected by any of it.
         DefSubclassProc(hwnd, msg, wparam, lparam)
     }
 
     pub fn set_corner_preference(hwnd: *mut c_void, rounded: bool) {
         unsafe {
-            let corner_pref = if rounded { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
+            let corner_pref = if rounded && IsZoomed(hwnd) == 0 { DWMWCP_ROUNDSMALL } else { DWMWCP_DONOTROUND };
             DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -854,13 +847,7 @@ mod win32_border {
             // 2) Enable rounded corners (Windows 11+). DWM rounds the opaque
             //    borderless window; the opaque client (#131313) fills under the
             //    rounded mask, so no CSS corner work is needed.
-            let corner_pref = DWMWCP_ROUND;
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                &corner_pref as *const u32 as *const c_void,
-                std::mem::size_of::<u32>() as u32,
-            );
+            set_corner_preference(hwnd, true);
 
             // 2.5) Darken every fallback layer that could ever show through.
             //    The window class registers with a light background brush and
@@ -895,20 +882,22 @@ mod win32_border {
                 sync_pending: false,
                 recomposite_pending: false,
                 was_minimized: false,
-                was_maximized: false,
+                was_maximized: IsZoomed(hwnd) != 0,
                 last_synced_px: None,
             });
             let state_ptr = Box::into_raw(state);
-            SetWindowSubclass(
-                hwnd,
-                Some(subclass_proc),
-                SUBCLASS_ID,
-                state_ptr as usize,
-            );
-            // The window-state plugin restores size/position/maximized —
-            // with a DWM animation for a previously-maximized session —
-            // BEFORE this subclass existed, and nothing corrected whatever
-            // default frame that composited. One settle pass now.
+            if SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, state_ptr as usize) == 0 {
+                drop(Box::from_raw(state_ptr));
+                panic!("Failed to install the main window frame guard");
+            }
+            for index in [GWL_STYLE, GWL_EXSTYLE] {
+                let current = GetWindowLongPtrW(hwnd, index) as u32;
+                let clean = frameless_style(index, current);
+                if current != clean {
+                    SetWindowLongPtrW(hwnd, index, clean as isize);
+                }
+            }
+            force_nc_recomposite(hwnd);
             queue_nc_recomposite(hwnd, &mut *state_ptr);
 
             // 4) Align the initial WebView2 bounds with the new client rect.
@@ -5634,7 +5623,7 @@ def query(c):
     c.row_factory = sqlite3.Row
     cols = {r[1] for r in c.execute('PRAGMA table_info(threads)')}
     fields = ['id','cwd']
-    fields += [name for name in ('archived','thread_source','agent_role','source','parent_thread_id',
+    fields += [name for name in ('archived','thread_source','agent_role','source','originator','parent_thread_id',
         'rollout_path','title','first_user_message','created_at','updated_at','git_branch') if name in cols]
     if c.execute("SELECT 1 FROM sqlite_master WHERE name='thread_spawn_edges'").fetchone():
         fields.append('EXISTS(SELECT 1 FROM thread_spawn_edges WHERE child_thread_id=threads.id) AS child')
@@ -5648,7 +5637,16 @@ def query(c):
         # applying project/CLI filters.
         if len(target) not in (29, 36) or not uuid.fullmatch(target.ljust(36,'0')): done('[]')
         rows = c.execute(sql + ' WHERE id GLOB ? LIMIT 2', (target + '*',)).fetchall()
-        if len(rows) != 1 or ('source' in cols and rows[0]['source'] != 'cli'): done('[]')
+        if len(rows) != 1: done('[]')
+        # Daemon-backed Codex and Orca can both be stored as "vscode".
+        # A fresh pane needs its own title plus the terminal origin. A
+        # deliberate switch can select an existing external user thread.
+        row = dict(rows[0])
+        if mode != 'switch' and 'source' in cols:
+            if row.get('originator') not in (None, '', 'codex-tui'): done('[]')
+            if row.get('source') != 'cli' and not (
+                row.get('source') == 'vscode' and row.get('originator') == 'codex-tui'
+            ): done('[]')
     else:
         c.create_function('same_project', 1, same_project)
         rows = c.execute(sql + ' WHERE same_project(cwd)' + (' ORDER BY updated_at DESC' if 'updated_at' in cols else ''))
@@ -5674,8 +5672,8 @@ if db.is_file():
             query(c)
             looked = True
     except sqlite3.Error:
-        done('[]' if mode == 'index' else '')
-if mode == 'index': done('[]')
+        done('' if mode == 'exists' else '[]')
+if mode != 'exists': done('[]')
 # Pre-SQLite rollouts have no threads row. Require exact identity, project
 # and user metadata in the first record, even if the filename looks right.
 if sessions.is_dir():
@@ -5697,6 +5695,14 @@ fn codex_guest_lookup(mode: &str, project: &str, target: &str) -> String {
         shell_escape(project),
         shell_escape(target),
     )
+}
+
+// wsl.exe -- runs an extra shell parse. It consumes backslashes even
+// inside our Python heredoc (notably the Windows extended-path prefix).
+// Pass the complete script as one verbatim argument to bash for both
+// lookup and preflight. An unavailable interpreter is not an empty index.
+fn wsl_session_script(distro: Option<&str>, script: &str) -> std::io::Result<std::process::Output> {
+    wsl_command_in(distro).args(["--exec", "bash", "-lic", script]).output()
 }
 
 fn codex_local_lookup(mode: &str, project: &str, target: &str, try_python_alias: bool) -> std::io::Result<std::process::Output> {
@@ -7458,18 +7464,10 @@ async fn read_session_context_native(
 }
 
 /// Shared helper: find a project's sessions directory with case-insensitive fallback.
-fn find_claude_project_dir(home: &str, project_path: &str, separator: char) -> Option<std::path::PathBuf> {
-    let encoded = project_path.replace('\\', "-").replace(separator, "-");
-    let encoded = encoded.trim_start_matches('-').to_string();
-    let projects_dir = std::path::Path::new(home).join(".claude").join("projects");
-    let exact = projects_dir.join(&encoded);
-    if exact.exists() { return Some(exact); }
-    // Case-insensitive fallback
-    let lower = encoded.to_lowercase();
-    std::fs::read_dir(&projects_dir).ok()?
-        .filter_map(|e| e.ok())
-        .find(|e| e.file_name().to_string_lossy().to_lowercase() == lower)
-        .map(|e| e.path())
+fn find_claude_project_dir(home: &str, project_path: &str, _separator: char) -> Option<std::path::PathBuf> {
+    let root = std::env::var_os("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute()).unwrap_or_else(|| std::path::Path::new(home).join(".claude"));
+    composer_chat::claude_project_dir(&root, project_path, None)
 }
 
 /// Parse sessions-index.json and return a JSON array of entries.
@@ -7871,71 +7869,15 @@ fn read_last_assistant_text_from_jsonl(path: &std::path::Path) -> Option<String>
     None
 }
 
-/// Resolve a Claude session JSONL inside WSL via the \\wsl.localhost UNC path.
-/// Extracted so the first-prompt and all-prompts commands cannot drift apart —
-/// this is the only backend whose path resolution is non-trivial (unknown
-/// distro, unknown linux user).
+/// Resolve the same selected WSL user and directory as the transcript.
 pub(crate) fn resolve_wsl_session_jsonl(
     project_path: &str,
     session_id: &str,
     distro: Option<&str>,
 ) -> Option<std::path::PathBuf> {
-    let encoded = project_path.replace('/', "-");
-    let distro_name = distro.unwrap_or("").trim().to_string();
-    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    let mut try_distro = |d: &str, candidates: &mut Vec<std::path::PathBuf>| {
-        if d.is_empty() { return; }
-        for prefix in ["\\\\wsl.localhost", "\\\\wsl$"] {
-            let base = std::path::PathBuf::from(format!("{}\\{}\\home", prefix, d));
-            if base.is_dir() {
-                if let Ok(users) = std::fs::read_dir(&base) {
-                    for u in users.filter_map(|e| e.ok()) {
-                        let projects = u.path().join(".claude").join("projects");
-                        let p = projects.join(&encoded).join(format!("{}.jsonl", session_id));
-                        if p.exists() {
-                            candidates.push(p);
-                            continue;
-                        }
-                        // CASE-INSENSITIVE fallback. The encoded key comes from
-                        // a WINDOWS path, but WSL's filesystem is case-
-                        // SENSITIVE, so `…-Documents-…` and `…-documents-…` are
-                        // two different directories — and both exist on real
-                        // machines (one holding every session, the other
-                        // empty). Landing in the empty one made every session
-                        // read return nothing, which is what silently broke
-                        // auto-naming: readSessionFirstPrompt returned "" and
-                        // the retry loop never set a name. The Windows/native
-                        // paths already handled this via find_claude_project_dir.
-                        let want = encoded.to_lowercase();
-                        if let Ok(dirs) = std::fs::read_dir(&projects) {
-                            for d in dirs.filter_map(|e| e.ok()) {
-                                if d.file_name().to_string_lossy().to_lowercase() == want {
-                                    let p = d.path().join(format!("{}.jsonl", session_id));
-                                    if p.exists() { candidates.push(p); }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    };
-    try_distro(&distro_name, &mut candidates);
-    if candidates.is_empty() {
-        for d in ["Ubuntu-24.04", "Ubuntu-22.04", "Ubuntu", "Debian"] {
-            try_distro(d, &mut candidates);
-            if !candidates.is_empty() { break; }
-        }
-    }
-    if candidates.is_empty() {
-        if let Ok(home) = std::env::var("HOME") {
-            let p = std::path::PathBuf::from(&home)
-                .join(".claude").join("projects").join(&encoded)
-                .join(format!("{}.jsonl", session_id));
-            if p.exists() { candidates.push(p); }
-        }
-    }
-    candidates.into_iter().next()
+    let root = composer_chat::session_root("claude", "wsl", distro)?;
+    let dir = composer_chat::claude_project_dir(&root, project_path, Some(session_id))?;
+    Some(dir.join(format!("{session_id}.jsonl")))
 }
 
 /// Result of "can this session id actually be resumed?".
@@ -7951,56 +7893,10 @@ struct SessionFileCheck {
     checked: bool,
 }
 
-/// Locate the Claude project DIRECTORY for a WSL project path.
-///
-/// Mirrors resolve_wsl_session_jsonl's distro/UNC/HOME walk exactly, but stops
-/// at the directory so callers can distinguish "directory found, file absent"
-/// from "directory not found". Kept adjacent to it so the two cannot drift.
+/// Never cross into another Linux user or distro if this project is missing.
 fn resolve_wsl_project_dir(project_path: &str, distro: Option<&str>) -> Option<std::path::PathBuf> {
-    let encoded = project_path.replace('/', "-");
-    let want = encoded.to_lowercase();
-    let mut found: Option<std::path::PathBuf> = None;
-
-    let try_distro = |d: &str, found: &mut Option<std::path::PathBuf>| {
-        if d.is_empty() || found.is_some() { return; }
-        for prefix in ["\\\\wsl.localhost", "\\\\wsl$"] {
-            let base = std::path::PathBuf::from(format!("{}\\{}\\home", prefix, d));
-            if !base.is_dir() { continue; }
-            let users = match std::fs::read_dir(&base) { Ok(u) => u, Err(_) => continue };
-            for u in users.filter_map(|e| e.ok()) {
-                let projects = u.path().join(".claude").join("projects");
-                let exact = projects.join(&encoded);
-                if exact.is_dir() { *found = Some(exact); return; }
-                // Case-insensitive fallback: the encoded key comes from a
-                // Windows path but WSL's filesystem is case-sensitive, so
-                // `…-Documents-…` and `…-documents-…` are different dirs and
-                // both exist on real machines.
-                if let Ok(dirs) = std::fs::read_dir(&projects) {
-                    for d in dirs.filter_map(|e| e.ok()) {
-                        if d.file_name().to_string_lossy().to_lowercase() == want {
-                            *found = Some(d.path());
-                            return;
-                        }
-                    }
-                }
-            }
-        }
-    };
-
-    try_distro(distro.unwrap_or("").trim(), &mut found);
-    if found.is_none() {
-        for d in ["Ubuntu-24.04", "Ubuntu-22.04", "Ubuntu", "Debian"] {
-            try_distro(d, &mut found);
-            if found.is_some() { break; }
-        }
-    }
-    if found.is_none() {
-        if let Ok(home) = std::env::var("HOME") {
-            let p = std::path::PathBuf::from(&home).join(".claude").join("projects").join(&encoded);
-            if p.is_dir() { found = Some(p); }
-        }
-    }
-    found
+    let root = composer_chat::session_root("claude", "wsl", distro)?;
+    composer_chat::claude_project_dir(&root, project_path, None)
 }
 
 /// A project's sessions for a NON-Claude CLI, as the same
@@ -8014,11 +7910,12 @@ async fn read_cli_sessions_index_native(
     terminal_type: String,
     project_path: String,
     session_prefix: Option<String>,
+    session_switch: Option<bool>,
 ) -> Result<String, String> {
     let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
     match terminal_type.as_str() {
         "codex" => Ok(session_index_stdout(codex_local_lookup(
-            "index", &project_path, session_prefix.as_deref().unwrap_or(""), false,
+            if session_switch == Some(true) { "switch" } else { "index" }, &project_path, session_prefix.as_deref().unwrap_or(""), false,
         ))),
         "agy" => agy_sessions::list(&home, &project_path),
         _ => Ok("[]".to_string()),
@@ -8031,11 +7928,12 @@ async fn read_cli_sessions_index_windows(
     terminal_type: String,
     project_path: String,
     session_prefix: Option<String>,
+    session_switch: Option<bool>,
 ) -> Result<String, String> {
     let home = std::env::var("USERPROFILE").map_err(|_| "USERPROFILE not set".to_string())?;
     match terminal_type.as_str() {
         "codex" => Ok(session_index_stdout(codex_local_lookup(
-            "index", &project_path, session_prefix.as_deref().unwrap_or(""), true,
+            if session_switch == Some(true) { "switch" } else { "index" }, &project_path, session_prefix.as_deref().unwrap_or(""), true,
         ))),
         "agy" => agy_sessions::list(&home, &project_path),
         _ => Ok("[]".to_string()),
@@ -8049,18 +7947,19 @@ async fn read_cli_sessions_index(
     project_path: String,
     distro: Option<String>,
     session_prefix: Option<String>,
+    session_switch: Option<bool>,
 ) -> Result<String, String> {
     match terminal_type.as_str() {
         "codex" => {
-            let script = codex_guest_lookup("index", &project_path, session_prefix.as_deref().unwrap_or(""));
-            let out = wsl_command_in(distro.as_deref())
-                .args(["--", "bash", "-lic", &script])
-                .output();
-            Ok(session_index_stdout(out))
+            let script = codex_guest_lookup(if session_switch == Some(true) { "switch" } else { "index" }, &project_path, session_prefix.as_deref().unwrap_or(""));
+            let out = wsl_session_script(distro.as_deref(), &script)
+                .map_err(|e| format!("Could not launch the Codex session reader: {e}"))?;
+            if !out.status.success() { return Err("The WSL Codex session reader failed".into()); }
+            Ok(session_index_stdout(Ok(out)))
         }
         "agy" => {
             let out = wsl_command_in(distro.as_deref())
-                .args(["--", "bash", "-c", &agy_sessions::guest_script(&project_path)])
+                .args(["--exec", "bash", "-c", &agy_sessions::guest_script(&project_path)])
                 .output();
             Ok(session_index_stdout(out))
         }
@@ -8107,9 +8006,7 @@ async fn cli_session_exists(
     match terminal_type.as_str() {
         "codex" => {
             let script = codex_guest_lookup("exists", project_path.as_deref().unwrap_or(""), &session_id);
-            let out = wsl_command_in(distro.as_deref())
-                .args(["--", "bash", "-lic", &script])
-                .output();
+            let out = wsl_session_script(distro.as_deref(), &script);
             let Ok(o) = out else {
                 return Ok(SessionFileCheck { exists: false, checked: false });
             };
@@ -8123,7 +8020,7 @@ async fn cli_session_exists(
         }
         "agy" => {
             let result = wsl_command_in(distro.as_deref())
-                .args(["--", "bash", "-c", &agy_sessions::guest_exists_script(&session_id)])
+                .args(["--exec", "bash", "-c", &agy_sessions::guest_exists_script(&session_id)])
                 .output().ok().filter(|o| o.status.success())
                 .and_then(|o| match String::from_utf8_lossy(&o.stdout).trim() {
                     "1" => Some(true),
@@ -8212,6 +8109,47 @@ fn codex_rollout_matches(line: &str, session_id: &str, expected_cwd: &str) -> bo
 #[cfg(test)]
 mod codex_session_tests {
     use super::*;
+
+    // Exercise Windows argv, WSL shell, Python parser and SQLite together.
+    // CI machines without a WSL distribution can still run the other tests.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn wsl_codex_index_preserves_literal_backslashes_and_terminal_origin() {
+        if !wsl_command_in(None).args(["--exec", "python3", "--version"])
+            .output().is_ok_and(|out| out.status.success()) {
+            eprintln!("Skipping WSL probe: python3 unavailable");
+            return;
+        }
+        let id = "12345678-9abc-4def-8123-456789abcdef";
+        let outside = "12345678-9abc-4def-8123-456789abcdee";
+        let fixture = r#"set -eu
+export CODEX_HOME="$(mktemp -d)"
+trap 'rm -f -- "$CODEX_HOME/state_5.sqlite"; rmdir -- "$CODEX_HOME"' EXIT
+python3 - <<'FIXTURE'
+import os, sqlite3
+c=sqlite3.connect(os.path.join(os.environ['CODEX_HOME'],'state_5.sqlite'))
+c.execute("create table threads (id text, cwd text, source text, originator text, thread_source text)")
+c.executemany("insert into threads values (?, ?, ?, ?, 'user')", [
+ ('12345678-9abc-4def-8123-456789abcdef', "/project's folder", 'vscode', 'codex-tui'),
+ ('12345678-9abc-4def-8123-456789abcdee', "/project's folder", 'vscode', 'orca_desktop')
+])
+c.commit()
+FIXTURE
+"#;
+        // The two rows intentionally share a clipped prefix.
+        let lookup = |mode: &str, query: &str| {
+            let code = codex_guest_lookup(mode, "/project's folder", query);
+            let out = wsl_session_script(None, &format!("{fixture}{code}")).unwrap();
+            assert!(out.status.success(), "guest session query failed: {}", out.status);
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        assert_eq!(lookup("index", &id[..29]), "[]");
+        assert!(lookup("index", id).contains(id));
+        assert_eq!(lookup("index", outside), "[]");
+        assert!(lookup("switch", outside).contains(outside));
+        assert_eq!(lookup("exists", id), "1");
+    }
+
 
     #[test]
     fn rollout_resume_requires_the_right_project_id_and_top_level_thread() {
@@ -10098,8 +10036,9 @@ async fn read_codex_sessions_index_ssh(
     identity_file: Option<String>,
     remote_project_path: String,
     session_prefix: Option<String>,
+    session_switch: Option<bool>,
 ) -> Result<String, String> {
-    let script = codex_guest_lookup("index", &remote_project_path, session_prefix.as_deref().unwrap_or(""));
+    let script = codex_guest_lookup(if session_switch == Some(true) { "switch" } else { "index" }, &remote_project_path, session_prefix.as_deref().unwrap_or(""));
     let list = ssh_exec_internal(&host, &username, identity_file.as_deref(), &script).await?;
     Ok(list.lines().map(str::trim).find(|line| line.starts_with('[') && line.ends_with(']'))
         .unwrap_or("[]").to_string())
@@ -10200,6 +10139,20 @@ async fn debug_log_line(line: String) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let context = tauri::generate_context!();
+    let window_state = tauri_plugin_window_state::Builder::new().with_denylist(&["overlay"]);
+    // The state plugin can show/maximize the window before setup and even
+    // restore decorations saved by another build. Windows must install the
+    // frame guard first, then restore geometry and explicitly show main.
+    #[cfg(target_os = "windows")]
+    let (context, window_state) = {
+        let mut context = context;
+        for window in &mut context.config_mut().app.windows {
+            if window.label == "main" { window.visible = false; }
+        }
+        (context, window_state.skip_initial_state("main"))
+    };
+
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -10207,15 +10160,24 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         // The overlay is positioned programmatically (sync_geometry covers the
         // main window's client area) — window-state must never save/restore it.
-        .plugin(
-            tauri_plugin_window_state::Builder::new()
-                .with_denylist(&["overlay"])
-                .build(),
-        )
+        .plugin(window_state.build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
-        .invoke_handler(tauri::generate_handler![ssh_ls, ssh_mkdir, ssh_forward_port_start, ssh_forward_port_stop, ssh_test_connection, ssh_unlock_keychain, ssh_ensure_key, ssh_forget_host, ssh_detect_cli_shells, ssh_list_keys, ssh_read_file, ssh_read_image_data_uri, ssh_write_file, ssh_upload_file_bytes, ssh_grep, read_file, write_file, read_image_data_uri, create_project, list_dir, search_in_files, git_is_repo, git_status, git_diff, git_branches, git_diff_stats, git_switch_branch, git_create_branch, git_revert_hunk, git_discard_file, git_add, git_reset_files, git_commit, git_push, git_pull, git_fetch, git_ahead_behind, git_overview, git_is_repo_ssh, git_status_ssh, git_branches_ssh, git_diff_ssh, git_diff_stats_ssh, git_ahead_behind_ssh, git_run_typecheck, git_run_lint, git_run_tests, gh_status, gh_create_repo, gh_release_create, gh_pr_status, gh_pr_create, git_commits_between, git_remote_info, detect_manifests, is_tauri_project, release_bump, updater_install_version, wsl_resolve_cli_env, wsl_list_distros, wsl_default_distro, windows_resolve_cli_env, native_resolve_cli_env, composer_chat::composer_chat_read, composer_chat::composer_codex_models, composer_chat::composer_model_defaults, cli_install::cli_probe, cli_install::cli_auth_status, cli_install::cli_install_start, cli_install::cli_install_cancel, get_claude_session_id, get_codex_session_id, get_claude_session_id_windows, get_codex_session_id_windows, get_claude_session_id_native, get_codex_session_id_native, get_claude_session_id_by_spawn, get_claude_session_id_by_spawn_windows, get_claude_session_id_by_spawn_native, read_session_context_windows, read_session_context_native, save_clipboard_image, save_annotated_image, cleanup_clipboard_images, poll_clipboard_image, launch_snipping_tool, reveal_in_explorer, open_folder, copy_image_to_clipboard, set_window_corners, set_app_icon_variant, install_statusline_wrapper, read_session_context, read_sessions_index, read_sessions_index_windows, read_sessions_index_native, read_cli_sessions_index, read_cli_sessions_index_windows, read_cli_sessions_index_native, cli_session_exists, cli_session_exists_windows, cli_session_exists_native, read_session_first_prompt, read_session_first_prompt_windows, read_session_first_prompt_native, claude_session_file_exists, claude_session_file_exists_windows, claude_session_file_exists_native, claude_session_ids, claude_session_ids_windows, claude_session_ids_native, read_session_prompts, read_session_prompts_windows, read_session_prompts_native, read_session_last_assistant_text, read_session_last_assistant_text_windows, read_session_last_assistant_text_native, set_claude_notif_channel, set_claude_notif_channel_windows, set_claude_notif_channel_native, jira_mcp_status, jira_mcp_status_windows, jira_mcp_status_native, jira_mcp_status_ssh, jira_mcp_install, jira_mcp_install_direct, jira_mcp_install_ssh, jira_mcp_login, jira_mcp_login_direct, jira_mcp_auth_probe, jira_mcp_auth_probe_direct, jira_poll::jira_poll, jira_poll::jira_test_auth, jira_poll::jira_search_queue, jira_poll::jira_assign_issue, jira_poll::jira_site_meta, jira_poll::jira_list_projects, jira_poll::jira_list_request_types, read_session_context_ssh, read_sessions_index_ssh, session_file_exists_ssh, read_session_first_prompt_ssh, get_claude_session_id_ssh, get_codex_session_id_ssh, read_codex_sessions_index_ssh, read_agy_sessions_index_ssh, install_statusline_wrapper_ssh, minimize_from_maximized, toast_window_place, toast_window_hide, main_window_restore_focus, port_check, preview_proxy_port, preview_proxy_set_target, open_devtools, debug_log_line, pty::pty_spawn, pty::pty_spawn_pooled, pty::pty_pool_warm, pty::pty_write, pty::pty_resize, pty::pty_kill, native_term::native_term_create, native_term::native_term_destroy, native_term::native_term_reap_all, native_term::native_term_gpu_info, native_term::native_term_show, native_term::native_term_hide, native_term::native_term_resize, native_term::native_term_set_region, native_term::native_term_frame_sync, native_term::native_term_attach_pty, native_term::native_term_detach_pty, native_term::native_term_propose_dimensions, native_term::native_term_set_theme, native_term::native_term_set_font, native_term::native_term_set_render_opts, native_term::native_term_list_mono_fonts, native_term::native_term_set_cursor_style, native_term::native_term_set_focused, native_term::native_term_set_hover_link, native_term::native_term_get_metrics, native_term::native_term_set_composer_enabled, native_term::native_term_set_copy_on_select, native_term::native_term_copy_selection, native_term::native_term_paste_clipboard, native_term::native_term_focus_keyboard, native_term::native_term_debug_inject_bytes, native_term::native_term_debug_stats, native_term::native_term_get_buffer_lines, native_term::native_term_get_viewport_state, native_term::native_term_get_selection, native_term::native_term_scroll_to_bottom, native_term::native_term_scroll_to_line, native_term::native_term_clear, native_term::native_term_reset, native_term::native_term_search, native_term::native_term_search_clear, native_term::native_term_set_search_highlights, native_term::native_term_tui_scroll, native_term::native_term_set_wheel_acceleration, native_term::native_term_set_prompt_nav, native_term::native_term_set_prompt_jump, browser_view::browser_view_create, browser_view::browser_view_destroy, browser_view::browser_view_reap_all, browser_view::browser_view_show, browser_view::browser_view_hide, browser_view::browser_view_set_bounds, browser_view::browser_view_navigate, browser_view::browser_view_back, browser_view::browser_view_forward, browser_view::browser_view_reload, browser_view::browser_view_hard_reload, browser_view::browser_view_focus, browser_view::browser_view_url, browser_view::browser_view_eval, browser_view::browser_view_enable_devtools, browser_view::browser_view_allow_download, browser_view::browser_view_deny_download, browser_view::browser_view_set_prompt_downloads, overlay::overlay_set_region, overlay::overlay_set_focusable, file_watch::watch_file, file_watch::unwatch_file, screenshots::screenshots_resolve_folder, screenshots::screenshots_list_recent, screenshots::screenshots_find_original, screenshots::screenshots_delete, screenshots::screenshots_watch_start, screenshots::screenshots_watch_stop, screenshots::screenshots_overwrite, fs_ops::fs_rename, fs_ops::fs_delete_to_trash, fs_ops::fs_create_file, fs_ops::fs_create_dir, wsl_health::wsl_ensure_memory_reclaim, wsl_health::wsl_pane_activity, wsl_health::claude_session_activity_mtime, wsl_health::wsl_shutdown, knowledge::knowledge_status, knowledge::knowledge_open, knowledge::knowledge_close, knowledge::knowledge_remove, knowledge::knowledge_world, knowledge::knowledge_set_timezone, knowledge::knowledge_rescan, knowledge::knowledge_list_notes, knowledge::knowledge_get_note, knowledge::knowledge_create_note, knowledge::knowledge_update_note, knowledge::knowledge_archive_note, knowledge::knowledge_restore_note, knowledge::knowledge_rename_note, knowledge::knowledge_search, knowledge::knowledge_resolve_refs, knowledge::knowledge_history, knowledge::knowledge_get_revision, knowledge::knowledge_restore_revision, knowledge::knowledge_list_conflicts, knowledge::knowledge_get_conflict, knowledge::knowledge_resolve_conflict, knowledge::knowledge_update_state, knowledge::knowledge_add_decision, knowledge::knowledge_add_learning, knowledge::knowledge_create_handoff, knowledge::knowledge_list_handoffs, knowledge::knowledge_latest_handoff, knowledge::knowledge_consume_handoff, knowledge::knowledge_list_tasks, knowledge::knowledge_create_task, knowledge::knowledge_update_task, knowledge::knowledge_backlinks, knowledge::knowledge_link_entities, knowledge::knowledge_recent_changes, knowledge::knowledge_set_policy, knowledge::knowledge_append_gitignore, knowledge::knowledge_agent_instructions_status, knowledge::knowledge_append_agent_instructions, knowledge::knowledge_mark_own_edit, knowledge::knowledge_pane_update, knowledge::knowledge_mcp_connections, knowledge::knowledge_respond_approval, knowledge::knowledge_adapter_path, knowledge::knowledge_record_context, knowledge::knowledge_mcp_status, knowledge::knowledge_mcp_status_windows, knowledge::knowledge_mcp_status_native, knowledge::knowledge_mcp_install, knowledge::knowledge_mcp_install_direct, knowledge::knowledge_mcp_remove, knowledge::knowledge_mcp_remove_direct])
+        .invoke_handler(tauri::generate_handler![ssh_ls, ssh_mkdir, ssh_forward_port_start, ssh_forward_port_stop, ssh_test_connection, ssh_unlock_keychain, ssh_ensure_key, ssh_forget_host, ssh_detect_cli_shells, ssh_list_keys, ssh_read_file, ssh_read_image_data_uri, ssh_write_file, ssh_upload_file_bytes, ssh_grep, read_file, write_file, read_image_data_uri, create_project, list_dir, search_in_files, git_is_repo, git_status, git_diff, git_branches, git_diff_stats, git_switch_branch, git_create_branch, git_revert_hunk, git_discard_file, git_add, git_reset_files, git_commit, git_push, git_pull, git_fetch, git_ahead_behind, git_overview, git_is_repo_ssh, git_status_ssh, git_branches_ssh, git_diff_ssh, git_diff_stats_ssh, git_ahead_behind_ssh, git_run_typecheck, git_run_lint, git_run_tests, gh_status, gh_create_repo, gh_release_create, gh_pr_status, gh_pr_create, git_commits_between, git_remote_info, detect_manifests, is_tauri_project, release_bump, updater_install_version, wsl_resolve_cli_env, wsl_list_distros, wsl_default_distro, windows_resolve_cli_env, native_resolve_cli_env, composer_chat::composer_chat_read, composer_chat::composer_codex_models, composer_chat::composer_model_defaults, composer_chat::composer_session_summaries, pane_identity::codex_pane_identity, cli_install::cli_probe, cli_install::cli_auth_status, cli_install::cli_install_start, cli_install::cli_install_cancel, get_claude_session_id, get_codex_session_id, get_claude_session_id_windows, get_codex_session_id_windows, get_claude_session_id_native, get_codex_session_id_native, get_claude_session_id_by_spawn, get_claude_session_id_by_spawn_windows, get_claude_session_id_by_spawn_native, read_session_context_windows, read_session_context_native, save_clipboard_image, save_annotated_image, cleanup_clipboard_images, poll_clipboard_image, launch_snipping_tool, reveal_in_explorer, open_folder, copy_image_to_clipboard, set_window_corners, set_app_icon_variant, install_statusline_wrapper, read_session_context, read_sessions_index, read_sessions_index_windows, read_sessions_index_native, read_cli_sessions_index, read_cli_sessions_index_windows, read_cli_sessions_index_native, cli_session_exists, cli_session_exists_windows, cli_session_exists_native, read_session_first_prompt, read_session_first_prompt_windows, read_session_first_prompt_native, claude_session_file_exists, claude_session_file_exists_windows, claude_session_file_exists_native, claude_session_ids, claude_session_ids_windows, claude_session_ids_native, read_session_prompts, read_session_prompts_windows, read_session_prompts_native, read_session_last_assistant_text, read_session_last_assistant_text_windows, read_session_last_assistant_text_native, set_claude_notif_channel, set_claude_notif_channel_windows, set_claude_notif_channel_native, jira_mcp_status, jira_mcp_status_windows, jira_mcp_status_native, jira_mcp_status_ssh, jira_mcp_install, jira_mcp_install_direct, jira_mcp_install_ssh, jira_mcp_login, jira_mcp_login_direct, jira_mcp_auth_probe, jira_mcp_auth_probe_direct, jira_poll::jira_poll, jira_poll::jira_test_auth, jira_poll::jira_search_queue, jira_poll::jira_assign_issue, jira_poll::jira_site_meta, jira_poll::jira_list_projects, jira_poll::jira_list_request_types, read_session_context_ssh, read_sessions_index_ssh, session_file_exists_ssh, read_session_first_prompt_ssh, get_claude_session_id_ssh, get_codex_session_id_ssh, read_codex_sessions_index_ssh, read_agy_sessions_index_ssh, install_statusline_wrapper_ssh, minimize_from_maximized, toast_window_place, toast_window_hide, main_window_restore_focus, port_check, preview_proxy_port, preview_proxy_set_target, open_devtools, debug_log_line, pty::pty_spawn, pty::pty_spawn_pooled, pty::pty_pool_warm, pty::pty_write, pty::pty_resize, pty::pty_kill, native_term::native_term_create, native_term::native_term_destroy, native_term::native_term_reap_all, native_term::native_term_gpu_info, native_term::native_term_show, native_term::native_term_hide, native_term::native_term_resize, native_term::native_term_set_region, native_term::native_term_frame_sync, native_term::native_term_attach_pty, native_term::native_term_detach_pty, native_term::native_term_propose_dimensions, native_term::native_term_set_theme, native_term::native_term_set_font, native_term::native_term_set_render_opts, native_term::native_term_list_mono_fonts, native_term::native_term_set_cursor_style, native_term::native_term_set_focused, native_term::native_term_set_hover_link, native_term::native_term_get_metrics, native_term::native_term_set_composer_enabled, native_term::native_term_set_copy_on_select, native_term::native_term_copy_selection, native_term::native_term_paste_clipboard, native_term::native_term_focus_keyboard, native_term::native_term_debug_inject_bytes, native_term::native_term_debug_stats, native_term::native_term_get_buffer_lines, native_term::native_term_get_viewport_state, native_term::native_term_get_selection, native_term::native_term_scroll_to_bottom, native_term::native_term_scroll_to_line, native_term::native_term_clear, native_term::native_term_reset, native_term::native_term_search, native_term::native_term_search_clear, native_term::native_term_set_search_highlights, native_term::native_term_tui_scroll, native_term::native_term_set_wheel_acceleration, native_term::native_term_set_prompt_nav, native_term::native_term_set_prompt_jump, browser_view::browser_view_create, browser_view::browser_view_destroy, browser_view::browser_view_reap_all, browser_view::browser_view_show, browser_view::browser_view_hide, browser_view::browser_view_set_bounds, browser_view::browser_view_navigate, browser_view::browser_view_back, browser_view::browser_view_forward, browser_view::browser_view_reload, browser_view::browser_view_hard_reload, browser_view::browser_view_focus, browser_view::browser_view_url, browser_view::browser_view_eval, browser_view::browser_view_enable_devtools, browser_view::browser_view_allow_download, browser_view::browser_view_deny_download, browser_view::browser_view_set_prompt_downloads, overlay::overlay_set_region, overlay::overlay_set_focusable, file_watch::watch_file, file_watch::unwatch_file, screenshots::screenshots_resolve_folder, screenshots::screenshots_list_recent, screenshots::screenshots_find_original, screenshots::screenshots_delete, screenshots::screenshots_watch_start, screenshots::screenshots_watch_stop, screenshots::screenshots_overwrite, fs_ops::fs_rename, fs_ops::fs_delete_to_trash, fs_ops::fs_create_file, fs_ops::fs_create_dir, wsl_health::wsl_ensure_memory_reclaim, wsl_health::wsl_pane_activity, wsl_health::claude_session_activity_mtime, wsl_health::wsl_shutdown, knowledge::knowledge_status, knowledge::knowledge_open, knowledge::knowledge_close, knowledge::knowledge_remove, knowledge::knowledge_world, knowledge::knowledge_set_timezone, knowledge::knowledge_rescan, knowledge::knowledge_list_notes, knowledge::knowledge_get_note, knowledge::knowledge_create_note, knowledge::knowledge_update_note, knowledge::knowledge_archive_note, knowledge::knowledge_restore_note, knowledge::knowledge_rename_note, knowledge::knowledge_search, knowledge::knowledge_resolve_refs, knowledge::knowledge_history, knowledge::knowledge_get_revision, knowledge::knowledge_restore_revision, knowledge::knowledge_list_conflicts, knowledge::knowledge_get_conflict, knowledge::knowledge_resolve_conflict, knowledge::knowledge_update_state, knowledge::knowledge_add_decision, knowledge::knowledge_add_learning, knowledge::knowledge_create_handoff, knowledge::knowledge_list_handoffs, knowledge::knowledge_latest_handoff, knowledge::knowledge_consume_handoff, knowledge::knowledge_list_tasks, knowledge::knowledge_create_task, knowledge::knowledge_update_task, knowledge::knowledge_backlinks, knowledge::knowledge_link_entities, knowledge::knowledge_recent_changes, knowledge::knowledge_set_policy, knowledge::knowledge_append_gitignore, knowledge::knowledge_agent_instructions_status, knowledge::knowledge_append_agent_instructions, knowledge::knowledge_mark_own_edit, knowledge::knowledge_pane_update, knowledge::knowledge_mcp_connections, knowledge::knowledge_respond_approval, knowledge::knowledge_adapter_path, knowledge::knowledge_record_context, knowledge::knowledge_mcp_status, knowledge::knowledge_mcp_status_windows, knowledge::knowledge_mcp_status_native, knowledge::knowledge_mcp_install, knowledge::knowledge_mcp_install_direct, knowledge::knowledge_mcp_remove, knowledge::knowledge_mcp_remove_direct])
         .setup(|app| {
+            #[cfg(target_os = "windows")]
+            {
+                use tauri_plugin_window_state::{StateFlags, WindowExt};
+                let window = app.get_webview_window("main").expect("main window not found");
+                let hwnd_raw = window.hwnd()?.0 as isize;
+                let handle = app.handle().clone();
+                window.with_webview(move |webview| {
+                    win32_border::remove_border(hwnd_raw as *mut _, webview.controller(), handle);
+                })?;
+                let _ = window.restore_state(StateFlags::SIZE | StateFlags::POSITION
+                    | StateFlags::MAXIMIZED | StateFlags::FULLSCREEN);
+            }
+
             // A3: build the shared wgpu Instance+Adapter on a background thread
             // NOW, so the one-time driver/DXGI enumeration (~534ms measured on
             // the first pane) overlaps the webview load instead of landing on
@@ -10281,21 +10243,6 @@ pub fn run() {
                 debug_log::dlog(&format!("[knowledge] init failed: {e}"));
             }
 
-            // Auto-open DevTools in debug builds so the diagnostic logs from
-            // the dev-server restore (and any frontend errors) are visible
-            // without an extra click. Production builds are unaffected.
-            #[cfg(debug_assertions)]
-            {
-                if let Some(window) = app.get_webview_window("main") {
-                    window.open_devtools();
-                    // Dev builds identify themselves in the title bar / taskbar /
-                    // Get-Process MainWindowTitle, so a debug instance is never
-                    // mistaken for the installed production app (which may hold
-                    // live work — never kill it by name).
-                    let _ = window.set_title("MADE_debug");
-                }
-            }
-
             // Remember the main window's position and size across launches.
             // Boot-restore from the per-world sidecar, then keep the sidecar
             // fresh from Moved/Resized events via the debounced writer thread.
@@ -10319,6 +10266,9 @@ pub fn run() {
                         *WINDOW_STATE.lock().unwrap() = Some(saved);
                     }
                 }
+
+                #[cfg(target_os = "windows")]
+                window.show()?;
 
                 let win = window.clone();
                 window.on_window_event(move |ev| {
@@ -10386,6 +10336,21 @@ pub fn run() {
             }
 
 
+            // Auto-open DevTools in debug builds so the diagnostic logs from
+            // the dev-server restore (and any frontend errors) are visible
+            // without an extra click. Production builds are unaffected.
+            #[cfg(debug_assertions)]
+            {
+                if let Some(window) = app.get_webview_window("main") {
+                    window.open_devtools();
+                    // Dev builds identify themselves in the title bar / taskbar /
+                    // Get-Process MainWindowTitle, so a debug instance is never
+                    // mistaken for the installed production app (which may hold
+                    // live work — never kill it by name).
+                    let _ = window.set_title("MADE_debug");
+                }
+            }
+
             #[cfg(target_os = "windows")]
             {
                 // Allocate a hidden console so child processes (wsl.exe) don't
@@ -10419,10 +10384,11 @@ pub fn run() {
 
                 let window = app.get_webview_window("main").expect("main window not found");
                 let hwnd = window.hwnd().expect("failed to get HWND");
-                native_term::registry::set_parent_hwnd(hwnd.0 as isize);
+                let hwnd_raw = hwnd.0 as isize;
+                native_term::registry::set_parent_hwnd(hwnd_raw);
                 // The browser pane hosts its wry webview in a child HWND of the
                 // same main window (see browser_view/host.rs).
-                browser_view::set_parent_hwnd(hwnd.0 as isize);
+                browser_view::set_parent_hwnd(hwnd_raw);
 
                 // Boot-apply the persisted app-icon pick (Settings >
                 // Appearance > App icon) before the webview loads. The
@@ -10448,14 +10414,6 @@ pub fn run() {
                         }
                     }
                 }
-                let hwnd_raw = hwnd.0 as isize;
-                let border_app_handle = app.handle().clone();
-                window
-                    .with_webview(move |webview| {
-                        win32_border::remove_border(hwnd_raw as *mut _, webview.controller(), border_app_handle);
-                    })
-                    .expect("failed to configure Windows frameless window");
-
                 // --- Overlay webview (Phase 0 de-risk prototype) ----------
                 // A transparent, OWNED, always-above second WebView2 for
                 // floating popups. `parent(&window)` sets `window` as the OWNER
@@ -10647,7 +10605,7 @@ pub fn run() {
 
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while running tauri application")
         .run(|_app_handle, _event| {
             // Debug builds keep their clipboard cache in %TEMP%\made-dev and

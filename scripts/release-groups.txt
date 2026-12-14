@@ -1,63 +1,60 @@
-# Commit groups for MADE v0.3.10. Read by scripts/release.sh.
+# Commit groups for MADE v0.3.11. Read by scripts/release.sh.
 
-fix(installer): replace locked Windows knowledge helpers during upgrades
-  src-tauri/tauri.conf.json
-  scripts/windows-installer-smoke.mjs
-  src-tauri/installer-assets/installer-hooks.nsh
-
-feat(panes): isolate sessions, remember models and add measured usage and CLI sign-in
-  scripts/composer.test.mjs
-  src-tauri/src/agy_sessions.rs
-  src-tauri/src/cli_install.rs
+fix(windows): protect the app frame and repair WSL session and transcript reads
   src-tauri/src/composer_chat.rs
   src-tauri/src/lib.rs
-  src/components/CliInstallModal.tsx
+  src-tauri/src/composer_chat/history.rs
+  src-tauri/src/pane_identity.rs
+
+fix(editor): follow file links without losing unsaved buffers
+  src/components/EditorPane.tsx
+  src/components/FileViewerPane.tsx
+  src/components/PaneGrid.tsx
+  src/lib/editor-navigation.ts
+
+feat(composer): restore verified sessions and add searchable history and clear final answers
+  scripts/composer.test.mjs
+  scripts/session-ownership.test.mjs
   src/components/ComposerChat.tsx
-  src/components/ComposerMeter.tsx
-  src/components/ComposerPicker.tsx
   src/components/PromptComposer.tsx
-  src/components/SettingsPane.tsx
   src/components/TerminalHeader.tsx
+  src/components/TerminalPane.tsx
   src/components/TerminalPaneNative.tsx
   src/components/TerminalPaneXterm.tsx
   src/components/Workspace.tsx
-  src/hooks/useComposerScreen.ts
-  src/hooks/useMadeComposer.ts
+  src/components/composer.css
   src/hooks/usePty.ts
   src/hooks/usePtyNative.ts
-  src/hooks/useSessionContext.ts
-  src/hooks/useTabLaunchMenu.tsx
-  src/lib/cli-install-modal.ts
-  src/lib/cli-statusline.ts
-  src/lib/composer-dialog.ts
-  src/lib/composer-models.ts
-  src/lib/composer-usage.ts
-  src/lib/context-parser.ts
-  src/lib/jira-project.ts
-  src/lib/jira-session.ts
+  src/lib/composer-images.ts
+  src/lib/composer-turns.ts
   src/lib/layout-utils.ts
-  src/lib/menu/providers/tab.ts
   src/lib/session-dedup.ts
-  src/lib/session-exists.ts
+  src/lib/session-ownership.ts
   src/lib/sessions-index.ts
+  src/lib/terminal-config.ts
   src/overlay/OverlayRoot.tsx
   src/store/index.ts
   src/store/launchConfigSlice.ts
   src/store/recentProjectsSlice.ts
-  src/store/sessionSlice.ts
   src/store/tabSlice.ts
-  src/store/undoCloseStore.ts
   src/types/index.ts
-  scripts/agy-meter.test.mjs
-  scripts/session-ownership.test.mjs
-  src/components/CliSignIn.tsx
-  src/components/cli-sign-in.css
-  src/lib/agy-meter.ts
-  src/lib/cli-login-pty.ts
-  src/lib/cli-login.ts
-  src/lib/composer-launch.ts
-  src/lib/session-ownership.ts
+  scripts/claude-session-marker.test.mjs
+  scripts/composer-links.test.mjs
+  scripts/composer-live.test.mjs
+  scripts/restore-sessions.test.mjs
+  scripts/session-history.test.mjs
+  src/components/ComposerHistory.tsx
+  src/components/ComposerReply.tsx
+  src/lib/claude-session-marker.ts
+  src/lib/composer-links.ts
+  src/lib/composer-live.ts
+  src/lib/open-composer-link.ts
+  src/lib/restore-sessions.ts
+  src/lib/session-history-index.ts
+  src/lib/session-history.ts
+  src/overlay/SessionHistoryPanel.tsx
+  src/overlay/session-history.css
 
-chore: update release metadata for v0.3.10
-  package-lock.json
+chore: update release metadata for v0.3.11
   scripts/release-groups.txt
+  package-lock.json

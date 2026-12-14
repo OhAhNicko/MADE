@@ -1,3 +1,4 @@
+import type { PaneSessionUpdate, PendingSession } from "../types";
 import { useEffect, useRef, useCallback, useState, useMemo } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -111,7 +112,9 @@ interface TerminalPaneProps {
   onToggleCollapse?: () => void;
   serverId?: string;
   sessionResumeId?: string;
-  onSessionResumeId?: (id: string) => void;
+  onSessionResumeId?: PaneSessionUpdate;
+  sessionPending?: PendingSession;
+  ticketPane?: boolean;
   onSwitchSession?: (newSessionId: string | undefined) => void;
   /** Per-tab backend override. Falls back to global setting if omitted. */
   backend?: import("../types").TerminalBackend;
@@ -139,6 +142,8 @@ export default function TerminalPane({
   onToggleCollapse,
   serverId,
   sessionResumeId,
+  sessionPending,
+  ticketPane,
   onSessionResumeId,
   onSwitchSession,
   paneCount = 1,
@@ -147,6 +152,7 @@ export default function TerminalPane({
   // Reset pending turns and attachments on New/Resume, including before
   // a first id arrives. A model or permission restart keeps the draft.
   const [conversationKey, setConversationKey] = useState(0);
+  const [expectTranscript, setExpectTranscript] = useState(!!sessionResumeId || !!sessionPending?.switching);
 
   // Register persisted session in per-project registry AND kick off auto-naming
   // from the session's first user prompt. Retries every 5s until a name is set
@@ -552,22 +558,27 @@ export default function TerminalPane({
     onPtyExitRef.current?.(exitCode);
   }, [terminalId, applySshVerdict]);
 
-  const handleSessionIdAssigned = useCallback(
-    (id: string) => {
-      // Empty id = "the stored session is gone, forget it" (see
-      // sessionStillExists). Clear rather than claim, so the pane stops
-      // retrying a dead id on every launch and the next spawn gets a fresh one.
-      if (!id) {
+  const handleSessionIdAssigned = useCallback<PaneSessionUpdate>(
+    (id, switching, pending) => {
+      if (id && sessionInUse(id, terminalId)) {
+        // Never allow rejected pending proof to survive a restart.
         sessionResumeIdPropRef.current = undefined;
         onSessionResumeIdRef.current?.("");
         return;
       }
-      if (sessionResumeIdPropRef.current || sessionInUse(id, terminalId)) return;
-      sessionResumeIdPropRef.current = id;
-      onSessionResumeIdRef.current?.(id);
-      console.log(`[SessionResume] assigned at spawn: ${id.slice(0, 8)}`);
+      if (id && sessionResumeIdPropRef.current === id) return;
+      if (switching) {
+        setExpectTranscript(true);
+        if (pending || sessionResumeIdPropRef.current) {
+          composer.setModel(undefined);
+          setContextInfo(null);
+          setConversationKey(value => value + 1);
+        }
+      }
+      sessionResumeIdPropRef.current = id || undefined;
+      onSessionResumeIdRef.current?.(id, switching, pending);
     },
-    [terminalId],
+    [terminalId, setContextInfo, composer.setModel],
   );
 
   const { write, resize, kill } = usePty({
@@ -580,6 +591,7 @@ export default function TerminalPane({
     onExit: handlePtyExit,
     serverId,
     sessionResumeId,
+    sessionPending,
     onSessionIdAssigned: handleSessionIdAssigned,
     // "PTY ready" must mean the process EXISTS. This used to fire from the
     // registerPtyWrite effect at React mount — but on cold boot the spawn
@@ -589,7 +601,11 @@ export default function TerminalPane({
     composerArgs: composer.args,
     onAgyReading: composer.setAgyReading,
     composerPermission: composer.permissionOverride,
-    onSpawned: (mode, choice) => { composer.setReady(true, mode, choice); onPtyReadyRef.current?.(); },
+    onSpawned: (mode, choice, resumed) => {
+      setExpectTranscript(!!resumed);
+      composer.setReady(true, mode, choice);
+      onPtyReadyRef.current?.();
+    },
     injectShellIntegration: useShellIntegration,
     ready: termReady && preflight.gate === "ok",
     restartKey,
@@ -1928,6 +1944,8 @@ export default function TerminalPane({
     composer.setModel(undefined);
     composer.setPermission(undefined);
     setConversationKey(value => value + 1);
+    setExpectTranscript(!!sid);
+    composer.setTerminal(false);
     clearTerminalActivity(terminalId);
     resumeHealTriedRef.current = false;
     sessionResumeIdPropRef.current = sid;
@@ -2173,6 +2191,8 @@ export default function TerminalPane({
         )}
         {composer.open && (
           <PromptComposer
+            ticketPane={ticketPane}
+            expectTranscript={expectTranscript}
             key={`${terminalType}-${conversationKey}`}
             state={composer}
             backend={preflight.backend}

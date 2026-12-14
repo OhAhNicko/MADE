@@ -43,7 +43,7 @@ function cloneLayoutWithFreshIds(
     if (node.type === "terminal") {
       const newTerminalId = generateTerminalId();
       terminalIdMap[node.terminalId] = newTerminalId;
-      return { ...node, id: generatePaneId(), terminalId: newTerminalId, sessionResumeId: undefined, sessionBinding: undefined };
+      return { ...node, id: generatePaneId(), terminalId: newTerminalId, sessionResumeId: undefined, sessionBinding: undefined, sessionPending: undefined };
     }
     if (node.type === "split") {
       return {
