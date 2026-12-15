@@ -10,8 +10,8 @@ export interface ChatImage {
 }
 
 export interface ChatMessage {
-  role: "user" | "assistant" | "command" | "agent" | "image" | "complete" | "event";
-  phase?: "progress" | "final";
+  role: "user" | "assistant" | "command" | "agent" | "image" | "complete" | "event" | "continuation";
+  phase?: "progress" | "candidate" | "final";
   /** One local reveal per live update. Never stored in the transcript. */
   reveal?: { from: number };
   images?: ChatImage[];
@@ -19,6 +19,8 @@ export interface ChatMessage {
   id?: string;
   output?: string;
   at?: string | number;
+  /** A Codex answer to a queued question belongs to its existing turn. */
+  question?: string;
   durationMs?: number;
   tokensBefore?: number;
   tokensAfter?: number;

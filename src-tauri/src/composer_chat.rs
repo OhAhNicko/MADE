@@ -307,6 +307,25 @@ fn add_counts(marker: &mut Value, before: Option<u64>, after: Option<u64>) {
     }
 }
 
+// A Codex follow-up is a reply within the current turn. Keep the public
+// question and answer, never the serialized envelope or routing IDs.
+fn codex_user(out: &mut Vec<Value>, body: &Value, images: Vec<Value>) {
+    let raw = content(body);
+    if let Some(inner) = raw.trim().strip_prefix("<send_user_message_question_reply>") {
+        let Some(inner) = inner.strip_suffix("</send_user_message_question_reply>") else { return };
+        let Ok(value) = serde_json::from_str::<Value>(inner.trim()) else { return };
+        let entries = value.as_array().map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(&value));
+        for entry in entries.iter().take(32) {
+            let (Some(answer), Some(question)) = (entry["answer"].as_str(), entry["question"].as_str()) else { continue };
+            if !answer.trim().is_empty() && !question.trim().is_empty() {
+                out.push(json!({"role":"user","text":limited(answer, 65536),"question":limited(question, 4096)}));
+            }
+        }
+        return;
+    }
+    user_message(out, body, images);
+}
+
 fn codex(out: &mut Vec<Value>, row: &Value) {
     // The internal summary can look exactly like a normal assistant reply.
     if row["metadata"]["compaction_output"] == true {
@@ -331,7 +350,7 @@ fn codex(out: &mut Vec<Value>, row: &Value) {
                     .flatten()
                     .filter_map(local_image),
             );
-            user_message(out, &p["message"], images);
+            codex_user(out, &p["message"], images);
         }
         (Some("event_msg"), Some("task_complete" | "turn_complete")) => {
             // last_agent_message repeats the answer. Only expose the boundary.
@@ -342,7 +361,7 @@ fn codex(out: &mut Vec<Value>, row: &Value) {
             match item["type"].as_str() {
                 Some("ContextCompaction") => { context_compacted(out); }
                 Some("UserMessage") => {
-                    user_message(out, &item["content"], part_images(&item["content"]))
+                    codex_user(out, &item["content"], part_images(&item["content"]))
                 }
                 Some("ImageView") => image_activity(
                     out,
@@ -369,7 +388,10 @@ fn codex(out: &mut Vec<Value>, row: &Value) {
             if p["role"] == "assistant" && p["phase"] != "analysis" =>
         {
             let phase = match p["phase"].as_str() {
-                Some("final_answer") => Some("final"),
+                // An asynchronous update may be labeled final_answer before
+                // the turn completes. Only a separate completion can close it.
+                _ if p["delivery"] == "async" || p["questions"].is_array() => Some("progress"),
+                Some("final_answer") => Some("candidate"),
                 Some("commentary" | "partial_answer") => Some("progress"),
                 _ => None,
             };
@@ -377,6 +399,9 @@ fn codex(out: &mut Vec<Value>, row: &Value) {
             image_activity(out, &p["id"], true, part_images(&p["content"]));
         }
         (Some("response_item"), Some("function_call" | "custom_tool_call")) => {
+            if matches!(p["name"].as_str(), Some("request_user_input_async" | "message_user.request_user_input_async")) {
+                return;
+            }
             let args = p["arguments"]
                 .as_str()
                 .and_then(|s| serde_json::from_str::<Value>(s).ok());
@@ -474,6 +499,11 @@ fn agy(out: &mut Vec<Value>, row: &Value) {
                 context_compacted(out);
             }
         }
+        // A background command can wake the planner long after its last
+        // text-only update. Signal continuation without exposing the body.
+        (Some("SYSTEM_MESSAGE"), Some("SYSTEM")) => {
+            out.push(json!({"role":"continuation","text":""}));
+        }
         (Some("USER_INPUT"), Some("USER_EXPLICIT")) => {
             let Some(raw) = row["content"].as_str() else {
                 return;
@@ -490,13 +520,14 @@ fn agy(out: &mut Vec<Value>, row: &Value) {
             message(out, "user", &json!(text));
         }
         (Some("PLANNER_RESPONSE"), Some("MODEL")) => {
+            let start = out.len();
             if row["content"].is_string() {
-                // DONE also applies to intermediate steps that start tools.
+                // DONE closes a single planner step. Even a tool-free step
+                // can be an interim report while a background command runs.
                 let phase = match &row["tool_calls"] {
-                    Value::Null => Some("final"),
-                    Value::Array(tools) if tools.is_empty() => Some("final"),
-                    Value::Array(_) => Some("progress"),
-                    _ => None,
+                    Value::Null => Some("candidate"),
+                    Value::Array(tools) if tools.is_empty() => Some("candidate"),
+                    _ => Some("progress"),
                 };
                 assistant_message(out, &row["content"], phase);
             }
@@ -514,6 +545,10 @@ fn agy(out: &mut Vec<Value>, row: &Value) {
                     _ => Value::Null,
                 };
                 call(out, &tool["id"], &tool["name"], &args);
+            }
+            // Even a checklist-only step rules out an earlier answer.
+            if out.len() == start && row["tool_calls"].as_array().is_some_and(|tools| !tools.is_empty()) {
+                out.push(json!({"role":"continuation","text":""}));
             }
         }
         _ => {}
@@ -612,10 +647,45 @@ struct Poll {
     // None outside a boundary. Zero identifies an already handled boundary,
     // so duplicate Codex notifications cannot consume the next turn's usage.
     boundary: Option<u64>,
+    // Concurrent tasks share the conversation UUID. Keep fingerprints of
+    // the full UUID/slug in this pane's cursor, never task or system text.
+    jobs: std::collections::BTreeSet<u64>,
 }
 
 fn agy_input(row: &Value) -> Option<u64> {
     row["input_tokens"].as_u64()?.checked_add(row["cache_read_tokens"].as_u64()?)
+}
+
+fn agy_job(row: &Value) -> Option<(u64, bool)> {
+    use std::hash::{Hash, Hasher};
+    let (id, started) = match (row["type"].as_str()?, row["source"].as_str()?, row["status"].as_str()?) {
+        ("GENERIC", "MODEL", "RUNNING") => {
+            let line = row["content"].as_str()?.lines().nth(1)?;
+            (line.strip_prefix("Tool is running as a background task with task id: ")?, true)
+        }
+        ("SYSTEM_MESSAGE", "SYSTEM", "DONE") => {
+            // Only the envelope identifies the sender. A command's stdout
+            // may quote another task or include a still-running notice.
+            let line = row["content"].as_str()?.lines().nth(3)?;
+            let (_, rest) = line.strip_prefix("[Message] timestamp=")?.split_once(" sender=")?;
+            let (sender, meta) = rest.split_once(" priority=")?;
+            let (_, result) = meta.split_once(" content=Task id \"")?;
+            let status = result.strip_prefix(sender)?.strip_prefix("\" ")?;
+            if !matches!(status, "finished with result:" | "was canceled with result:") {
+                return None;
+            }
+            (sender, false)
+        }
+        _ => return None,
+    };
+    let (session, slug) = id.split_once('/')?;
+    if !valid_id(session) || slug.is_empty() || slug.len() > 128 ||
+        !slug.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+        return None;
+    }
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    id.hash(&mut hash);
+    Some((hash.finish(), started))
 }
 
 impl Poll {
@@ -639,9 +709,17 @@ impl Poll {
             self.latest = tokens;
         }
 
+        if cli == "agy" {
+            if let Some((id, started)) = agy_job(row) {
+                if started { self.jobs.insert(id); } else { self.jobs.remove(&id); }
+            }
+        }
         let start = out.len();
         parse_public(cli, row, out);
-        for entry in &out[start..] {
+        for entry in &mut out[start..] {
+            if !self.jobs.is_empty() && entry["phase"] == "candidate" {
+                entry["phase"] = json!("progress");
+            }
             if entry["role"] == "event" && entry["text"] == "Context compacted" {
                 let before = match cli {
                     "codex" => self.latest,
@@ -748,6 +826,10 @@ fn read_chat(cli: &str, path: &Path, previous: &str) -> Result<Value, String> {
         reset = false;
         poll.latest = parts.next().and_then(|s| s.parse().ok()).unwrap_or_default();
         poll.boundary = parts.next().and_then(|s| s.parse().ok());
+        if cli == "agy" {
+            poll.jobs = parts.next().unwrap_or_default().split(',')
+                .filter_map(|s| u64::from_str_radix(s, 16).ok()).collect();
+        }
     }
     let start = if reset {
         size.saturating_sub(TAIL)
@@ -771,7 +853,8 @@ fn read_chat(cli: &str, path: &Path, previous: &str) -> Result<Value, String> {
         .map_err(|e| e.to_string())?;
     let committed = start + lines(cli, &bytes, start, partial, &mut rows, Some(&mut poll));
     let boundary = poll.boundary.map(|n| n.to_string()).unwrap_or_default();
-    let cursor = format!("{committed}:{}:{boundary}{suffix}", poll.latest);
+    let jobs = poll.jobs.iter().map(|id| format!("{id:x}")).collect::<Vec<_>>().join(",");
+    let cursor = format!("{committed}:{}:{boundary}:{jobs}{suffix}", poll.latest);
     let truncated = rows.len() > KEEP || (reset && size > TAIL);
     if rows.len() > KEEP {
         rows.drain(..rows.len() - KEEP);
@@ -782,13 +865,14 @@ fn read_chat(cli: &str, path: &Path, previous: &str) -> Result<Value, String> {
         previous.extend(rows);
         rows = previous;
     }
-    let status = if reset && rows.iter().all(|row| row["role"] == "complete") {
+    let status = if reset && rows.iter().all(|row| row["role"] == "complete" || row["role"] == "continuation") {
         "empty"
     } else {
         "available"
     };
     Ok(json!({"cursor":cursor,"status":status,
-        "reset":reset,"truncated":truncated,"messages":rows,"activity":poll.activity}))
+        "reset":reset,"truncated":truncated,"messages":rows,"activity":poll.activity,
+        "backgroundRunning":!poll.jobs.is_empty()}))
 }
 
 /// Requested ids come from the scoped session list. A batch never launches
@@ -938,33 +1022,108 @@ pub async fn composer_model_defaults(cli: String, backend: String, distro: Optio
     }).await.map_err(|e| e.to_string())?
 }
 
-// Read the backend's own Codex catalog. Only picker metadata crosses IPC.
+// The model cache is shared by CLI versions. A second installation can
+// replace it with a smaller catalog that omits the running pane's model.
+fn codex_picker_models(data: &Value) -> Vec<Value> {
+    let mut seen = std::collections::HashSet::new();
+    let safe = |s: &str| s.len() <= 101 && s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    data["models"].as_array().into_iter().flatten().filter_map(|m| {
+        if m["visibility"] != "list" { return None; }
+        let id = m["slug"].as_str().filter(|s| safe(s))?;
+        if !seen.insert(id.to_ascii_lowercase()) { return None; }
+        let name = m["display_name"].as_str().map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 200 && !s.chars().any(char::is_control))
+            .unwrap_or(id);
+        let mut efforts = Vec::new();
+        for level in m["supported_reasoning_levels"].as_array().into_iter().flatten() {
+            if let Some(e) = level["effort"].as_str().or_else(|| level.as_str()).filter(|s| safe(s)) {
+                if !efforts.contains(&e) { efforts.push(e); }
+            }
+        }
+        let default = m["default_reasoning_level"].as_str().filter(|s| efforts.contains(s));
+        let fast = m["service_tiers"].as_array().into_iter().flatten().any(|t| t["id"] == "priority")
+            || m["additional_speed_tiers"].as_array().into_iter().flatten().any(|t| t == "fast");
+        Some(json!({"id":id,"name":name,"efforts":efforts,"defaultEffort":default,"fast":fast}))
+    }).collect()
+}
+
+fn codex_catalog(live: Option<String>, cache: impl FnOnce() -> Option<Value>) -> Result<Value, String> {
+    if let Some(data) = live.and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+        // Never union different versions or expose account-hidden models.
+        if data["models"].is_array() {
+            return Ok(json!({"models":codex_picker_models(&data),"cached":false}));
+        }
+    }
+    let data = cache().ok_or("Could not read the Codex model list")?;
+    let models = codex_picker_models(&data);
+    if models.is_empty() { return Err("No cached Codex models".into()); }
+    Ok(json!({"models":models,"cached":true}))
+}
+
 #[tauri::command]
 pub async fn composer_codex_models(
     backend: String,
     distro: Option<String>,
-) -> Result<Vec<Value>, String> {
+    host: Option<String>,
+    username: Option<String>,
+    identity_file: Option<String>,
+    shell: Option<String>,
+) -> Result<Value, String> {
+    use crate::cli_install::{model_catalog, AiCli};
     tauri::async_runtime::spawn_blocking(move || {
-        let root = session_root("codex", &backend, distro.as_deref()).ok_or("Missing CLI profile")?;
-        let file = File::open(root.join("models_cache.json")).map_err(|e| e.to_string())?;
-        let data: Value = serde_json::from_reader(std::io::BufReader::new(file.take(16*1024*1024)))
-            .map_err(|e| e.to_string())?;
-        Ok(data["models"].as_array().into_iter().flatten()
-            .filter(|m| m["visibility"] == "list")
-            .map(|m| json!({
-                "id": m["slug"], "name": m["display_name"],
-                "defaultEffort": m["default_reasoning_level"],
-                "efforts": m["supported_reasoning_levels"].as_array().into_iter().flatten()
-                    .filter_map(|l| l["effort"].as_str()).collect::<Vec<_>>(),
-                "fast": m["service_tiers"].as_array().into_iter().flatten().any(|t| t["id"] == "priority")
-                    || m["additional_speed_tiers"].as_array().into_iter().flatten().any(|t| t == "fast"),
-            })).collect())
+        let live = model_catalog::read(AiCli::Codex, &backend, distro.clone(), host, username, identity_file, shell);
+        codex_catalog(live.ok(), || {
+            // No local cache lookup for a remote host.
+            if backend == "ssh" { return None; }
+            let root = session_root("codex", &backend, distro.as_deref())?;
+            let file = File::open(root.join("models_cache.json")).ok()?;
+            serde_json::from_reader(std::io::BufReader::new(file.take(16*1024*1024))).ok()
+        })
     }).await.map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_live_picker_supersedes_a_smaller_shared_cache_and_keeps_real_efforts() {
+        let live = json!({"models":[
+            {"slug":"gpt-6.3-astra","display_name":"GPT-6.3-Astra","visibility":"list",
+                "supported_reasoning_levels":[{"effort":"high"},{"effort":"ultra"},{"effort":"persistent"}],
+                "default_reasoning_level":"ultra","service_tiers":[{"id":"priority"}],"instructions":"private"},
+            {"slug":"gpt-6.2-sol","visibility":"list","additional_speed_tiers":["fast"]},
+            {"slug":"gpt-6-astra","visibility":"list"},
+            {"slug":"gpt-5.6-luna","visibility":"list"},
+            {"slug":"gpt-reserve","visibility":"hide"},
+            {"slug":"codex-auto-review","visibility":"hide"},
+            {"slug":"bad;command","visibility":"list"},
+            {"slug":"gpt-6.3-astra","visibility":"list"}
+        ]});
+        let result = codex_catalog(Some(live.to_string()), || panic!("must not use a stale cache")).unwrap();
+        assert_eq!(result["cached"], false);
+        assert_eq!(result["models"].as_array().unwrap().len(), 4);
+        assert_eq!(result["models"][0], json!({"id":"gpt-6.3-astra","name":"GPT-6.3-Astra",
+            "efforts":["high","ultra","persistent"],"defaultEffort":"ultra","fast":true}));
+        assert_eq!(result["models"][1]["fast"], true);
+        assert_eq!(result["models"][1]["name"], "gpt-6.2-sol");
+        assert!(!result.to_string().contains("private"));
+    }
+
+    #[test]
+    fn codex_picker_falls_back_only_for_failed_catalog_reads() {
+        let cache = || Some(json!({"models":[{"slug":"cached","visibility":"list"}]}));
+        for failure in [None, Some("bad json".into()), Some("{}".into())] {
+            let result = codex_catalog(failure, cache).unwrap();
+            assert_eq!(result["cached"], true);
+            assert_eq!(result["models"][0]["id"], "cached");
+        }
+        let empty = codex_catalog(Some(r#"{"models":[]}"#.into()), cache).unwrap();
+        assert_eq!(empty["models"], json!([]));
+        assert_eq!(empty["cached"], false);
+        assert!(codex_catalog(None, || None).is_err());
+    }
 
     #[test]
     fn agy_note_delivery_accepts_only_known_modes() {
@@ -1172,6 +1331,26 @@ secret = "private"
     }
 
     #[test]
+    fn codex_async_updates_and_answers_are_never_standalone_final_responses() {
+        let mut out = vec![];
+        codex(&mut out, &json!({"type":"response_item","payload":{"type":"message","role":"assistant",
+            "phase":"final_answer","delivery":"async","content":"Checking the build"}}));
+        codex(&mut out, &json!({"type":"response_item","payload":{"type":"function_call",
+            "name":"request_user_input_async","arguments":"private"}}));
+        let reply = json!([{"question":"Which option?", "answer":"Use B", "questionItemId":"private"}]);
+        let text = format!("<send_user_message_question_reply>\n{reply}\n</send_user_message_question_reply>");
+        codex(&mut out, &json!({"type":"event_msg","payload":{"type":"item_completed","item":{
+            "type":"UserMessage","content":[{"type":"input_text","text":text}]
+        }}}));
+        codex(&mut out, &json!({"type":"event_msg","payload":{"type":"user_message",
+            "message":"<send_user_message_question_reply>invalid"}}));
+        assert_eq!(out, [
+            json!({"role":"assistant","text":"Checking the build","phase":"progress"}),
+            json!({"role":"user","text":"Use B","question":"Which option?"}),
+        ]);
+    }
+
+    #[test]
     fn codex_distinguishes_progress_and_final_without_repeating_completion_text() {
         let mut out = vec![];
         for phase in ["commentary", "partial_answer", "final_answer", "analysis"] {
@@ -1182,7 +1361,7 @@ secret = "private"
         assert_eq!(out, vec![
             json!({"role":"assistant","text":"same","phase":"progress"}),
             json!({"role":"assistant","text":"same","phase":"progress"}),
-            json!({"role":"assistant","text":"same","phase":"final"}),
+            json!({"role":"assistant","text":"same","phase":"candidate"}),
         ]);
         for kind in ["task_complete", "turn_complete"] {
             let mut next = vec![];
@@ -1216,7 +1395,56 @@ secret = "private"
     }
 
     #[test]
-    fn agy_finished_tool_steps_are_progress() {
+    fn agy_background_work_survives_poll_boundaries_and_never_leaks_into_chat() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("made-agy-{}.jsonl", uuid::Uuid::new_v4()));
+        let mut file = File::create(&path).unwrap();
+        let session = "01234567-89ab-4cde-8abc-0123456789ab";
+        let start = |name| json!({"type":"GENERIC","source":"MODEL","status":"RUNNING",
+            "content":format!("time\nTool is running as a background task with task id: {session}/{name}\nprivate")});
+        let notice = |name, status| json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE",
+            "content":format!("private\n\n<message>\n[Message] timestamp=now sender={session}/{name} priority=normal content=Task id \"{session}/{name}\" {status}\nprivate")});
+        let answer = |text| json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+            "content":text,"tool_calls":[]});
+        let mut cursor = String::new();
+        let mut append = |rows: Vec<Value>| {
+            for row in rows { writeln!(file, "{row}").unwrap(); }
+            let batch = read_chat("agy", &path, &cursor).unwrap();
+            assert!(!batch.to_string().contains("private"));
+            assert!(!batch.to_string().contains(session));
+            cursor = batch["cursor"].as_str().unwrap().to_string();
+            batch
+        };
+        let started = append(vec![start("render-frame"), start("test-suite")]);
+        assert_eq!(started["backgroundRunning"], true);
+        let update = append(vec![answer("First report")]);
+        assert_eq!(update["messages"][0]["phase"], "progress");
+        let later = append(vec![notice("render-frame", "finished with result:"),
+            notice("test-suite", "still running"), answer("Second report")]);
+        assert_eq!(later["backgroundRunning"], true);
+        assert_eq!(later["messages"][2]["phase"], "progress");
+        let done = append(vec![notice("test-suite", "was canceled with result:"), answer("Actual answer")]);
+        assert_eq!(done["backgroundRunning"], false);
+        assert_eq!(done["messages"][0], json!({"role":"continuation","text":""}));
+        assert_eq!(done["messages"][1]["phase"], "candidate");
+        drop(file);
+        let replay = read_chat("agy", &path, "").unwrap();
+        std::fs::remove_file(path).unwrap();
+        let phases: Vec<_> = replay["messages"].as_array().unwrap().iter()
+            .filter_map(|row| row["phase"].as_str()).collect();
+        assert_eq!(phases, ["progress", "progress", "candidate"]);
+    }
+
+    #[test]
+    fn agy_checklist_updates_invalidate_an_earlier_reply_without_showing_a_tool_call() {
+        let mut out = vec![];
+        agy(&mut out, &json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+            "tool_calls":[{"name":"update_steps","args":{"steps":[]}}]}));
+        assert_eq!(out, [json!({"role":"continuation","text":""})]);
+    }
+
+    #[test]
+    fn agy_finished_steps_are_progress_or_provisional_answers() {
         let mut out = vec![];
         agy(&mut out, &json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
             "content":"Checking","tool_calls":[{"id":"a","name":"search"}]}));
@@ -1225,7 +1453,7 @@ secret = "private"
         assert_eq!(out, vec![
             json!({"role":"assistant","text":"Checking","phase":"progress"}),
             json!({"role":"command","id":"a","text":"search","action":"search"}),
-            json!({"role":"assistant","text":"Answer","phase":"final"}),
+            json!({"role":"assistant","text":"Answer","phase":"candidate"}),
         ]);
     }
 
@@ -1345,9 +1573,10 @@ secret = "private"
             out,
             vec![
                 json!({"role":"user","text":"Check the build"}),
+                json!({"role":"continuation","text":""}),
                 json!({"role":"command","id":null,"text":"npm run build","action":"command"}),
                 json!({"role":"image","id":null,"text":"Viewed image","images":[{"path":"/tmp/shot.png"}]}),
-                json!({"role":"assistant","text":"Passed","phase":"final"}),
+                json!({"role":"assistant","text":"Passed","phase":"candidate"}),
             ]
         );
     }

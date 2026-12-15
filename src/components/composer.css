@@ -174,33 +174,25 @@
 .mc-picker .mc-model-dialog {
   position: absolute; right: min(12cqw, 80px); bottom: 36px; z-index: 30;
   display: flex; flex-direction: column; width: min(416px, 100% - min(12cqw, 80px));
-  height: min(295px, 100cqh - 85px); border: 1px solid #313131; border-radius: 10px;
+  /* Keep the search field still while filtering. Only the list scrolls. */
+  height: min(calc(var(--mc-model-count) * 36px + 78px), 100cqh - 85px);
+  border: 1px solid #313131; border-radius: 10px;
   background: #0c0c0c; box-shadow: 0 15px 40px #0006; overflow: hidden;
 }
-.mc-picker .mc-model-dialog[data-provider="agy"] {
-  /* Keep the search field still while filtering. Short panes scroll the list. */
-  --mc-picker-chrome: 38px;
-  height: min(calc(var(--mc-model-count) * 36px + var(--mc-picker-chrome)), 100cqh - 85px);
-}
-.mc-picker .mc-model-dialog[data-provider="agy"]:has(.mc-effort) {
-  --mc-picker-chrome: 78px;
-}
-.mc-model-dialog label, .mc-catalog, .mc-effort { display: flex; }
+.mc-model-dialog label, .mc-effort { display: flex; }
 .mc-model-dialog label { gap: 8px; align-items: center; padding: 0 11px; height: 36px; flex-shrink: 0; border-bottom: 1px solid #242424; color: var(--mc-dim); }
 .mc-model-dialog label input { flex: 1; min-width: 0; color: #eee; outline: none; background: transparent; }
-.mc-catalog { flex: 1; min-height: 0; }
-.mc-catalog aside { padding: 4px 6px; border-right: 1px solid #242424; }
-.mc-catalog aside svg { box-sizing: content-box; padding: 6px; background: #1c1c1c; border-radius: 8px; }
-.mc-models { flex: 1; overflow: auto; scrollbar-color: #444 transparent; scrollbar-width: thin; }
+.mc-models { flex: 1; min-height: 0; overflow: auto; scrollbar-color: #444 transparent; scrollbar-width: thin; }
 .mc-surface .mc-models button {
-  width: 100%; justify-content: space-between; padding: 0 11px; height: 36px; border-radius: 0; font-weight: 550; text-align: left;
+  display: flex; width: 100%; justify-content: space-between; padding: 0 11px; height: 36px; border-radius: 0; font-weight: 550; text-align: left;
 }
 .mc-surface .mc-models button.highlight { background: #292929; }
 .mc-models p { color: var(--mc-dim); margin: 12px; }
 .mc-effort { border-top: 1px solid #242424; gap: 10px; height: 40px; padding: 0 10px; align-items: center; flex-shrink: 0; font-size: calc(var(--mc-scale) * 12px); }
-.mc-effort strong { min-width: 40px; }
+.mc-provider { display: inline-flex; flex: none; align-items: center; color: #cecece; }
+.mc-effort strong { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .mc-rail {
-  position: relative; flex: 1; max-width: 192px; height: 16px; padding: 0 9px;
+  position: relative; flex: 1; min-width: 36px; max-width: 192px; height: 16px; padding: 0 9px;
   border-radius: 99px; display: flex; justify-content: space-between; align-items: center;
   background: linear-gradient(to right,#e5e5e5 var(--level),#383838 var(--level));
 }
@@ -208,6 +200,8 @@
 .mc-rail input { appearance: none; cursor: pointer; position: absolute; inset: -4px 0; width: 100%; background: transparent; margin: 0; }
 .mc-rail input::-webkit-slider-thumb { appearance: none; width: 24px; height: 24px; border-radius: 50%; background: #191919; border: 1px solid #707070; }
 .mc-surface .mc-effort button { margin-left: auto; padding: 1px 9px; color: #aaa; border: 1px solid var(--mc-line); }
+.mc-surface .mc-effort button.mc-refresh { border: 0; padding: 4px; color: var(--mc-dim); }
+.mc-surface .mc-effort button + button { margin-left: 0; }
 .mc-surface .mc-effort button[aria-pressed=true] { background: #363636; color: white; }
 .mc-model[aria-busy=true] { opacity: .7; }
 .mc-rail input { touch-action: none; }
@@ -395,7 +389,7 @@
 .mc-commands > summary:has(.mc-command-preview) > span:first-of-type { flex: none; color: #c1c1c1; }
 .mc-commands[open] > summary .mc-command-preview { display: none; }
 .mc-commands article { margin: 6px 0 6px 18px; }
-.mc-question, .mc-activity, .mc-approval, .mc-steps {
+.mc-question, .mc-ask, .mc-activity, .mc-approval, .mc-steps {
   align-self: stretch; margin: 0 var(--mc-dock-gutter); min-width: 0; overflow-wrap: anywhere;
 }
 .mc-activity {
@@ -510,6 +504,61 @@
 .mc-approval-confirm { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 12px; justify-content: flex-end; }
 .mc-approval-confirm p { flex: 1 0 100%; margin: 0; white-space: pre-wrap; user-select: text; }
 .mc-surface .mc-approval-confirm button { border: 1px solid #545454; padding: 6px 12px; }
+.mc-quoted-question {
+  border-inline-start: 2px solid #474747; margin-bottom: 8px; padding-inline-start: 10px;
+  color: #b7b7b7; font-size: .94em;
+}
+.mc-ask {
+  flex: none; display: flex; flex-direction: column; min-height: 0;
+  max-height: min(60cqh, 480px); margin-top: 8px; overflow: auto;
+  background: #1f1f1f; border: 1px solid #525252; border-radius: 14px;
+  scrollbar-color: #494949 transparent; scrollbar-width: thin;
+}
+.mc-ask header, .mc-ask footer, .mc-ask-pages, .mc-ask-pending {
+  display: flex; align-items: center; gap: 7px;
+}
+.mc-ask header { flex: none; padding: 8px 11px 8px 14px; background: #303030; align-items: flex-start; }
+.mc-ask header > svg { margin-top: 4px; }
+.mc-ask strong { min-width: 0; margin-right: auto; line-height: 1.5; font-weight: 580; }
+.mc-ask header strong { padding: 2px 0; user-select: text; }
+.mc-ask-pages { flex: none; gap: 2px; color: #bcbcbc; font-size: .92em; font-variant-numeric: tabular-nums; }
+.mc-ask-pages span { margin-right: 4px; }
+.mc-surface .mc-ask header button { flex: none; width: 24px; height: 24px; color: #bbb; }
+.mc-surface .mc-ask header button:disabled { opacity: .35; }
+.mc-surface .mc-ask header button:hover:not(:disabled) { background: #414141; }
+.mc-ask-options { display: grid; gap: 6px; padding: 10px 14px 0; }
+.mc-surface .mc-ask-options button, .mc-ask-options label {
+  display: flex; width: 100%; min-width: 0; align-items: center; justify-content: flex-start;
+  gap: 10px; min-height: 40px; padding: 9px 12px; text-align: left;
+  border-radius: 10px; background: #282828;
+}
+.mc-surface .mc-ask-options button:hover:not(:disabled) { background: #343434; }
+.mc-ask-options button > span {
+  align-self: flex-start; flex: none; display: grid; place-items: center;
+  font-size: .92em; width: 22px; height: 22px; border: 1px solid #484848; border-radius: 7px; background: #323232;
+}
+.mc-ask-options small { margin-left: 7px; color: #80dfac; font-weight: 600; }
+.mc-ask-options label { color: #bbb; cursor: text; padding-inline: 16px; gap: 14px; }
+.mc-ask-options label:focus-within { outline: 1px solid #818181; }
+.mc-ask-options input { flex: 1; min-width: 0; background: transparent; color: #eee; font: inherit; outline: none; }
+.mc-ask-options input::placeholder { color: #adadad; }
+.mc-ask footer { padding: 12px 14px 14px; justify-content: flex-end; }
+.mc-surface .mc-ask footer button, .mc-surface .mc-ask-pending button {
+  min-width: 92px; min-height: 32px; border: 1px solid #3e3e3e; border-radius: 9px; padding: 4px 14px; font-weight: 550;
+}
+.mc-surface .mc-ask footer button[data-filled] { background: #e6e6e6; color: #171717; }
+.mc-surface .mc-ask footer button[data-filled]:hover:not(:disabled) { background: #fff; color: #111; }
+.mc-ask-pending { flex-direction: row; padding: 12px; }
+.mc-ask-pending span { flex: 1; min-width: 0; }
+.mc-ask[aria-busy=true] .mc-ask-options { opacity: .75; }
+@container (max-width: 420px) {
+  .mc-ask header { display: grid; grid-template-columns: auto 1fr auto; }
+  .mc-ask header strong { grid-column: 2 / -1; }
+  .mc-ask header > button { grid-column: 3; }
+  .mc-ask-pages { grid-column: 2; }
+  .mc-ask-options { padding-inline: 8px; }
+  .mc-ask-pending { flex-wrap: wrap; }
+}
 .mc-question { flex-shrink: 0; border: 1px solid #555; background: #202020; border-radius: 14px; overflow: auto; max-height: 80%; }
 .mc-question header, .mc-question footer { display: flex; align-items: center; gap: 10px; padding: 9px 14px; }
 .mc-question header { background: #303030; }
@@ -543,7 +592,6 @@
   .mc-permission-menu { bottom: 100%; }
 }
 @container (max-width: 300px) {
-  .mc-catalog aside { display: none; }
   .mc-meter-row { gap: 6px; }
 }
 @container (max-width: 240px) {

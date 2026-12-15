@@ -1,15 +1,14 @@
 import { changeLive, type ChangeKind } from "../lib/composer-control";
 import { activeAgyModel, agyLabel, agyModels, agySelection, agyVariant, matchesAgyChoice, type AgyEntry } from "../lib/agy-models";
-import { cliTarget, serverById } from "../lib/cli-availability";
+import { AI_CLI_LABEL, cliTarget, isAiCli, serverById } from "../lib/cli-availability";
 import { pickExecShell } from "../lib/remote-cli-shells";
 import type { Screen } from "../hooks/useComposerScreen";
 import { useAppStore } from "../store";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { LuCheck, LuChevronDown, LuSearch, LuZap } from "react-icons/lu";
+import { LuCheck, LuChevronDown, LuRefreshCw, LuSearch, LuZap } from "react-icons/lu";
 import { SiClaude, SiOpenai } from "react-icons/si";
 import { AntigravityIcon } from "./AntigravityIcon";
-import { getCachedDistro } from "../lib/wsl-cache";
 import { confirmAction } from "../lib/prompt-modal";
 import { getTerminalActions } from "../lib/terminal-actions";
 import { builtinModels, choiceFromArgs, modelArgs, validSlug, type ComposerModel, type ModelChoice } from "../lib/composer-models";
@@ -43,30 +42,35 @@ interface PickerProps extends ComposerTarget {
 
 // A visible pane can warm the list before the user opens the picker. Share
 // concurrent requests only within the same CLI target, never across hosts.
-const catalogs = new Map<string, { expires: number; request: Promise<ComposerModel[]> }>();
+type Catalog = { models: ComposerModel[]; cached: boolean };
+const catalogs = new Map<string, { expires: number; request: Promise<Catalog> }>();
 
-function readAgyModels(backend: TerminalBackend, serverId?: string) {
+function readModels(cli: "agy" | "codex", backend: TerminalBackend, serverId?: string) {
   const server = serverById(serverId);
   if ((backend === "ssh" || serverId) && (!server || server.authMethod !== "ssh-key" || !server.sshKeyPath)) {
     return Promise.reject(new Error("No noninteractive SSH connection"));
   }
   const target = cliTarget(server ? "ssh" : backend, server);
-  if (server) target.shell = pickExecShell(server.detectedCliShells ?? null, "agy") ?? target.shell;
-  const key = JSON.stringify(target);
+  if (server) target.shell = pickExecShell(server.detectedCliShells ?? null, cli) ?? target.shell;
+  const key = JSON.stringify([cli, target]);
   const now = Date.now();
   for (const [k, item] of catalogs) if (item.expires <= now) catalogs.delete(k);
   const cached = catalogs.get(key);
   if (cached) return cached.request;
-  const request = invoke<AgyEntry[]>("composer_agy_models", { ...target })
-    .then(agyModels)
-    .then(models => {
-      if (!models.length) throw new Error("Empty Antigravity catalog");
-      return models;
-    })
-    .catch(error => {
-      if (catalogs.get(key)?.request === request) catalogs.delete(key);
-      throw error;
-    });
+  const source = cli === "agy"
+    ? invoke<AgyEntry[]>("composer_agy_models", { ...target })
+      .then(entries => ({ models: agyModels(entries), cached: false }))
+    : invoke<Catalog>("composer_codex_models", { ...target });
+  const request = source.then(result => {
+    if (!result.models.length) throw new Error("Empty model catalog");
+    // A Codex cache file is shared by installed versions. Deduplicate
+    // concurrent reads, but refresh on every subsequent picker opening.
+    if (cli === "codex" && catalogs.get(key)?.request === request) catalogs.delete(key);
+    return result;
+  }).catch(error => {
+    if (catalogs.get(key)?.request === request) catalogs.delete(key);
+    throw error;
+  });
   catalogs.set(key, { request, expires: now + 60_000 });
   return request;
 }
@@ -81,6 +85,7 @@ export default function ComposerPicker({ terminalId, terminalType: cli, backend,
   const [filter, setFilter] = useState("");
   const [models, setModels] = useState<ComposerModel[]>(builtinModels[cli] ?? []);
   const [loading, setLoading] = useState(false);
+  const [cached, setCached] = useState(false);
   const [retry, setRetry] = useState(0);
   const label = useRef<HTMLButtonElement>(null);
   const observed = useRef(liveModel);
@@ -94,6 +99,7 @@ export default function ComposerPicker({ terminalId, terminalType: cli, backend,
   const fast = confirmed?.fast ?? liveFast ?? !!state.args?.includes("service_tier=fast");
   const [highlight, setHighlight] = useState(0);
   const Logo = cli === "codex" ? SiOpenai : cli === "claude" ? SiClaude : AntigravityIcon;
+  const provider = isAiCli(cli) ? AI_CLI_LABEL[cli] : "CLI";
   const reported = liveModel?.id || context?.model || state.launchedModel?.id || "";
   const active = confirmed?.choice.id || reported;
   const current = (cli === "agy" ? activeAgyModel(models, active) :
@@ -116,18 +122,25 @@ export default function ComposerPicker({ terminalId, terminalType: cli, backend,
   const custom = !shown.length && !loading && validSlug(filter) && (cli !== "agy" || !models.length);
   const customModel = { id: filter, name: filter, efforts: [] };
 
+  // A stale/offline catalog must not replace the live selection with its
+  // first item or offer reasoning levels the CLI never advertised.
+  const unlisted = cli === "codex" && !!active && !current;
+  const footer = [unlisted ? modelName : "", effortName(level || activeEffort || "")].filter(Boolean).join(" · ") || provider;
   const prefetch = cli === "agy" && isTabActive && state.chat && state.ready && !!liveModel?.id;
+
   useEffect(() => {
-    if (cli === "agy" ? !open && !prefetch : cli !== "codex" || backend === "ssh" || !open) return;
+    if ((cli !== "agy" && cli !== "codex") || (!open && !prefetch)) return;
     let live = true;
     setLoading(true);
-    const request = cli === "agy" ? readAgyModels(backend, serverId) :
-      invoke<ComposerModel[]>("composer_codex_models", { backend, distro: getCachedDistro() })
-        .then(rows => rows.filter(m => validSlug(m.id) && typeof m.name === "string")
-          .map(m => ({ ...m, efforts: m.efforts.filter(validSlug) })));
-    request.then(rows => { if (live) setModels(rows); })
-      .catch(() => { if (live) setModels([]); })
-      .finally(() => { if (live) setLoading(false); });
+    readModels(cli, backend, serverId).then(result => {
+      if (!live) return;
+      setModels(result.models);
+      setCached(result.cached);
+    }).catch(() => {
+      if (!live) return;
+      setModels([]);
+      setCached(false);
+    }).finally(() => { if (live) setLoading(false); });
     return () => { live = false; };
   }, [open, backend, cli, serverId, prefetch, retry]);
 
@@ -243,17 +256,18 @@ export default function ComposerPicker({ terminalId, terminalType: cli, backend,
       disabled={!state.ready || blocked} aria-busy={changing.current}
       data-tooltip={[modelName, effortName(activeEffort || "")].filter(Boolean).join(" · ")}
       onClick={() => {
-      setOpen(!open); setFilter(""); setHighlight(0); setEffort(""); dragging.current = false;
-    }}>
+        setOpen(!open); setFilter(""); setHighlight(0); setEffort(""); dragging.current = false;
+      }}>
       <Logo size={12}/><strong>{modelName}</strong>
       {activeEffort && <span>{effortName(activeEffort)}</span>}<LuChevronDown size={12}/>
     </button>
     {open && <div role="dialog" aria-label="Model and effort" data-mc-popup data-provider={cli} className="mc-model-dialog"
-      style={cli === "agy" ? { "--mc-model-count": models.length || 5 } as React.CSSProperties : undefined}
+      style={{ "--mc-model-count": Math.min(9, models.length || 4) } as React.CSSProperties}
       onKeyDown={e => {
         if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setOpen(false); }
       }}>
-      <label><LuSearch size={14}/><input autoFocus value={filter} placeholder={cli === "agy" ? "Search Antigravity models…" : "Search all models and agents..."}
+      <label><LuSearch size={14}/><input autoFocus value={filter} aria-label="Search models"
+        placeholder={`Search ${cli === "agy" ? "Antigravity" : cli === "claude" ? "Claude" : "Codex"} models…`}
         onChange={e => { setFilter(e.target.value); setHighlight(0); }}
         onKeyDown={e => {
           if (e.key === "Enter") {
@@ -266,23 +280,22 @@ export default function ComposerPicker({ terminalId, terminalType: cli, backend,
             box.current?.querySelectorAll(".mc-models button")[next]?.scrollIntoView({ block: "nearest" });
           }
         }}/></label>
-      <div className="mc-catalog">
-        <aside><Logo size={18}/></aside>
-        <div className="mc-models" aria-busy={loading}>
-          {shown.map((m, i) => <button key={m.id} onPointerMove={() => setHighlight(i)}
-            aria-current={current?.id === m.id} className={highlight === i ? "highlight" : ""} onClick={() => select(m)}>
-            {m.name}{current?.id === m.id && <LuCheck size={14}/>}
-          </button>)}
-          {!shown.length && (loading ? <p role="status">Reading CLI models…</p>
-            : custom ? <button onClick={() => select(customModel)}>Use {filter}</button>
-            : cli === "agy" && !models.length ? <>
-              <p role="status">Couldn’t load Antigravity models. Check sign-in or enter an exact model ID.</p>
-              <button onClick={() => setRetry(n => n + 1)}>Retry</button>
-            </> : <p>{cli === "agy" ? "No matching models." : "Enter an exact model ID to use it."}</p>)}
-        </div>
+      <div className="mc-models" aria-busy={loading}>
+        {shown.map((m, i) => <button key={m.id} onPointerMove={() => setHighlight(i)}
+          aria-current={current?.id === m.id} className={highlight === i ? "highlight" : ""} onClick={() => select(m)}>
+          {m.name}{current?.id === m.id && <LuCheck size={14}/>}
+        </button>)}
+        {!shown.length && (loading ? <p role="status">Reading CLI models…</p>
+          : custom ? <button onClick={() => select(customModel)}>Use {filter}</button>
+          : !models.length ? <>
+            <p role="status">Couldn’t load {provider} models. Check sign-in or enter an exact model ID.</p>
+            <button onClick={() => setRetry(n => n + 1)}>Retry</button>
+          </> : <p>{cli === "agy" ? "No matching models." : "Enter an exact model ID to use it."}</p>)}
       </div>
-      {((options.length > 0 && (cli !== "agy" || options.length > 1)) || current?.fast) && <div className="mc-effort">
-        {options.length > 0 && <><strong>{effortName(level)}</strong>
+      <div className="mc-effort">
+        <span className="mc-provider" data-tooltip={provider}><Logo size={16}/></span>
+        <strong>{footer}</strong>
+        {options.length > 1 && (
           <div className="mc-rail" style={{ "--level": (100 * options.indexOf(level) / Math.max(1, options.length - 1)) + "%" } as React.CSSProperties}>
             {options.map(o => <i key={o}/>)}
             <input aria-label="Reasoning effort" type="range" min={0} max={options.length - 1}
@@ -306,10 +319,14 @@ export default function ComposerPicker({ terminalId, terminalType: cli, backend,
                   keyTimer.current = setTimeout(() => commitEffort(index), 250);
                 }
               }}/>
-          </div></>}
+          </div>)}
+        {(cached || (unlisted && models.length > 0)) && <button type="button" className="mc-refresh" disabled={loading}
+          aria-label="Refresh models" data-tooltip={cached ? "Showing saved models. Retry the CLI lookup."
+            : "Current model missing from the list. Refresh Codex models."}
+          onClick={() => setRetry(n => n + 1)}><LuRefreshCw size={13}/></button>}
         {current?.fast && <button aria-pressed={fast} data-tooltip="Fast mode may cost more"
           onClick={() => void commit(current, "speed")}><LuZap size={12}/> Fast</button>}
-      </div>}
+      </div>
     </div>}
   </div>;
 }

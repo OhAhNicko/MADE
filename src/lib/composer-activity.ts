@@ -4,10 +4,14 @@ import type { AgyStep } from "./agy-steps";
  * rows. A spawn tool finishing does not mean its worker has finished. */
 export type ActivityUpdate =
   | { kind: "turn" | "end"; at?: number | string | null }
+  | { kind: "codexComplete" }
+  | { kind: "questions"; id: string; questions: QuestionHint[] }
   | { kind: "followup"; call: string }
   | { kind: "steps"; steps: AgyStep[] }
   | { kind: "start" | "interacted"; id: string; name: string; at?: number | string | null; call?: string }
   | { kind: "finish"; id: string };
+
+export interface QuestionHint { title: string; options: string[] }
 
 export interface RunningAgent {
   id: string;
@@ -22,6 +26,7 @@ export interface PaneActivity {
   live: boolean;
   ended: boolean;
   steps?: AgyStep[];
+  questions?: QuestionHint[];
 }
 
 export function emptyActivity(): PaneActivity {
@@ -42,6 +47,12 @@ export function updateActivity(previous: PaneActivity, updates: readonly Activit
     switch (event.kind) {
       case "turn":
         next = { ...emptyActivity(), startedAt: timestamp(event.at, now), live: !reset };
+        break;
+      case "questions":
+        next.questions = [...(next.questions ?? []), ...event.questions].slice(-32);
+        break;
+      case "codexComplete":
+        next = { ...emptyActivity(), agents: next.agents, ended: true };
         break;
       case "end":
         next = { ...emptyActivity(), ended: true };

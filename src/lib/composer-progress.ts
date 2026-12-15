@@ -37,6 +37,7 @@ export function turnProgress(rows: readonly ChatMessage[], cli: TerminalType, si
   let prompt: ChatMessage | undefined;
   let latest: ChatMessage | undefined;
   for (const row of rows) {
+    if (row.role === "user" && row.question) continue;
     if (row.role === "user" || (row.role === "event" && row.text === "Context cleared")) {
       pending.clear();
       prompt = row.role === "user" ? row : undefined;

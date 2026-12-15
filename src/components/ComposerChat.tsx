@@ -8,6 +8,10 @@ import { commandSummary, messageTime, progressLabel, screenAction, sentTime, tur
 import ComposerApproval from "./ComposerApproval";
 import ComposerSteps from "./ComposerSteps";
 import { checklist, screenChecklist } from "../lib/agy-steps";
+import { agyDisplayRows, agyEditorState, agyTail } from "../lib/agy-completion";
+import { hasOpenWork, responseRows } from "../lib/codex-completion";
+import type { QueueWriter } from "../lib/queue-transport";
+import CodexQuestions from "./CodexQuestions";
 import { emptyActivity, showActivity, updateActivity, type ActivityUpdate } from "../lib/composer-activity";
 import type { ComposerLinkTarget } from "../lib/composer-links";
 import { liveExchange, observeReply, queueTurn, reconcileTurns, visibleLiveRows, type LiveTurn, type Sent } from "../lib/composer-live";
@@ -30,7 +34,7 @@ import ComposerTurnRail from "./ComposerTurnRail";
 import { displayMessage, mergeMessages } from "../lib/composer-images";
 import { ChatImageProvider, ChatThumbnails } from "./ComposerChatImages";
 
-interface Batch { status?: "missing" | "empty" | "available"; cursor: string | null; reset: boolean; truncated?: boolean; messages: Message[]; activity?: ActivityUpdate[] }
+interface Batch { status?: "missing" | "empty" | "available"; cursor: string | null; reset: boolean; truncated?: boolean; backgroundRunning?: boolean; messages: Message[]; activity?: ActivityUpdate[] }
 export type { Sent };
 
 function SentMessage({ row }: { row: Message }) {
@@ -48,6 +52,7 @@ function SentMessage({ row }: { row: Message }) {
   return <article className="mc-sent" data-ctx-surface="composer-chat" data-ctx-label={row.text}
     onPointerEnter={refreshDate} onFocus={refreshDate}>
     <div className="mc-user">
+      {row.question && <div className="mc-quoted-question">{row.question}</div>}
       {row.images?.length ? <ChatThumbnails images={row.images}/> : null}
       {row.text && <div className={long && !full ? "mc-truncated" : ""}>{row.text}</div>}
       {long && <button aria-expanded={full} onClick={() => setFull(!full)}>{full ? "Show less" : "Show full message"}</button>}
@@ -102,7 +107,7 @@ type ChatProps = ComposerTarget & {
   visible: boolean;
   screen: Screen;
   read: () => Promise<Screen>;
-  write: (keys: string) => void;
+  write: QueueWriter;
   sent: Sent | null;
   sentImages: ChatImage[];
   showImages: boolean;
@@ -139,6 +144,8 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
   }), [target, backend, serverId]);
   const [busy, setBusy] = useState(false);
   const [activity, setActivity] = useState(emptyActivity);
+  const [backgroundRunning, setBackgroundRunning] = useState(false);
+  const [settledAnswer, setSettledAnswer] = useState<Message>();
   type ReadStatus = "loading" | "missing" | "empty" | "error" | "ready";
   const [status, setStatus] = useState<ReadStatus>("loading");
   const [attempt, setAttempt] = useState(0);
@@ -157,6 +164,8 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
   const cursor = useRef<string | null>(null);
   const mounted = useRef(false);
   const dialog = inspectDialog(screen.lines, terminalType);
+  const codexCard = dialog.kind === "codex-queued" || dialog.kind === "codex-question" || dialog.kind === "codex-review"
+    ? dialog : undefined;
   const signature = JSON.stringify(dialog);
   const terminal = useRef(openTerminal);
   terminal.current = openTerminal;
@@ -171,6 +180,8 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     cursor.current = null;
     setStatus("loading");
     setRows([]);
+    setBackgroundRunning(false);
+    setSettledAnswer(undefined);
     setActivity(emptyActivity());
     setOlderImages([]);
     // A first verified id belongs to this very turn. Any other switch
@@ -207,8 +218,17 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     if (rows.some(row => row.role === "user" && row.text.trim() === sent.text.trim())) setSent(null);
   }, [rows, liveTurns, sent, setSent]);
 
+  // Never synthesize Codex conversation rows from a scrolled TUI while
+  // a verified transcript is available. The grid also contains patch hunks.
+  const structured = terminalType === "codex" && !!sessionId && backend !== "ssh" &&
+    (status === "loading" || status === "ready" || rows.length > 0);
   useEffect(() => {
     if (!state.isCurrent()) return;
+    if (structured) {
+      terminalUsed.current = false;
+      lastFrame.current = screen;
+      return;
+    }
     if (!state.chat) terminalUsed.current = true;
     if (screen === lastFrame.current || !screen.bottom || !screen.lines.length) return;
     lastFrame.current = screen;
@@ -219,18 +239,18 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     const at = Date.now();
     const reveal = visible && state.chat && !document.hidden && follow.current;
     setLiveTurns(turns => observeReply(turns, rows, terminalType, screen.lines, direct, at, reveal));
-  }, [visible, state.chat, state.isCurrent, screen, terminalType, dialog.kind, rows, expectTranscript, sessionId]);
+  }, [visible, structured, state.chat, state.isCurrent, screen, terminalType, dialog.kind, rows, expectTranscript, sessionId]);
 
   useEffect(() => {
     mounted.current = visible;
     return () => { mounted.current = false; };
   }, [visible]);
   useEffect(() => {
-    if (!visible || state.permissionBusy || terminalType === "agy" || dialog.kind === "none" || (screen.bottom && dialog.kind === "question")) return;
+    if (!visible || state.permissionBusy || terminalType === "agy" || codexCard || dialog.kind === "none" || (screen.bottom && dialog.kind === "question")) return;
     // Allow a partial TUI redraw to finish before handing off to Terminal.
     const timer = setTimeout(() => terminal.current(), 450);
     return () => clearTimeout(timer);
-  }, [visible, dialog.kind, screen.bottom, terminalType, state.permissionBusy]);
+  }, [visible, dialog.kind, !!codexCard, screen.bottom, terminalType, state.permissionBusy]);
   useEffect(() => {
     if (!visible) return;
     const tick = () => setBusy(isTerminalActive(terminalId) ||
@@ -250,6 +270,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
       // A model or permission restart can reuse the same verified id.
       // Keep the transcript but discard the previous process's activity.
       cursor.current = null;
+      setBackgroundRunning(false);
       setActivity(emptyActivity());
       return;
     }
@@ -274,12 +295,15 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
         if (batch.status === "missing" || !batch.cursor) {
           cursor.current = null;
           setStatus("missing");
+          setBackgroundRunning(false);
           setActivity(emptyActivity());
         } else {
           const initial = !cursor.current;
           const live = !initial && !batch.reset && !catchingUp && visible && state.chat && !document.hidden && follow.current;
           catchingUp = document.hidden;
           cursor.current = batch.cursor;
+          // A background job can start without producing a visible chat row.
+          if (batch.backgroundRunning != null || initial || batch.reset) setBackgroundRunning(!!batch.backgroundRunning);
           // Completion can be the only update in this batch.
           if (initial || batch.reset || batch.activity?.length) {
             const now = Date.now();
@@ -331,33 +355,67 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
   // Keep the finished card and answer at their turn when the user sends
   // a follow-up. Before the CLI echoes the first request, show them last.
   const queueAnchor = useMemo<Message>(() => ({ role: "event", text: "" }), [queue.run?.id]);
-  const rendered = useMemo(() => visibleQueueChat([
-    ...archive, ...withChatNotices(rows, notices), ...visibleLiveRows(liveTurns),
-  ], queue.run?.id, queueAnchor).map(row => displayMessage(row, sentImages)),
-    [archive, rows, notices, liveTurns, sentImages, queue.run?.id, queueAnchor]);
+  const agy = terminalType === "agy";
+  const currentTurns = useMemo(() => {
+    const turns = agy || terminalType === "codex" ? reconcileTurns(liveTurns, rows) : liveTurns;
+    return structured ? turns.filter(turn => !turn.fromScreen) : turns;
+  }, [agy, structured, terminalType, liveTurns, rows]);
+  const timeline = useMemo(() => [
+    ...archive, ...withChatNotices(rows, notices), ...visibleLiveRows(currentTurns, structured),
+  ], [archive, rows, notices, currentTurns, structured]);
+  const editor = agy ? agyEditorState(screen, backgroundRunning) : undefined;
+  const candidate = agy ? agyTail(timeline) : undefined;
+  const idle = visible && state.ready && editor === "idle" && dialog.kind === "none";
+  useEffect(() => {
+    if (!candidate || editor === "working") {
+      setSettledAnswer(undefined);
+      return;
+    }
+    if (!idle || settledAnswer === candidate) return;
+    // Allow a redraw and a transcript poll to catch up. Waiting alone is
+    // never enough: the editor must be idle and all known jobs finished.
+    const timer = window.setTimeout(() => setSettledAnswer(candidate), 1000);
+    return () => window.clearTimeout(timer);
+  }, [candidate, editor, idle, settledAnswer]);
+
+  const confirmed = editor !== "working" && candidate === settledAnswer ? candidate : undefined;
+  const working = agy ? editor === "working" : screen.bottom && hasWorkingMarker(terminalType, screen.lines);
+  const fallbackBusy = terminalType === "codex" && !structured && busy && !activity.ended;
+  const openWork = !agy && (fallbackBusy || hasOpenWork(activity, working, dialog.kind !== "none"));
+  const rendered = useMemo(() => visibleQueueChat(
+    agy ? agyDisplayRows(timeline, confirmed) : responseRows(timeline, openWork), queue.run?.id, queueAnchor,
+  ).map(row => displayMessage(row, sentImages)),
+    [agy, timeline, confirmed, openWork, sentImages, queue.run?.id, queueAnchor]);
   useLayoutEffect(() => {
     displayed.current = rendered.filter(row => row !== queueAnchor);
-    livePreview.current = liveTurns[liveTurns.length - 1]?.reply;
-  }, [rendered, liveTurns, queueAnchor]);
+    const preview = liveTurns[liveTurns.length - 1]?.reply;
+    const tail = rendered[rendered.length - 1];
+    livePreview.current = preview && preview === timeline[timeline.length - 1] && tail?.text === preview.text
+      ? tail : undefined;
+  }, [rendered, liveTurns, queueAnchor, timeline]);
   const groups = useMemo(() => groupCommands(rendered), [rendered]);
   const turns = useMemo(() => conversationTurns(rendered), [rendered]);
   const mediaRows = useMemo(() => [
     ...olderImages, ...rendered, { role: "user" as const, text: "", images: sentImages },
   ], [olderImages, rendered, sentImages]);
-  const started = rows.length > 0 || liveTurns.length > 0 || activity.agents.length > 0 || !!activity.steps?.length;
-  const waiting = liveTurns.some(turn => !turn.reply);
+  const started = rows.length > 0 || currentTurns.length > 0 || activity.agents.length > 0 || !!activity.steps?.length;
+  const waiting = currentTurns.some(turn => !turn.reply);
   const recovering = (expectHistory || (!!sessionId && status === "error")) && !rendered.some(row => row.role === "user" || row.role === "assistant");
-  const currentTurn = liveTurns[liveTurns.length - 1];
-  const working = screen.bottom && hasWorkingMarker(terminalType, screen.lines);
-  const showingWork = visible && state.ready && dialog.kind === "none";
+  const currentTurn = currentTurns[currentTurns.length - 1];
+  const showingWork = visible && state.ready && (dialog.kind === "none" || !!codexCard);
   const liveSteps = terminalType === "agy" && showingWork && working ? screenChecklist(screen.lines) : undefined;
-  const signal = showingWork && working ? screenAction(screen.lines, liveSteps?.action) : undefined;
+  const signal = showingWork && working
+    ? screenAction(screen.lines, liveSteps?.action) ?? (backgroundRunning ? "command" : undefined)
+    : undefined;
   const progress = useMemo(() => turnProgress(rendered, terminalType, signal), [rendered, terminalType, signal]);
   const final = progress.latest?.phase === "final" || progress.prompt?.durationMs != null;
-  const running = showingWork && started && showActivity(activity, busy, working, waiting, final);
+  const running = showingWork && started && (agy
+    ? !final && (working || busy || (activity.live && (!idle || !!candidate)))
+    : openWork || showActivity(activity, busy, working, waiting, final));
   const steps = terminalType === "agy" && showingWork && (liveSteps || running)
     ? checklist(activity.steps, liveSteps) : undefined;
-  const action = running ? progressLabel(progress, activity.agents.length, currentTurn?.reply?.phase === "progress") : "";
+  const action = running && codexCard && !working ? "Waiting for your answer"
+    : running ? progressLabel(progress, activity.agents.length, currentTurn?.reply?.phase === "progress") : "";
   useLayoutEffect(() => {
     const el = list.current;
     if (!visible || !el || !follow.current) return;
@@ -412,10 +470,10 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
             const latest = row === progress.prompt;
             return <Fragment key={row.id ?? i}>
               <Turn links={links} row={row}/>
-              {row.role === "user" && <TurnTime
+              {row.role === "user" && !row.question && <TurnTime
                 start={latest ? activity.startedAt ?? messageTime(row) : messageTime(row)}
                 duration={progress.durations.get(row)} running={latest && running && !queueActive}
-                finished={!latest || final || activity.ended}/>}
+                finished={!latest || final || (activity.ended && !openWork)}/>}
             </Fragment>;
           })}
           {action && !queueActive && <LiveStatus label={action}/>}
@@ -439,6 +497,10 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     {steps && !queueActive && <ComposerSteps list={steps}/>}
     {running && !queueActive && <ComposerActivity cli={terminalType} activity={activity} links={links}
       sentAt={currentTurn?.request.at} preview={currentTurn?.reply?.text}/>}
+    {visible && state.ready && codexCard && <CodexQuestions key={sessionId ?? terminalId}
+      card={screen.bottom ? codexCard : {kind:"codex-review"}} hints={activity.questions}
+      current={() => mounted.current && state.isCurrent() && !state.isPasting() && !state.permissionBusy}
+      {...{read,write,openTerminal}}/>}
     {visible && terminalType === "agy" && dialog.kind !== "none" && (!screen.bottom || dialog.kind !== "question") &&
       <ComposerApproval key={dialog.kind === "approval" ? JSON.stringify([dialog.command, dialog.reason, dialog.options, screen.bottom]) : "review"}
         prompt={screen.bottom && dialog.kind === "approval" ? dialog : undefined}

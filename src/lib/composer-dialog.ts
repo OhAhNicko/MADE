@@ -1,8 +1,10 @@
 import type { TerminalType } from "../types";
 import { agyApproval, type AgyApproval } from "./agy-approval.ts";
+import { codexCard, type CodexCard } from "./codex-questions.ts";
 
 /** Never answer a question or approval from a transcript or scrollback. */
 type Dialog =
+  | CodexCard
   | AgyApproval
   | { kind: "none" }
   | { kind: "terminal" }
@@ -16,6 +18,10 @@ const permission = /\b(?:approv\w*|allow\w*|den[yi]\w*|permission\w*|trust\w*|se
 const multiple = /(?:\[[ xX✓]?\]|☑|☐|multi[- ]?select|select (?:all|multiple|one or more)|space (?:to )?(?:toggle|select))/iu;
 
 export function inspectDialog(lines: string[], cli?: TerminalType): Dialog {
+  if (cli === "codex") {
+    const card = codexCard(lines);
+    if (card) return card;
+  }
   if (cli === "agy") {
     const approval = agyApproval(lines);
     if (approval?.kind === "editor") return inspectDialog(approval.tail, cli);

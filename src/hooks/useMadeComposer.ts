@@ -94,8 +94,9 @@ export function useMadeComposer(type: TerminalType, available: boolean, nativeId
       pasting.current = null;
       // An approval can arrive between paste and Enter. Keep the draft
       // in v2 when Antigravity needs an explicit decision instead.
-      if (!live || inspectDialog(live.lines, type).kind !== "none") {
-        if (type !== "agy" || !docked) setTerminal(true);
+      const dialog = live && inspectDialog(live.lines, type);
+      if (!dialog || dialog.kind !== "none") {
+        if (!docked || (type !== "agy" && !dialog?.kind.startsWith("codex-"))) setTerminal(true);
         return false;
       }
       const clear = /^\/clear$/i.test(text.trim()) || (type === "claude" && text.trim() === "/reset");
@@ -103,7 +104,7 @@ export function useMadeComposer(type: TerminalType, available: boolean, nativeId
       write("\r");
       return true;
     };
-    if (type === "agy" && docked) {
+    if ((type === "agy" || type === "codex") && docked) {
       return new Promise<void>(resolve => setTimeout(resolve, delay)).then(finish);
     }
     window.setTimeout(finish, delay);

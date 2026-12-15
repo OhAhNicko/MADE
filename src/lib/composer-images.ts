@@ -66,6 +66,14 @@ export function mergeMessages(previous: ChatMessage[], incoming: ChatMessage[]) 
   const rows = [...previous];
   const byId = new Map(rows.map((row, i) => [row.id, i]));
   for (const row of incoming) {
+    // A background notification reopens the planner, even when it arrives
+    // in the next poll. No private system message belongs in the chat.
+    if (row.role === "continuation") {
+      let i = rows.length - 1;
+      while (i >= 0 && rows[i].role === "event" && rows[i].text !== "Context cleared") i--;
+      if (rows[i]?.phase === "candidate") rows[i] = { ...rows[i], phase: "progress" };
+      continue;
+    }
     // Compaction can be recorded by both the tool and the CLI across polls.
     const last = rows[rows.length - 1];
     if (row.role === "event" && last?.role === "event" && last.text === row.text) {
@@ -76,11 +84,12 @@ export function mergeMessages(previous: ChatMessage[], incoming: ChatMessage[]) 
     // Older logs separate a turn's completion from its public text. Fold
     // that signal into the last eligible reply, even across poll boundaries.
     // Activity after a reply and explicit progress are never an answer.
-    if (row.role === "complete" || row.role === "user") {
+    if (row.role === "complete" || (row.role === "user" && !row.question)) {
       let i = rows.length - 1;
       while (i >= 0 && rows[i].role === "image") i--;
       const candidate = rows[i];
-      if (candidate?.role === "assistant" && !candidate.phase && candidate.text.trim()) {
+      if (candidate?.role === "assistant" && candidate.text.trim() &&
+          (!candidate.phase || (row.role === "complete" && candidate.phase === "candidate"))) {
         rows[i] = { ...candidate, phase: "final" };
       }
       if (row.role === "complete") {
@@ -88,7 +97,7 @@ export function mergeMessages(previous: ChatMessage[], incoming: ChatMessage[]) 
         // measured duration. Attach it to the prompt before discarding it.
         for (; i >= 0; i--) {
           const user = rows[i];
-          if (user.role !== "user") continue;
+          if (user.role !== "user" || user.question) continue;
           const start = typeof user.at === "string" ? Date.parse(user.at) : user.at;
           const end = typeof row.at === "string" ? Date.parse(row.at) : row.at;
           const ms = row.durationMs ?? (start != null && end != null ? end - start : undefined);

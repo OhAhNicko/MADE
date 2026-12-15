@@ -102,3 +102,53 @@ test("a wrapped terminal prompt does not replay the same final answer after tran
   assert.equal(reconcileTurns(turns, other), turns);
   assert.equal(liveExchange("codex", ["› Test", "  ▸ 6 tool calls", "• Done.", "› "]).prompt, "Test");
 });
+
+test("Codex keeps wrapped prompts separate from adjacent diff, agent and tool rows", () => {
+  for (const chevron of ["›","»"]) {
+    const lines = [
+      chevron + " Build them", "  one by one.", '       3 +   "latest": "Newest",',
+      '       4 +   "hall": "Archive",', "     + Show details", "   ▸ Explored files · ran 2 commands",
+      "• Added src/panel.ts (+12 -0)", "    1 + import thing", "• Interacted with /root/checker",
+      "• Ran if test -f src/panel.ts", "• Edited src/panel.ts (+1 -2)", "  46 + import example",
+      "• Completed /root/checker", "• Added a clearer title.", "  Preserved the theme.",
+      "◦ Checking (2s • esc to interrupt)", "» Ask Codex to do anything",
+    ];
+    const expected = "Build them one by one.";
+    for (const draft of [undefined, expected]) {
+      const result = liveExchange("codex", lines, draft);
+      assert.equal(result.prompt, expected);
+      assert.equal(result.reply.text, "Added a clearer title.\nPreserved the theme.");
+      assert.equal(result.reply.phase, "progress");
+    }
+    const turns = observeReply([], [], "codex", lines, true, 500);
+    assert.deepEqual(reconcileTurns(turns, [user(expected), reply("Added a clearer title.")]), []);
+  }
+});
+
+test("Codex rejects terminal summaries after either side of an exchange", () => {
+  for (const noise of [
+    "  3 + import x", "  4 - .example {", "  48   .score {", "  + Show details", "  ▸ Explored 2 files",
+    "  ▸ Ran 2 commands", "  • Added src/file.ts (+2 -0)", "  • Spawned /root/checker",
+    "  • Interacted with /root/checker", "  • Completed /root/checker", "  • Added src/file.ts",
+  ]) {
+    const lines = ["› Check", noise, "• Inspecting.", noise, "  tool output", "› "];
+    const result = liveExchange("codex", lines);
+    assert.equal(result.prompt, "Check", noise);
+    assert.equal(result.reply.text, "Inspecting.", noise);
+    assert.equal(result.reply.phase, "progress", noise);
+    assert.equal(liveExchange("codex", ["› Check", noise, "  tool output", "› "]),undefined,noise);
+  }
+  assert.equal(liveExchange("codex", ["› Check", "• ? Which label?", "    One", "    Two",
+    "• Queued follow-up inputs", "  ? 1 question", "    shift+← to answer", "» "]), undefined);
+});
+
+test("Codex preserves actual prose even when it mentions diffs and questions", () => {
+  const result = liveExchange("codex", ["› Check", "  2 + 2 = 4", "• Completed the tests.",
+    "  Added a section about queued follow-up inputs.", "  2 + 2 = 4", "» "]);
+  assert.equal(result.prompt, "Check 2 + 2 = 4");
+  assert.equal(result.reply.text, "Completed the tests.\nAdded a section about queued follow-up inputs.\n2 + 2 = 4");
+  assert.equal(result.reply.phase, "final");
+  const known = liveExchange("codex", ["› Check", "  read access", "• Looks good.", "› "], "Check read access");
+  assert.equal(known?.prompt, "Check read access");
+  assert.equal(liveExchange("codex", ["> a quote", "• Looks good.", "› "]), undefined);
+});

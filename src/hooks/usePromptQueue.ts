@@ -8,7 +8,7 @@ import { sessionPermission } from "../lib/session-permissions";
 import { readDefaults } from "../lib/composer-launch";
 import type { ModelDefaults } from "../lib/composer-models";
 import { checkpoints, forgetQueue, publishQueue, runningPane, saveQueue, watchQueues } from "../lib/queue-checkpoints";
-import { activeQueue, dispatchTurn, missingQueueReply, newQueue, observeQueue, pauseQueue, queueRequest, receipt, requiresConversationChoice, resumeQueue, retryQueue, steeringRequest, withQueueNote,
+import { activeQueue, dispatchTurn, missingQueueReply, newQueue, observeQueue, pauseQueue, queueRequest, queueReplay, receipt, requiresConversationChoice, resumeQueue, retryQueue, steeringRequest, withQueueNote,
   type PromptQueue, type QueueOptions } from "../lib/prompt-queue";
 import { canSteer, deliver, failureBanner, idleQueueEditor, liveQueueReply, recoverFailure, steer, workingReceipt,
   type Frame, type QueueWriter } from "../lib/queue-transport";
@@ -119,16 +119,13 @@ export function usePromptQueue(target: Target) {
         (value.sessionId && source !== value.sessionId)) return;
     // A replay starts with older user turns. Match the exact current receipt
     // before inspecting any of them, including after a reconnect.
-    if (reset) {
-      const first = rows.findIndex(row => row.role === "user" && row.text.trimStart().startsWith(receipt(value) + " "));
-      rows = first >= 0 ? rows.slice(first) : rows.filter(row =>
-        row.role === "assistant" && row.text.includes(receipt(value) + " "));
-    }
+    if (reset) rows = queueReplay(value, rows, latest.current.terminalType);
     if (!rows.length) return;
     // Providers sometimes record an error as a public final answer instead
     // of drawing a separate terminal banner. Only accept it after our echo.
     const last = rows[rows.length - 1];
-    if (last.role === "assistant" && last.phase === "final" && !last.text.includes(receipt(value))) {
+    if (last.role === "assistant" && (last.phase === "final" || last.phase === "candidate") &&
+        !last.text.includes(receipt(value))) {
       const users = rows.filter(row => row.role === "user");
       const ours = users.length ? users[users.length - 1].text.startsWith(receipt(value) + " ") : value.received;
       const failure = ours && failureBanner(last.text.split("\n").slice(0, 1));

@@ -352,7 +352,9 @@ export default function PromptComposer({
     }
     if (observed) state.reportPermission(observed);
   }, [screen, docked, terminalType, state.isCurrent, state.permissionBusy, state.launchedPermission, state.reportPermission, signingIn]);
-  const waiting = modelBusy || state.permissionBusy || signingIn || (chat && inspectDialog(screen.lines, terminalType).kind !== "none");
+  const inputDialog = chat ? inspectDialog(screen.lines, terminalType) : undefined;
+  const codexQuestion = !!inputDialog?.kind.startsWith("codex-");
+  const waiting = modelBusy || state.permissionBusy || signingIn || (!!inputDialog && inputDialog.kind !== "none");
   const [hidden, setHidden] = useState(false);
   const hiddenRef = useRef(false);
   const visible = !signingIn && (docked ? chat : (nativeInline ? offset != null : !hidden));
@@ -380,14 +382,16 @@ export default function PromptComposer({
     const draft = textareaRef.current?.value;
     if (!draft?.trim() || promptifying) return;
     setPromptifying(true);
+    if (docked) setAttachmentError("");
     try {
-      const rewritten = await promptify(draft.trim());
+      const rewritten = await promptify(draft.trim(), queue.active);
       // Don't replace a newer draft if the user typed or sent while waiting.
-      if (textareaRef.current?.value !== draft || !rewritten.trim()) return;
+      if (textareaRef.current?.value !== draft || !rewritten.trim() || rewritten === draft.trim()) return;
       setValue(rewritten);
       setHistoryIdx(-1);
       if (isActiveRef.current && !fullscreenModalOpen()) textareaRef.current.focus();
     } catch (error) {
+      if (textareaRef.current?.value !== draft) return;
       if (docked) setAttachmentError(error instanceof Error ? error.message : String(error));
       else console.error("[Promptifier]", error);
     } finally {
@@ -1747,8 +1751,9 @@ export default function PromptComposer({
     if (!textareaRef.current?.isConnected) return false;
     if (docked || nativeInline) {
       const live = await read().catch(() => null);
-      if (!live || !textareaRef.current?.isConnected || inspectDialog(live.lines, terminalType).kind !== "none") {
-        if (chat && terminalType !== "agy") showTerminal();
+      const modal = live && inspectDialog(live.lines, terminalType);
+      if (!modal || !textareaRef.current?.isConnected || modal.kind !== "none") {
+        if (chat && terminalType !== "agy" && !modal?.kind.startsWith("codex-")) showTerminal();
         return false;
       }
     }
@@ -2128,7 +2133,7 @@ export default function PromptComposer({
     }
     // Leave Tab to the browser so the permission card is keyboard reachable.
     // Escape and Shift+Tab would otherwise affect the underlying CLI menu.
-    if (chat && terminalType === "agy" && waiting && (e.key === "Escape" || e.key === "Tab")) return;
+    if (chat && ((terminalType === "agy" && waiting) || codexQuestion) && (e.key === "Escape" || e.key === "Tab")) return;
     // ESC — forward to terminal (cancel Claude operation)
     if (e.key === "Escape") {
       e.preventDefault();
@@ -3133,7 +3138,7 @@ export default function PromptComposer({
           ready={state.ready && !waiting} remote={backend === "ssh"}/>}
       </>}
       <button type="button" className="mc-promptifier" aria-label="Promptifier"
-        data-tooltip="Promptify — rewrite as detailed prompt" aria-busy={promptifying}
+        data-tooltip="Promptifier — clarify this draft" aria-busy={promptifying}
         disabled={!value.trim() || promptifying} onClick={rewritePrompt}
         style={docked ? undefined : { position: "relative", top: useCard ? 0 : -3, color: terminalCursor }}>
         {promptifying ? <LuLoaderCircle size={16} className="animate-spin"/>

@@ -35,7 +35,7 @@ export default function QueueFinalAnswer({ run, prepare }: { run: PromptQueue; p
   const suite = describeSuite(run.suite);
   const items = run.results.map(describeTask);
   const hasDecisions = items.some(item => item.decisions.length) || suite.decisions.length > 0;
-  return <article className="mc-assistant mc-final mq-final" aria-label="Prompt list final answer"
+  return <article className="mc-assistant mc-final mq-final" aria-label="Prompt list response"
     data-ctx-surface="composer-chat" data-ctx-label={text}>
     <AnswerHeading text={text}/>
     {hasDecisions && <p className="mq-hint">Choose an alternative to draft a follow-up. Review it before sending.</p>}

@@ -26,6 +26,17 @@ const tool = /^(?:[▸▹▶]\s*\d+ tool calls?\b|Ran |Running |Explored\b|Edite
 const unsafe = /(?:\b(?:authorization|device|verification|one.time|login) code\b|(?:api key|password|access token|refresh token)\s*[:=]|https?:\/\/(?:auth\.openai\.com|accounts\.google\.com|claude\.ai\/oauth)|\b(?:allow this|approve this|grant permission|trust this (?:project|folder|directory))\b|--- project memory \(|<system-reminder>|<environment_context>)/i;
 const normalized = (text: string) => text.trim().replace(/\s+/g, " ");
 
+// Codex also uses bullets for diff headers, agent events and follow-up
+// questions. They can precede indented snippets that look like wrapped prose.
+function codexActivity(row: string) {
+  return tool.test(row) || /^[▸▹▶]/u.test(row) ||
+    /^(?:[+-]\s*)?(?:show|hide) details\b/i.test(row) ||
+    /^\d+(?:\s+[+−-](?:$|\s*[^\s\d])|\s{2,}\S)/u.test(row) ||
+    /^(?:Added|Updated|Deleted|Moved|Renamed)\s+(?:\d+ files?\b|.+\s+\(\+\d+\s+[-−]\d+\)|\S+\/\S+$)/iu.test(row) ||
+    /^(?:Spawned|Interacted with|Completed|Closed|Waiting for|Resumed)\s+\/root(?:\/|\s|$)/i.test(row) ||
+    /^(?:Queued follow-up inputs\b|\?\s|shift\+(?:←|left)\s+to answer\b)/iu.test(row);
+}
+
 function matchesEcho(echo: string, text: string) {
   const part = normalized(echo);
   const sent = normalized(text);
@@ -56,19 +67,26 @@ export function liveExchange(cli: TerminalType, lines: string[], expected?: stri
   let plain = false;
   let needsIdlePrompt = false;
   let finished = false;
-  for (const [index, row] of rows.entries()) {
-    const input = row.match(prompt);
+  let laterWork = false;
+  const chevron = cli === "codex" ? /^[›»]\s*(.*)$/u : prompt;
+  for (let index = 0; index < rows.length; index++) {
+    const row = rows[index];
+    const input = row.match(chevron);
     if (input) {
       // The final editable line can contain a suggestion. Don't treat it as
       // submitted until a new reply has actually followed it.
       latestInput = input[1];
       // In a narrow Codex terminal the prompt continues under the chevron.
       // Keep those contiguous lines so the saved turn matches the live one.
-      if (cli === "codex" && !expected && latestInput && row.startsWith("›")) {
-        for (let i = index + 1; i < rows.length && /^ {2,}\S/.test(lines[i]); i++) {
-          const part = rows[i];
-          if (!part || prompt.test(part) || marker.test(part) || chrome.test(part) || tool.test(part) || busy.test(part)) break;
-          latestInput += " " + part;
+      if (cli === "codex" && latestInput) {
+        const known = expected && normalized(expected);
+        while (/^ {2}\S/.test(lines[index + 1] ?? "")) {
+          const part = rows[index + 1];
+          if (!part || prompt.test(part) || marker.test(part)) break;
+          const joined = latestInput + " " + part;
+          if (known ? !known.startsWith(normalized(joined)) : chrome.test(part) || codexActivity(part) || busy.test(part)) break;
+          latestInput = joined;
+          index++;
         }
       }
       if (answer.length) finished = true;
@@ -79,10 +97,17 @@ export function liveExchange(cli: TerminalType, lines: string[], expected?: stri
       continue;
     }
     const match = row.match(marker);
+    if (cli === "codex" && codexActivity(match?.[1] ?? row)) {
+      // Ignore the following diff/command body until another reply marker.
+      collecting = plain = false;
+      laterWork = true;
+      continue;
+    }
     if (match) {
       plain = false;
       collecting = !tool.test(match[1]) && !chrome.test(match[1]);
       if (collecting) {
+        laterWork = false;
         if (finished || needsIdlePrompt) answer = [];
         needsIdlePrompt = false;
         finished = false;
@@ -99,7 +124,7 @@ export function liveExchange(cli: TerminalType, lines: string[], expected?: stri
     if (chrome.test(row) || tool.test(row) || busy.test(row)) { plain = collecting = false; continue; }
     if (plain && /^[\p{L}\p{N}]/u.test(row) && !/^(?:welcome|tip:|openai codex|claude code|antigravity|you are|error:)/i.test(row)) {
       if (finished) answer = [];
-      finished = plain = false;
+      finished = plain = laterWork = false;
       needsIdlePrompt = true;
       collecting = true;
       echo = latestInput;
@@ -111,7 +136,7 @@ export function liveExchange(cli: TerminalType, lines: string[], expected?: stri
   if (!expected && (!echo || /^\d+[.)]\s|^\/(?:login|auth|permissions)\b/i.test(echo))) return;
   const reply: ChatMessage = {
     role: "assistant", text: answer.join("\n").trim().slice(-32768),
-    phase: finished && !busy.test(text) ? "final" : "progress",
+    phase: finished && !laterWork && !busy.test(text) ? "final" : "progress",
   };
   return { prompt: echo, reply };
 }
@@ -173,14 +198,14 @@ export function observeReply(turns: LiveTurn[], rows: ChatMessage[], cli: Termin
   return [...turns.slice(0, -1), { ...turn, reply: { ...reply, at, reveal } }];
 }
 
-export function visibleLiveRows(turns: LiveTurn[]): ChatMessage[] {
+export function visibleLiveRows(turns: LiveTurn[], structured = false): ChatMessage[] {
   const rows: ChatMessage[] = [];
   for (const turn of turns) {
     const { request } = turn;
     // A terminal replay tells us when we noticed a prompt, not when it was sent.
     if (!turn.acknowledged) rows.push({ role: "user", text: request.text, images: request.images,
       at: turn.fromScreen ? undefined : request.at });
-    if (turn.reply) rows.push(turn.reply);
+    if (turn.reply && !structured) rows.push(turn.reply);
   }
   return rows;
 }

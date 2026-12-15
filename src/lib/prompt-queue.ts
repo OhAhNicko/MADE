@@ -154,7 +154,7 @@ export function queueReport(run: PromptQueue): string {
     run.paused && "Paused — " + run.paused,
     run.notes?.length && "## User clarifications\n\n" + run.notes.map(note =>
       `- ${note.item < run.prompts.length ? "Prompt " + (note.item + 1) : "Final review"} — ${note.text}`).join("\n"),
-    run.ended && run.suite && "## Final answer\n\n" + finalAnswerText(run) + "\n\n## Verification details",
+    run.ended && run.suite && "## Response\n\n" + finalAnswerText(run) + "\n\n## Verification details",
     ...run.prompts.map((text, i) => {
       const result = run.results[i];
       const body = result?.body.replace(/^(Result|Implementation|Checks|Test|Decision|Selected|Reason|Alternative|Change|Evidence):[ \t]*/gim, "\n**$1**  \n").trim();
@@ -288,6 +288,24 @@ function finish(run: PromptQueue, response: string, now: number): PromptQueue {
     { status: outcome as ItemResult["status"], body, unverified, duration: Math.max(0, now - run.itemStarted) }] };
 }
 
+export function queueReplay(run: PromptQueue, rows: readonly ChatMessage[], cli: TerminalType) {
+  const marker = receipt(run) + " ";
+  const first = rows.findIndex(row => row.role === "user" && !row.question && row.text.trimStart().startsWith(marker));
+  if (first >= 0) return rows.slice(first);
+  if (cli !== "codex") return rows.filter(row => row.role === "assistant" && row.text.includes(marker));
+  // A bounded replay can start after our prompt. Codex stores the answer
+  // and its completion separately. Never pair it with another turn's end.
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i];
+    if (row.role !== "assistant" || row.phase === "progress" || !row.text.includes(marker) ||
+        !normalize(row.text).startsWith(marker)) continue;
+    if (rows[i + 1]?.role === "complete") return rows.slice(i, i + 2);
+    if (i === rows.length - 1 || row.phase === "final") return [row];
+    return [];
+  }
+  return [];
+}
+
 /** Consume public records from the bound session. Silence, command output and
  * the assignment itself are never proof of either execution or completion. */
 export function observeQueue(run: PromptQueue, messages: readonly ChatMessage[], now = Date.now(), cli?: TerminalType): PromptQueue {
@@ -296,6 +314,7 @@ export function observeQueue(run: PromptQueue, messages: readonly ChatMessage[],
   const id = receipt(run);
   for (const row of messages) {
     if (row.role === "user") {
+      if (row.question) continue;
       if (row.text.trimStart().startsWith(id + " · Note ")) {
         if (next.steering !== undefined &&
             row.text.trim().replace(/\r/g, "") === steeringRequest({ ...next, steering: undefined })) {
@@ -314,11 +333,12 @@ export function observeQueue(run: PromptQueue, messages: readonly ChatMessage[],
       // Neon emits a completed, tool-free planner step when it acknowledges
       // a live note. That step looks final even while the task is running.
       // Keep listening for the same receipt, including in this very batch.
-      if (row.phase === "progress" || (cli === "agy" && row.phase === "final" && !tagged)) {
+      const finished = row.phase === "final" || (cli === "agy" && row.phase === "candidate");
+      if (row.phase === "progress" || (cli === "agy" && finished && !tagged)) {
         const estimate = /^Progress:\s*(\d{1,2})%/im.exec(text);
         if (estimate) next = { ...next, estimate: +estimate[1] };
-        if (row.phase === "final") next = { ...next, candidate: row.text.slice(0, 24001) };
-      } else if (row.phase === "final") {
+        if (finished) next = { ...next, candidate: row.text.slice(0, 24001) };
+      } else if (finished) {
         return finish(next, row.text, now);
       } else {
         next = { ...next, candidate: row.text.slice(0, 24001) };
@@ -352,7 +372,7 @@ export function visibleQueueChat(rows: ChatMessage[], id?: string, anchor?: Chat
   let placed = false;
   const visible: ChatMessage[] = [];
   for (const row of rows) {
-    if (row.role === "user") {
+    if (row.role === "user" && !row.question) {
       const match = /^MQ-([a-f0-9]{8})-\d+-\d+ · (Task \d+ of \d+|Final verification|Note \d+)/.exec(row.text);
       own = !!match && match[1] === id?.slice(0, 8);
       earlier = !!match && !own;

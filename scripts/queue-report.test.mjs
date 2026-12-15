@@ -51,7 +51,7 @@ test("a completed queue has a separate concise final answer, test protocol and t
   assert.match(text,/7\/7 tests passed/);
   assert.match(text,/Alternative — Gold/);
   assert.doesNotMatch(text,/src\/test|npm test|MQ-/);
-  assert.match(queueReport(run),/## Final answer/);
+  assert.match(queueReport(run),/## Response/);
   assert.match(queueReport(run),/npm test -- src\/test/);
   const item=describeTask(run.results[0]);
   assert.equal(item.steps.length,2);

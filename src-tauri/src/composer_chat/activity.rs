@@ -53,7 +53,27 @@ fn codex(out: &mut Vec<Value>, row: &Value) {
     if row["type"] != "event_msg" { return; }
     match p["type"].as_str() {
         Some("task_started" | "turn_started") => boundary(out, "turn", row),
-        Some("task_complete" | "turn_complete" | "turn_aborted") => boundary(out, "end", row),
+        Some("turn_aborted") => boundary(out, "end", row),
+        // The parent can finish while a named worker still runs.
+        Some("task_complete" | "turn_complete") => out.push(json!({"kind":"codexComplete"})),
+        Some("item_completed") if p["item"]["type"] == "AgentMessage"
+            && p["item"]["delivery"] == "async" => {
+            let item = &p["item"];
+            let Some(id) = identifier(&item["id"]) else { return };
+            let Some(questions) = item["questions"].as_array().filter(|q| !q.is_empty() && q.len() <= 32) else { return };
+            let mut public = Vec::new();
+            for question in questions {
+                let Some(title) = question["title"].as_str().filter(|s| !s.trim().is_empty() && s.len() <= 4096) else { return };
+                let options = match &question["options"] {
+                    Value::Null => &[][..],
+                    Value::Array(values) if values.len() <= 32 && values.iter().all(|v|
+                        v.as_str().is_some_and(|s| !s.trim().is_empty() && s.len() <= 2048)) => values.as_slice(),
+                    _ => return,
+                };
+                public.push(json!({"title":title,"options":options}));
+            }
+            out.push(json!({"kind":"questions","id":id,"questions":public}));
+        }
         Some("item_completed") if p["item"]["type"] == "CollabAgentToolCall" => {
             // Older Codex versions report the child states in a map. The
             // tool's own status can be completed while every child is busy.
@@ -173,12 +193,8 @@ fn agy(out: &mut Vec<Value>, row: &Value) {
     match (row["type"].as_str(), row["source"].as_str()) {
         (Some("USER_INPUT"), Some("USER_EXPLICIT")) => boundary(out, "turn", row),
         (Some("PLANNER_RESPONSE"), Some("MODEL")) => {
-            if row["tool_calls"].is_null() || row["tool_calls"].as_array().is_some_and(Vec::is_empty) {
-                if row["content"].as_str().is_some_and(|s| !s.trim().is_empty()) {
-                    boundary(out, "end", row);
-                }
-                return;
-            }
+            // A completed planner step is not a turn boundary. Keep the
+            // original start and checklist until the CLI actually goes idle.
             for tool in row["tool_calls"].as_array().into_iter().flatten() {
                 if tool["name"] != "update_steps" { continue; }
                 if let Some(steps) = agy_steps(&tool["args"]["steps"]) {
@@ -215,10 +231,11 @@ mod tests {
         row["tool_calls"][0]["args"]["steps"] = json!(r#"[{"title":"Run tests","status":"done"}]"#);
         collect("agy", &row, &mut events);
         assert_eq!(events, [json!({"kind":"steps","steps":[{"title":"Run tests","status":"done"}]})]);
-        row["content"] = json!("Finished");
+        let before = events.clone();
+        row["content"] = json!("Still waiting for the checks");
         row["tool_calls"] = json!([]);
         collect("agy", &row, &mut events);
-        assert_eq!(events, [json!({"kind":"end","at":null})]);
+        assert_eq!(events, before);
     }
 
     #[test]
@@ -233,6 +250,17 @@ mod tests {
         assert!(events.is_empty());
         collect("agy", &json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE"}), &mut events);
         assert_eq!(events, [json!({"kind":"turn","at":null})]);
+    }
+
+    #[test]
+    fn codex_question_metadata_is_public_and_does_not_finish_the_turn() {
+        let mut events = vec![];
+        collect("codex", &json!({"type":"event_msg","payload":{"type":"item_completed","item":{
+            "id":"ask","type":"AgentMessage","phase":"final_answer","delivery":"async",
+            "content":"private","questions":[{"title":"Choose","options":["A","B"]},{"title":"Details?","options":null}]
+        }}}), &mut events);
+        assert_eq!(events, [json!({"kind":"questions","id":"ask",
+            "questions":[{"title":"Choose","options":["A","B"]},{"title":"Details?","options":[]}]})]);
     }
 
     #[test]

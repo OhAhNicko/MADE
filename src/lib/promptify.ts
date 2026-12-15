@@ -1,14 +1,7 @@
 import { invoke, Channel } from "@tauri-apps/api/core";
 import { getCachedWslPath, getCachedCliPath, getCachedDistro } from "./wsl-cache";
 import { useAppStore } from "../store";
-
-const META_PROMPT = `Rewrite this short coding instruction into a sharp, actionable prompt for an AI coding assistant (like Claude Code). Output 2-4 concise sentences max. Be specific about what to change and the expected outcome. Mention edge cases only if critical. Say "preserve existing patterns" if relevant. No preamble, no markdown, no meta-commentary — output ONLY the rewritten prompt.
-
-IMPORTANT: Any text inside quotes (single quotes, double quotes, or backticks) in the input is LITERAL content the user wants preserved EXACTLY as-is. Do NOT rephrase, expand, or paraphrase quoted text — embed it verbatim in the rewritten prompt. Build the actionable instructions around the quoted portions.
-
-Short instruction:`;
-
-// For Codex: same meta-prompt is combined with user text and piped via stdin
+import { isCommand, readRewrite, rewriteRequest } from "./promptifier-prompt.ts";
 
 function stripAnsi(str: string): string {
   // eslint-disable-next-line no-control-regex
@@ -16,7 +9,8 @@ function stripAnsi(str: string): string {
     .replace(/\x1b\[[\x20-\x3f]*[\x40-\x7e]/g, "") // CSI sequences (incl. DEC private ?/</> modes)
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "") // OSC sequences
     .replace(/\x1b[()][0-9A-B]/g, "") // charset selection
-    .replace(/[\x00-\x09\x0b\x0c\x0e-\x1f]/g, ""); // control chars
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, ""); // control chars
 }
 
 /** Base64 encode a string (handles Unicode) */
@@ -27,135 +21,101 @@ function toBase64(str: string): string {
   return btoa(binary);
 }
 
-/**
- * Spawn a hidden Claude CLI process in print mode to rewrite a short prompt
- * into a detailed agentic coding prompt.
- *
- * We spawn a bare `bash --norc --noprofile` and write commands via pty_write
- * rather than passing a long command as a `-lic` argument — Windows
- * command-line escaping mangles nested quotes in long args passed to wsl.exe.
- */
-export function promptify(shortPrompt: string): Promise<string> {
-  const shadowCli = useAppStore.getState().shadowAiCli ?? "claude";
-  const cachedPath = getCachedWslPath();
-  const cliPath = getCachedCliPath(shadowCli);
-  const distro = getCachedDistro();
-
-  console.log("[Promptify] starting", { shadowCli, cachedPath: !!cachedPath, cliPath, distro });
-
-  if (!cachedPath || !cliPath) {
-    return Promise.reject(new Error(`${shadowCli} CLI path not cached. Open a ${shadowCli} pane first.`));
+function rewriteCommand(provider: string, cliPath: string, term: string, marker: string, request: string) {
+  const cli = "'" + cliPath.replace(/'/g, "'\\''") + "'";
+  const start = `cd /tmp || exit 1; unset CLAUDECODE; export TERM=${term}; echo '${marker}'`;
+  const input = `echo '${toBase64(request)}' | base64 -d`;
+  if (provider === "claude") {
+    return `${start}; ${input} | ${cli} -p --tools '' --strict-mcp-config --no-session-persistence 2>/dev/null`;
   }
 
-  // Both CLIs: encode meta-prompt + user text together
-  const b64 = toBase64(`${META_PROMPT} ${shortPrompt}`);
-  const distroArgs = distro ? ["-d", distro] : [];
-  const marker = `__EZYDEV_PROMPTIFY_${Date.now()}__`;
+  // Some ChatGPT accounts reject the user's configured Codex model. Keep
+  // stdout on the PTY and inspect stderr locally. Only retry that specific
+  // refusal, without editing the CLI's settings or retrying failed work.
+  return `${start}
+run_rewrite() { ${input} | ${cli} exec --ephemeral --sandbox read-only --skip-git-repo-check --color never "$@" -; }
+exec 3>&1
+diagnostics=$(run_rewrite 2>&1 >&3) && exit 0
+if grep -Eq '^ERROR: .*model is not supported when using Codex with a ChatGPT account.*model_not_found' <<< "$diagnostics"; then
+  echo '${marker}'
+  run_rewrite --ignore-user-config 2>/dev/null
+else
+  exit 1
+fi`;
+}
 
-  console.log("[Promptify] b64 length:", b64.length, "marker:", marker);
+/** Both composers rewrite just the current draft. The user decides when to send. */
+export async function promptify(draft: string, queueNote = false): Promise<string> {
+  if (!draft.trim() || isCommand(draft)) return draft;
+  const shadowCli = useAppStore.getState().shadowAiCli ?? "claude";
+  const cliPath = getCachedCliPath(shadowCli);
+  if (!getCachedWslPath() || !cliPath) {
+    throw new Error(`${shadowCli} CLI path not cached. Open a ${shadowCli} pane first.`);
+  }
+
+  const distro = getCachedDistro();
+  const distroArgs = distro ? ["-d", distro] : [];
+  const marker = `__MADE_PROMPTIFIER_${Date.now()}__`;
+  const term = shadowCli === "codex" ? "xterm-256color" : "dumb";
+  const command = rewriteCommand(shadowCli, cliPath, term, marker, rewriteRequest(draft, queueNote));
 
   return new Promise((resolve, reject) => {
+    const decoder = new TextDecoder();
     let output = "";
-    let ptyId: number | null = null;
+    let ptyId: number | undefined;
     let settled = false;
-    let dataChunks = 0;
+    let idle: ReturnType<typeof setTimeout> | undefined;
+    const timeout = setTimeout(() => finish(new Error("Promptifier timed out. Your draft is unchanged.")), 60_000);
 
-    function settle(result: string | Error) {
+    function finish(result: string | Error) {
       if (settled) return;
       settled = true;
       clearTimeout(timeout);
-      if (idleTimer) clearTimeout(idleTimer);
-      console.log("[Promptify] settled:", result instanceof Error ? `ERROR: ${result.message}` : `OK (${result.length} chars)`);
-      console.log("[Promptify] total data chunks received:", dataChunks);
-      console.log("[Promptify] raw output (first 500):", output.slice(0, 500));
+      clearTimeout(idle);
+      if (ptyId != null) void invoke("pty_kill", { ptyId }).catch(() => {});
       if (result instanceof Error) reject(result);
       else resolve(result);
     }
 
-    // Idle timer: claude -p outputs the result then hangs (sends terminal
-    // queries to the PTY that never get answered). After 3s of silence
-    // following meaningful output, extract the result and kill the process.
-    let idleTimer: ReturnType<typeof setTimeout> | null = null;
-
-    function trySettleFromOutput() {
-      let cleaned = stripAnsi(output).trim();
-      const mIdx = cleaned.indexOf(marker);
-      if (mIdx < 0) return; // marker not yet received
-      cleaned = cleaned.substring(mIdx + marker.length).trim();
-      if (cleaned.length < 20) return; // not enough output yet
-      console.log("[Promptify] idle settle — got output after marker:", cleaned.length, "chars");
-      if (ptyId !== null) {
-        invoke("pty_kill", { ptyId }).catch(() => {});
-        ptyId = null;
-      }
-      settle(cleaned);
+    function result() {
+      const start = output.lastIndexOf(marker);
+      return start < 0 ? undefined : readRewrite(draft, stripAnsi(output.slice(start + marker.length)));
     }
 
-    const onDataChan = new Channel<ArrayBuffer>();
-    onDataChan.onmessage = (data) => {
-      const chunk = new TextDecoder().decode(new Uint8Array(data));
-      output += chunk;
-      dataChunks++;
-      if (dataChunks <= 5) {
-        console.log(`[Promptify] data chunk #${dataChunks} (${chunk.length} bytes):`, JSON.stringify(chunk.slice(0, 200)));
+    const onData = new Channel<ArrayBuffer>();
+    onData.onmessage = data => {
+      if (settled) return;
+      output += decoder.decode(data, { stream: true });
+      // Some print-mode CLIs wait for a terminal reply after their answer.
+      // A closing tag, rather than a character count, distinguishes a short
+      // complete rewrite from a pause halfway through a long one.
+      clearTimeout(idle);
+      if (output.includes("</rewrite>")) {
+        idle = setTimeout(() => {
+          const text = result();
+          if (text) finish(text);
+        }, 1000);
       }
-      // Reset idle timer on each chunk
-      if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(trySettleFromOutput, 3000);
+    };
+    const onExit = new Channel<number>();
+    onExit.onmessage = code => {
+      ptyId = undefined;
+      if (settled) return;
+      output += decoder.decode();
+      const text = code === 0 && result();
+      finish(text || new Error(code === 0
+        ? "Promptifier couldn’t verify the rewrite. Your draft is unchanged."
+        : `Promptifier couldn’t run ${shadowCli}. Check your model and sign-in.`));
     };
 
-    const onExitChan = new Channel<number>();
-    onExitChan.onmessage = (code) => {
-      console.log("[Promptify] process exited with code:", code);
-      ptyId = null;
-      let cleaned = stripAnsi(output).trim();
-      console.log("[Promptify] cleaned (first 500):", cleaned.slice(0, 500));
-      // Strip bash prompt noise — everything before the marker
-      const mIdx = cleaned.indexOf(marker);
-      console.log("[Promptify] marker index:", mIdx);
-      if (mIdx >= 0) {
-        cleaned = cleaned.substring(mIdx + marker.length).trim();
-      }
-      settle(cleaned || "Failed to rewrite prompt");
-    };
-
-    // Safety timeout: kill after 60s
-    const timeout = setTimeout(() => {
-      console.log("[Promptify] TIMEOUT after 60s. Data chunks received:", dataChunks, "Output so far:", output.slice(0, 300));
-      if (ptyId !== null) {
-        invoke("pty_kill", { ptyId }).catch(() => {});
-        ptyId = null;
-      }
-      settle(new Error("Promptify timed out"));
-    }, 60000);
-
-    // Claude: pipe full prompt to stdin via `claude -p` with TERM=dumb
-    // Codex: pipe stdin to `codex exec --color never -` (silent mode)
-    // b64 is A-Za-z0-9+/=, marker is alphanum — safe for single quotes.
-    const termExport = shadowCli === "codex" ? "export TERM=xterm-256color" : "export TERM=dumb";
-    const cliCmd = shadowCli === "codex"
-      ? `echo '${b64}' | base64 -d | ${cliPath} exec --skip-git-repo-check --color never - 2>/dev/null`
-      : `echo '${b64}' | base64 -d | ${cliPath} -p`;
-    const bashCmd = `cd /tmp; unset CLAUDECODE; ${termExport}; echo '${marker}'; ${cliCmd}`;
-
-    console.log(`[Promptify] using ${shadowCli.toUpperCase()} | cliPath: ${cliPath} | cmd: ${cliCmd.slice(0, 120)}...`);
     invoke<number>("pty_spawn", {
       command: "wsl.exe",
-      args: [...distroArgs, "--", "bash", "-lic", bashCmd],
-      cols: 200,
-      rows: 50,
-      cwd: null,
-      env: { TERM: shadowCli === "codex" ? "xterm-256color" : "dumb" },
-      onData: onDataChan,
-      onExit: onExitChan,
-    })
-      .then((id) => {
-        ptyId = id;
-        console.log("[Promptify] PTY spawned with id:", id);
-      })
-      .catch((e) => {
-        console.error("[Promptify] spawn failed:", e);
-        settle(e instanceof Error ? e : new Error(String(e)));
-      });
+      // --exec passes the script intact so only the inner Bash expands it.
+      args: [...distroArgs, "--exec", "bash", "-lic", command],
+      cols: 200, rows: 50, cwd: null, env: { TERM: term }, onData, onExit,
+    }).then(id => {
+      if (settled) void invoke("pty_kill", { ptyId: id }).catch(() => {});
+      else ptyId = id;
+    }).catch(() => finish(new Error("Couldn’t start Promptifier. Your draft is unchanged.")));
   });
 }
