@@ -78,3 +78,20 @@ test("permission switches leave existing drafts, ordinary approvals and replaced
   assert.equal(await changeSessionPermission("codex","auto",stale),"cancelled");
   assert.deepEqual(stale.keys,[check]);
 });
+
+test("Codex only submits a permission command in the current editor",async()=>{
+  const footer = "gpt-6.3-astra max · Context 100% left";
+  for (const screen of [
+    frame("› /permissions","• Permissions updated to Ask for approval.","› new message",footer),
+    frame("› /permissions","another line of a draft",footer),
+    frame("› /permissions","›","? for shortcuts"),
+    frame("› /permissions","/permissions  choose what Codex is allowed to do","my new draft"),
+  ]) {
+    const io=driver(codex(),screen);
+    assert.equal(await changeSessionPermission("codex","auto",io),"review");
+    assert.deepEqual(io.keys,[check]);
+  }
+  const io=driver(codex(),frame(rule,"› /permissions",rule,footer),picker());
+  assert.equal(await changeSessionPermission("codex","check",io),"ask");
+  assert.deepEqual(io.keys,[check,"\r","\x1b"]);
+});

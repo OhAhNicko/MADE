@@ -29,6 +29,8 @@ const hints = [
   "Ask anything", "Ask Antigravity",
 ];
 
+export const codexFooterRow = /^(?:gpt-[\w.-]+\b.*(?:\bcontext\b|\d+% left)|\? for shortcuts\b)/i;
+
 function input(cli: TerminalType, frame: Frame, steering = false) {
   const ordinary = editorText(cli, frame);
   if (ordinary !== undefined) return ordinary;
@@ -36,15 +38,15 @@ function input(cli: TerminalType, frame: Frame, steering = false) {
   // A multiline Neon paste can use substantially more than the standard
   // 16-line editor scan. Require both borders of that editor.
   for (let i = lines.length - 1; i >= 0; i--) {
-    if (cli === "codex" && /^[›»](?:\s|$)/u.test(lines[i]) &&
-        lines.slice(i + 1).some(l => /\bgpt-[\w.-]+.*(?:context|\d+% left)|\? for shortcuts/i.test(l)
-          || (steering && /tab to queue|enter to steer/i.test(l)))) {
-      if (steering) {
-        const footer = lines.findIndex((l, n) => n > i && /^(?:[─━═]{3,}|.*\b(?:tab to queue|enter to steer|gpt-[\w.-]+.*context)\b)/i.test(l));
-        if (footer < 0) return;
-        return [lines[i].slice(1), ...lines.slice(i + 1, footer)].join(" ").trim();
-      }
-      return lines[i].slice(1).trim();
+    if (cli === "codex" && /^[›»](?:\s|$)/u.test(lines[i])) {
+      // Only the last editor can receive input. A blank first line may
+      // still have a multiline draft or text after a pasted chip.
+      const footer = lines.findIndex((line, n) => n > i && (codexFooterRow.test(line) ||
+        (steering && /^(?:tab to queue|enter to steer)\b/i.test(line))));
+      if (footer < 0) return;
+      const body = lines.slice(i + 1, footer).filter(Boolean);
+      if (/^[─━═]{3,}$/u.test(body[body.length - 1] ?? "")) body.pop();
+      return [lines[i].slice(1), ...body].join(" ").trim();
     }
     if (cli !== "agy" || i === 0 || !/^>(?:\s|$)/.test(lines[i]) || !/^[─━═]{3,}$/u.test(lines[i - 1])) continue;
     const end = lines.findIndex((line, n) => n > i && /^[─━═]{3,}(?:\s+ctx\s+[\d.,kmg%/]+\s+[─━═]+)?$/iu.test(line));

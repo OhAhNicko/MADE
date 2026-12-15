@@ -2,7 +2,7 @@ import type { TerminalType } from "../types";
 import type { PermissionMode } from "./composer-permissions";
 import { inspectDialog } from "./composer-dialog.ts";
 import { loginPrompt } from "./cli-login.ts";
-import { idleQueueEditor, type Frame, type QueueWriter } from "./queue-transport.ts";
+import { codexFooterRow, idleQueueEditor, type Frame, type QueueWriter } from "./queue-transport.ts";
 
 type Mode = PermissionMode | "edits" | "plan";
 const rule = /^[─━═]{3,}(?:\s+ctx\s+[\d.,kmg%/]+\s+[─━═]+)?$/iu;
@@ -17,6 +17,21 @@ function safe(cli: TerminalType, frame: Frame) {
   return frame.bottom && inspectDialog(frame.lines, cli).kind === "none"
     && !loginPrompt(cli, frame.lines, true)
     && !frame.lines.slice(-18).some(s => /esc to (?:interrupt|cancel)|ctrl\+b to run in background/i.test(s));
+}
+
+// A previous /permissions can remain in the transcript. Only Enter on
+// our exact echo followed by known editor chrome, never another draft.
+function codexPermissionEcho(frame: Frame) {
+  const tail = rows(frame).slice(-8).filter(Boolean);
+  for (let i = tail.length - 1; i >= 0; i--) {
+    if (!/^[›»]/u.test(tail[i])) continue;
+    if (!/^[›»]\s+\/permissions$/u.test(tail[i])) return false;
+    const below = tail.slice(i + 1);
+    if (rule.test(below[0] ?? "")) below.shift();
+    if (codexFooterRow.test(below[below.length - 1] ?? "")) below.pop();
+    return !below.length || /^\/permissions\s+choose what Codex is allowed to do$/i.test(below.join(" "));
+  }
+  return false;
 }
 
 function codexChoice(label: string): PermissionMode | undefined {
@@ -127,8 +142,7 @@ export async function changeSessionPermission(cli: TerminalType, wanted: Permiss
       const live = await read().catch(() => null);
       if (!current()) return "cancelled";
       if (!live || !safe(cli, live)) return "review";
-      const tail = rows(live).slice(-5);
-      if (!tail.some(l => /^[›»]\s+\/permissions$/u.test(l))) continue;
+      if (!codexPermissionEcho(live)) continue;
       if (!await write("\r")) return "review";
       confirmed = true;
       break;

@@ -87,3 +87,19 @@ test("only explicit failures trigger bounded recovery with a reset time or backo
   assert.equal(second.retryAt,now+30000);
   assert.ok(recoverFailure(second,banner,now).paused);
 });
+
+test("Codex checks the entire unbordered editor before paste and Enter", async()=>{
+  const footer="gpt-6.3-astra max · Context 100% left";
+  for (const lines of [["› ","unsent draft",footer],["› ",rule,"draft",footer],
+    ["› Explain this codebase","draft","? for shortcuts"]]) {
+    const io=driver(frame(...lines));
+    assert.equal(await deliver("codex",msg,io),"busy");
+    assert.deepEqual(io.writes,[]);
+  }
+  const io=driver(frame("›",footer),frame("› [Pasted text #1 +18 lines]","unsent draft",footer));
+  assert.equal(await deliver("codex",msg,io),"review");
+  assert.deepEqual(io.writes,["\x1b[200~"+msg+"\x1b[201~"]);
+  const ok=driver(frame("›",footer),frame("› [Pasted text #1 +18 lines]",footer));
+  assert.equal(await deliver("codex",msg,ok),"sent");
+  assert.equal(ok.writes[1],"\r");
+});
