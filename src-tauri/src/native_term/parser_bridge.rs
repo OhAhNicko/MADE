@@ -857,26 +857,12 @@ mod tests {
             None,
         );
 
-        // Join the worker by dropping the bridge after a brief settle. In a
-        // real session the bridge lives for the term's lifetime.
-        std::thread::sleep(std::time::Duration::from_millis(50));
-
-        // Snapshot the post-parse cursor + last line so the test asserts
-        // SOMETHING (not just "no panic"). After "hello\n" + "user@host:~$ "
-        // the cursor should be on line 1 (0-indexed), column 13 (after the
-        // prompt's trailing space).
+        // Both senders are closed. Wait for the worker to drain both
+        // batches before checking the cursor, even on a busy build host.
+        bridge._worker.join().unwrap();
         let t = bridge.term.lock().unwrap();
         let pt = t.grid().cursor.point;
-        eprintln!(
-            "[R1.a smoke] final cursor=(line={}, col={})",
-            pt.line.0, pt.column.0
-        );
-        // Loose assertion: after two batches we expect to be past line 0.
-        assert!(
-            pt.line.0 >= 1,
-            "expected cursor to advance past line 0 after \\r\\n; got line={}",
-            pt.line.0
-        );
+        assert_eq!((pt.line.0, pt.column.0), (1, 13));
     }
     fn bridge_for_test() -> (crossbeam_channel::Sender<Vec<u8>>, ParserBridge) {
         let (tx, rx) = crossbeam_channel::bounded(64);
