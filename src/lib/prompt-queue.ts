@@ -1,9 +1,15 @@
 import type { ChatMessage } from "./composer-turns";
+import type { TerminalType } from "../types";
 import { listError } from "./prompt-list.ts";
+import { finalAnswerText, reportFields } from "./queue-report.ts";
 
 export type ItemResult = { status: "done" | "blocked"; body: string; duration: number; unverified?: string };
 export type Suite = { status: "pass" | "fail" | "blocked"; body: string };
 export type QueueOptions = { team: boolean; awake: boolean };
+export interface QueueNote {
+  text: string;
+  item: number;
+}
 export interface PromptQueue extends QueueOptions {
   id: string;
   sessionId?: string;
@@ -25,6 +31,12 @@ export interface PromptQueue extends QueueOptions {
   estimate?: number;
   candidate?: string;
   unverified?: string;
+  notes?: QueueNote[];
+  // Number of notes included in the outstanding request. Notes added
+  // later require acknowledgment before this item can be checked off.
+  sentNotes?: number;
+  followUp?: boolean;
+  steering?: number;
 }
 
 export function newQueue(prompts: string[], options: QueueOptions, sessionId?: string,
@@ -41,6 +53,38 @@ export const heading = (text: string) => text.split("\n", 1)[0].replace(/^#{1,6}
 export const receipt = (run: PromptQueue) =>
   `MQ-${run.id.slice(0, 8)}-${run.results.length + 1}-${run.attempt}`;
 
+export function withQueueNote(run: PromptQueue, input: string): PromptQueue {
+  if (!activeQueue(run)) throw new Error("This list is no longer running.");
+  const text = input.trim().replace(/^\/?btw(?:\s*[:,]\s*|\s+|$)/i, "").trim();
+  if (!text) throw new Error("Write a clarification before sending.");
+  const notes = [...(run.notes ?? []), { text, item: run.results.length }];
+  const problem = listError(notes.map(note => note.text).join("\n"));
+  if (problem) throw new Error(problem);
+  // A note arriving between a malformed reply and its report-only retry
+  // needs a real adjustment turn, not just another copy of the report.
+  return !run.sent && run.mode === "report"
+    ? { ...run, notes, mode: "implement", followUp: true }
+    : { ...run, notes };
+}
+
+export function pendingNotes(run: PromptQueue) {
+  return (run.notes?.length ?? 0) > (run.sentNotes ?? 0);
+}
+
+export function dispatchTurn(run: PromptQueue, now: number): PromptQueue {
+  return { ...run, sent: now, sentNotes: run.notes?.length ?? 0, steering: undefined,
+    retryAt: undefined, retryReason: undefined };
+}
+
+/** A separate, identifiable user echo can steer the current turn. Keep the
+ * original receipt and never treat the steering message as a new task. */
+export function steeringRequest(run: PromptQueue) {
+  const index = run.sentNotes ?? 0;
+  const note = run.notes?.[index];
+  if (!note || !run.received || !run.sent || run.mode === "report" || run.steering !== undefined) return;
+  return `${receipt(run)} · Note ${index + 1}\nApply this clarification to your current work and keep the original final reply format.\n${note.text}`;
+}
+
 function summary(run: PromptQueue) {
   return run.results.map((r, i) => `${i + 1}. ${heading(run.prompts[i])} [${r.status}] ${r.body.slice(0, 450)}`).join("\n").slice(-18000);
 }
@@ -50,6 +94,7 @@ export function queueRequest(run: PromptQueue): string {
   const marker = receipt(run);
   const review = inReview(run);
   const task = review ? "Final verification" : `Task ${run.results.length + 1} of ${run.prompts.length}`;
+  const notes = run.notes?.map((note, i) => `${i + 1}. ${note.text}`).join("\n");
   const team = run.team
     ? "Lead a team when your CLI supports delegation. Delegate independent, non-overlapping work to available agents. Integrate their results, wait for every worker and verify the combined change yourself. Otherwise work solo. Mention which you used."
     : "Work as a single agent.";
@@ -59,8 +104,22 @@ export function queueRequest(run: PromptQueue): string {
     ? "Run the complete test suite for all affected files and features only. Inspect the changes, fix relevant failures and rerun. Report real commands and outcomes. Use BLOCKED if tests could not run, FAIL for remaining failures. Do not claim unverified success. Highlight any decisions and alternatives from this review, and any corrections to the per-item test steps."
     : "Implement this one prompt fully. Run focused checks where useful, fix regressions and retest. If it depends on blocked work or remains blocked after reasonable attempts, explain the blocker and how to unblock it. Do not start another item.";
   const format = review
-    ? `${marker} PASS (or FAIL or BLOCKED)\nChecks: actual commands with results or why unavailable\nReview: concise findings and any fixes or unresolved risks`
-    : `${marker} DONE (or BLOCKED)\nResult: change and affected files, or blocker\nChecks: commands and results or why skipped\nTest: short numbered manual steps with expected results\nDecision: recommended choice made and why, alternatives and how to switch later, or none`;
+    ? `${marker} PASS (or FAIL or BLOCKED)
+Checks: one sentence with test counts, scope and outcome, no commands or paths
+Review: one short sentence on remaining risks, fixes or corrections to test steps
+Caveat: skipped checks, pre-existing errors or limitations, or none`
+    : `${marker} DONE (or BLOCKED)
+Result: one precise sentence (max 24 words) describing the user-visible change or blocker, no paths
+Implementation: one useful detail about how it works, no file lists
+Checks: one short outcome with counts or why skipped
+Test: 1–3 short numbered manual steps with expected results, one per line`;
+  const decisions = `Decision: none
+For each real decision replace "Decision: none" with this group of separate lines. Repeat Alternative for each viable option. Do not invent choices.
+Decision: short question the user can revisit
+Selected: recommended option you implemented
+Reason: why you chose it, one sentence
+Alternative: one specific alternative
+Change: how to switch later`;
   return [
     `${marker} · ${task}`,
     run.mode === "report"
@@ -69,7 +128,14 @@ export function queueRequest(run: PromptQueue): string {
         "Respect permissions, preserve unrelated work and limit changes to the requested scope. Choose recommended routine options yourself. During substantial work, post occasional public estimates on a line like Progress: 40% when supported."].filter(Boolean).join(" "),
     prior && run.mode !== "report" && "Recorded earlier outcomes for context only:\n" + prior,
     !review && run.mode !== "report" && "Requested work:\n" + run.prompts[run.results.length],
-    "End this turn with a concise final reply using exactly these labels. Start with the ID and ONE status only, omit parentheses. Replace the hints.\n" + format,
+    notes && "User clarifications for this and remaining tasks, in order. Later clarifications take precedence where relevant:\n" + notes,
+    run.followUp && run.mode !== "report" &&
+      "This is a clarification of the previous turn. Inspect the work already done and apply only the adjustments needed for the notes. Do not redo completed work. Verify the adjusted result and return the updated report for this same item.",
+    // Keep the receipt in the visible tail so a scrolled Neon editor can
+    // verify the paste before submitting it.
+    "End this turn with a concise final reply using these labels. Replace the hints. Keep commands and file paths in Evidence only.\n" +
+      format + "\n" + decisions + "\nEvidence: exact commands, outcomes and relevant files for the technical log\n\n" +
+      `Start the reply with ${marker} and ONE status only. Omit parentheses.`,
   ].filter(Boolean).join("\n\n");
 }
 
@@ -79,9 +145,12 @@ export function queueReport(run: PromptQueue): string {
     "# Prompt list report",
     `${new Date(run.started).toISOString()} · ${run.team ? "Team requested" : "Solo"} · ${done}/${run.prompts.length} done · ${run.results.length - done} blocked`,
     run.paused && "Paused — " + run.paused,
+    run.notes?.length && "## User clarifications\n\n" + run.notes.map(note =>
+      `- ${note.item < run.prompts.length ? "Prompt " + (note.item + 1) : "Final review"} — ${note.text}`).join("\n"),
+    run.ended && run.suite && "## Final answer\n\n" + finalAnswerText(run) + "\n\n## Verification details",
     ...run.prompts.map((text, i) => {
       const result = run.results[i];
-      const body = result?.body.replace(/^(Result|Checks|Test|Decision):[ \t]*/gim, "\n**$1**  \n").trim();
+      const body = result?.body.replace(/^(Result|Implementation|Checks|Test|Decision|Selected|Reason|Alternative|Change|Evidence):[ \t]*/gim, "\n**$1**  \n").trim();
       return `## ${i + 1}. ${heading(text)}\n\n${result ? "**" + result.status.toUpperCase() + "**\n\n" + body : "Unverified"}`;
     }),
     "## Final focused suite\n\n" + (run.suite ? "**" + run.suite.status.toUpperCase() + "**\n\n" + run.suite.body : "Awaiting verification"),
@@ -95,16 +164,16 @@ export function pauseQueue(run: PromptQueue, reason: string): PromptQueue {
 export function resumeQueue(run: PromptQueue, sessionId?: string, now = Date.now()): PromptQueue {
   if (run.ended) return run;
   const resume = run.sent || (run.sessionId && run.sessionId !== sessionId);
-  return { ...run, sessionId, paused: undefined, retries: 0, sent: undefined, candidate: undefined,
+  return { ...run, sessionId, paused: undefined, retries: 0, sent: undefined, candidate: undefined, steering: undefined,
     received: false, attempt: run.attempt + 1, mode: resume ? "recover" : run.mode,
     retryAt: run.retryAt && run.retryAt > now ? run.retryAt : undefined };
 }
 
 export function retryQueue(run: PromptQueue, reason: string, when: number, reportOnly = false): PromptQueue {
   if (run.retries >= 2) return pauseQueue(run, reason + " Automatic retries exhausted.");
-  return { ...run, sent: undefined, received: false, candidate: undefined, estimate: undefined,
+  return { ...run, sent: undefined, received: false, candidate: undefined, estimate: undefined, steering: undefined,
     retryAt: when, retries: run.retries + 1, retryReason: reason, attempt: run.attempt + 1,
-    mode: reportOnly ? "report" : "recover" };
+    mode: reportOnly && !pendingNotes(run) ? "report" : "recover" };
 }
 
 function normalize(text: string) {
@@ -113,21 +182,27 @@ function normalize(text: string) {
 }
 
 function finish(run: PromptQueue, response: string, now: number): PromptQueue {
+  if (pendingNotes(run)) {
+    // This result predates a new note. Keep the same task and roll over
+    // the receipt so a delayed result cannot advance the clarification.
+    return { ...run, sent: undefined, received: false, followUp: true, mode: "implement", steering: undefined,
+      attempt: run.attempt + 1, retries: 0, estimate: undefined, candidate: undefined, unverified: undefined };
+  }
   const [first, ...lines] = normalize(response).split("\n");
   const status = first.split(/\s+/);
   let body = lines.join("\n").trim();
-  const field = (name: string) => new RegExp("^" + name + ":[ \\t]*\\S", "im").test(body);
+  const field = reportFields(body);
   const receiptOk = status[0] === receipt(run) && status.length === 2;
   const review = inReview(run);
   let outcome = status[1]?.toLowerCase();
   let unverified: string | undefined;
-  const checks = /^Checks:[ \t]*(.*)/im.exec(body)?.[1]?.trim() ?? "";
+  const checks = field("checks");
   const missingEvidence = outcome === "pass" &&
     (checks.length < 8 || /^(?:not run|none|skipped|unavailable|no tests|n\/a|actual commands)\b/i.test(checks));
-  if (!receiptOk || !field("Checks") || missingEvidence || body.length > 24000 || listError(body) ||
-      (review ? !["pass", "fail", "blocked"].includes(outcome) || !field("Review")
-        : !["done", "blocked"].includes(outcome) || !field("Result") ||
-          (outcome === "done" && (!field("Test") || !field("Decision"))))) {
+  if (!receiptOk || !checks || missingEvidence || body.length > 24000 || listError(body) ||
+      (review ? !["pass", "fail", "blocked"].includes(outcome) || !field("review")
+        : !["done", "blocked"].includes(outcome) || !field("result") ||
+          (outcome === "done" && (!(field("test") || field("tests")) || !field("decision"))))) {
     unverified = response.slice(0, 4000) || run.unverified;
     if (run.retries < 2 || review) {
       const reason = run.retries >= 2 ? "No verified suite result." : "Requesting the missing report";
@@ -138,7 +213,7 @@ function finish(run: PromptQueue, response: string, now: number): PromptQueue {
     outcome = "blocked";
     body = "Result: Could not verify the agent’s reply. Inspect the changes before retrying.\nChecks: unverified";
   }
-  const clean: PromptQueue = { ...run, received: false, sent: undefined, candidate: undefined,
+  const clean: PromptQueue = { ...run, received: false, sent: undefined, candidate: undefined, followUp: false,
     unverified: undefined, estimate: undefined, retries: 0, mode: "implement", attempt: 1, retryAt: undefined, retryReason: undefined };
   if (review) {
     return { ...clean, ended: now, suite: { status: outcome as Suite["status"], body } };
@@ -149,13 +224,18 @@ function finish(run: PromptQueue, response: string, now: number): PromptQueue {
 
 /** Consume public records from the bound session. Silence, command output and
  * the assignment itself are never proof of either execution or completion. */
-export function observeQueue(run: PromptQueue, messages: readonly ChatMessage[], now = Date.now()): PromptQueue {
+export function observeQueue(run: PromptQueue, messages: readonly ChatMessage[], now = Date.now(), cli?: TerminalType): PromptQueue {
   if (run.ended || !run.sent) return run;
   let next = run;
   const id = receipt(run);
   for (const row of messages) {
     if (row.role === "user") {
-      if (row.text.trimStart().startsWith(id + " ")) {
+      if (row.text.trimStart().startsWith(id + " · Note ")) {
+        if (next.steering !== undefined &&
+            row.text.trim().replace(/\r/g, "") === steeringRequest({ ...next, steering: undefined })) {
+          next = { ...next, sentNotes: next.steering + 1, steering: undefined };
+        }
+      } else if (row.text.trimStart().startsWith(id + " ")) {
         if (!next.received) next = { ...next, received: true };
       } else if (next.received) {
         return pauseQueue(next, "Another prompt entered this session. Check the terminal before resuming.");
@@ -165,9 +245,13 @@ export function observeQueue(run: PromptQueue, messages: readonly ChatMessage[],
       const tagged = text.startsWith(id + " ");
       if (!next.received && !tagged) continue;
       if (/^MQ-[a-f0-9]+-\d+-\d+\b/i.test(text) && !tagged) continue;
-      if (row.phase === "progress") {
+      // Neon emits a completed, tool-free planner step when it acknowledges
+      // a live note. That step looks final even while the task is running.
+      // Keep listening for the same receipt, including in this very batch.
+      if (row.phase === "progress" || (cli === "agy" && row.phase === "final" && !tagged)) {
         const estimate = /^Progress:\s*(\d{1,2})%/im.exec(text);
         if (estimate) next = { ...next, estimate: +estimate[1] };
+        if (row.phase === "final") next = { ...next, candidate: row.text.slice(0, 24001) };
       } else if (row.phase === "final") {
         return finish(next, row.text, now);
       } else {
@@ -182,13 +266,18 @@ export function observeQueue(run: PromptQueue, messages: readonly ChatMessage[],
 
 /** Keep the queue protocol out of Chat and its turn rail. The raw rows
  * still go to the observer, with all command output visible in Terminal. */
-export function visibleQueueChat(rows: ChatMessage[], id?: string): ChatMessage[] {
+export function visibleQueueChat(rows: ChatMessage[], id?: string, anchor?: ChatMessage): ChatMessage[] {
   let own = false;
+  let placed = false;
   const visible: ChatMessage[] = [];
   for (const row of rows) {
     if (row.role === "user") {
-      const match = /^MQ-([a-f0-9]{8})-\d+-\d+ · (Task \d+ of \d+|Final verification)/.exec(row.text);
+      const match = /^MQ-([a-f0-9]{8})-\d+-\d+ · (Task \d+ of \d+|Final verification|Note \d+)/.exec(row.text);
       own = !!match && match[1] === id?.slice(0, 8);
+      if (own && anchor && !placed) {
+        visible.push(anchor);
+        placed = true;
+      }
       if (match && !own) {
         visible.push({ ...row, text: "Prompt list · " + match[2] });
         continue;

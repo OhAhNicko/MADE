@@ -3,6 +3,8 @@ import { LuHand, LuShieldAlert, LuShieldCheck } from "react-icons/lu";
 import { confirmAction } from "../lib/prompt-modal";
 import { getTerminalActions } from "../lib/terminal-actions";
 import type { PermissionMode } from "../lib/composer-permissions";
+import { changeSessionPermission } from "../lib/session-permissions";
+import type { Frame, QueueWriter } from "../lib/queue-transport";
 import type { ComposerTarget } from "./ComposerPicker";
 
 const choices = [
@@ -11,9 +13,15 @@ const choices = [
   { mode: "full", label: "Full access", Icon: LuShieldAlert },
 ] as const;
 
-type Props = Pick<ComposerTarget, "terminalId" | "terminalType" | "sessionId" | "state">;
+export type PermissionTarget = Pick<ComposerTarget, "terminalId" | "terminalType" | "sessionId" | "state"> & {
+  read: () => Promise<Frame>;
+  write: QueueWriter;
+  openTerminal: () => void;
+  blocked: boolean;
+  onError: (message: string) => void;
+};
 
-function permissionDetails(terminalType: Props["terminalType"]): Record<PermissionMode, string> {
+function permissionDetails(terminalType: PermissionTarget["terminalType"]): Record<PermissionMode, string> {
   return {
     ask: "The CLI will ask you to review actions that need approval.",
     auto: terminalType === "agy"
@@ -27,17 +35,17 @@ function permissionDetails(terminalType: Props["terminalType"]): Record<Permissi
   };
 }
 
-export async function restartWithPermission(
-  { terminalId, terminalType, state, sessionId }: Props,
+async function restartWithPermission(
+  { terminalId, terminalType, state, sessionId }: PermissionTarget,
   mode: PermissionMode,
   anchor: React.RefObject<HTMLElement | null>,
 ) {
-  if (mode === state.launchedPermission || !state.isCurrent()) return;
+  if (!state.isCurrent()) return;
   const actions = getTerminalActions(terminalId);
   const choice = choices.find(c => c.mode === mode);
   if (!actions || !choice || !await confirmAction({
     title: "Restart this pane with “" + choice.label + "”?",
-    detail: permissionDetails(terminalType)[mode] + " Running work will stop. " +
+    detail: "Live switching is unavailable. " + permissionDetails(terminalType)[mode] + " Running work will stop. " +
       (sessionId ? "MADE will try to resume this conversation." : "A new conversation will start."),
     confirmLabel: "Restart pane",
     danger: mode === "full",
@@ -47,13 +55,50 @@ export async function restartWithPermission(
   actions.restart();
 }
 
-export default function ComposerPermissions(props: Props) {
+export async function choosePermission(target: PermissionTarget, mode: PermissionMode | "check",
+  anchor: React.RefObject<HTMLElement | null>) {
+  const { state, terminalType, read, write, onError } = target;
+  const current = () => !!anchor.current?.isConnected && state.isCurrent() && !state.isPasting();
+  if (target.blocked || state.permissionBusy || !current() || state.permission === mode) return;
+  onError("");
+  state.setPermissionBusy(true);
+  try {
+    // Full access in Claude and Antigravity requires a launch flag.
+    if (terminalType !== "codex" && (mode === "full" || state.launchedPermission === "full")) {
+      if (mode !== "check") await restartWithPermission(target, mode, anchor);
+      return;
+    }
+    if (mode === "full" && !await confirmAction({
+      title: "Use Full access in this conversation?",
+      detail: permissionDetails(terminalType).full, confirmLabel: "Use Full access", danger: true,
+    })) return;
+    if (!current()) return;
+    const result = await changeSessionPermission(terminalType, mode, { current, read, write });
+    if (!current()) return;
+    if (result === "busy") {
+      onError("Wait for the agent to finish and clear any terminal draft before changing permissions.");
+    } else if (result === "review") {
+      onError("Check the permissions in Terminal. Your conversation is still open.");
+      target.openTerminal();
+    } else if (result === "unavailable") {
+      if (mode !== "check") await restartWithPermission(target, mode, anchor);
+    } else if (result !== "cancelled") {
+      state.reportPermission(result);
+    }
+  } catch {
+    if (current()) onError("Could not verify the permission mode. Check Terminal.");
+  } finally {
+    if (state.isCurrent()) state.setPermissionBusy(false);
+  }
+}
+
+export default function ComposerPermissions(props: PermissionTarget) {
   const { terminalType, state } = props;
   const box = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
-  const active = state.launchedPermission;
+  const active = state.permission;
   const selected = choices.find(c => c.mode === active);
   const details = permissionDetails(terminalType);
 
@@ -69,7 +114,7 @@ export default function ComposerPermissions(props: Props) {
   async function choose(choice: Pick<typeof choices[number], "mode" | "label">) {
     setOpen(false);
     trigger.current?.focus({ preventScroll: true });
-    await restartWithPermission(props, choice.mode, box);
+    await choosePermission(props, choice.mode, box);
   }
 
   return <div ref={box} className="mc-permissions"
@@ -95,7 +140,7 @@ export default function ComposerPermissions(props: Props) {
     }}>
     <button ref={trigger} aria-label="Permissions" aria-expanded={open} aria-haspopup="menu"
       data-tooltip={"Permissions · " + (selected?.label ?? "CLI default")}
-      disabled={!state.ready} onClick={() => setOpen(!open)}>
+      disabled={!state.ready || props.blocked || state.permissionBusy} onClick={() => setOpen(!open)}>
       {active === "auto" ? <LuShieldCheck size={14}/> : <LuShieldAlert size={14}/>}
     </button>
     {open && <div ref={menu} className="mc-permission-menu" data-mc-popup role="menu" aria-label="Permissions">

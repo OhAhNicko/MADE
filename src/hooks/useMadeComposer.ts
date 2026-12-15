@@ -33,6 +33,8 @@ export function useMadeComposer(type: TerminalType, available: boolean, nativeId
   const [agyReading, setAgyReading] = useState<AgyReading>();
   const [launchedModel, setLaunchedModel] = useState<ModelChoice>();
   const [launchedPermission, setLaunchedPermission] = useState<PermissionMode>();
+  const [observedPermission, reportPermission] = useState<PermissionMode>();
+  const [permissionBusy, setPermissionBusy] = useState(false);
   const [selection, setSelection] = useState<{ type: TerminalType; mode: PermissionMode }>();
   const setPermission = useCallback((mode?: PermissionMode) => {
     setSelection(mode ? { type, mode } : undefined);
@@ -41,7 +43,9 @@ export function useMadeComposer(type: TerminalType, available: boolean, nativeId
     clearUntil.current = 0;
     if (!ready) setAgyReading(undefined);
     setLaunchedModel(ready ? choice : undefined);
-    if (ready) setLaunchedPermission(mode);
+    setLaunchedPermission(ready ? mode : undefined);
+    reportPermission(undefined);
+    setPermissionBusy(false);
     current.current = ready ? Symbol() : null;
     setPty(current.current);
   }, []);
@@ -106,6 +110,7 @@ export function useMadeComposer(type: TerminalType, available: boolean, nativeId
     return true;
   }
   return { clearVersion, consumeClear, isPasting: () => !!pty && pasting.current === pty,
+    permission: observedPermission ?? launchedPermission, reportPermission, permissionBusy, setPermissionBusy,
     agyReading, setAgyReading, launchedModel, launchedPermission, setPermission, permissionOverride: selection?.type === type ? selection.mode : undefined,
     ready: pty !== null, setReady, isCurrent, paste, setModel, args: model?.type === type ? model.args : undefined,
     open, docked, chat: docked && !showTerminal, alwaysVisible: automatic,

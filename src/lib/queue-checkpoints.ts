@@ -11,6 +11,12 @@ function valid({ run, pane }: Checkpoint) {
     && Array.isArray(run.prompts) && run.prompts.length > 0
     && run.prompts.every(text => typeof text === "string" && text.trim())
     && !listError(run.prompts.join("\n\n"))
+    && (run.notes === undefined || (Array.isArray(run.notes)
+      && run.notes.every(note => typeof note?.text === "string" && note.text.trim()
+        && Number.isInteger(note.item) && note.item >= 0 && note.item <= run.prompts.length)
+      && !listError(run.notes.map(note => note.text).join("\n"))))
+    && (run.sentNotes === undefined || (Number.isInteger(run.sentNotes)
+      && run.sentNotes >= 0 && run.sentNotes <= (run.notes?.length ?? 0)))
     && Array.isArray(run.results) && run.results.length <= run.prompts.length
     && run.results.every(row => ["done", "blocked"].includes(row?.status)
       && typeof row.body === "string" && !listError(row.body))

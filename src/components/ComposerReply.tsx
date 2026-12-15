@@ -108,7 +108,7 @@ export function CopyMessage({ text, label }: { text: string; label: string }) {
   </button>;
 }
 
-function AnswerHeading({ text }: { text: string }) {
+export function AnswerHeading({ text }: { text: string }) {
   return <div className="mc-answer-heading">
     <LuCircleCheck aria-hidden="true" size={15}/>
     <span>Final answer</span>

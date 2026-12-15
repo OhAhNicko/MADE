@@ -2,9 +2,9 @@ import type { TerminalType } from "../types";
 
 export type PermissionMode = "ask" | "auto" | "full";
 
-/** Only the mode used for the current spawn counts, never a pending selection. */
-export function allowsPromptList(launched?: PermissionMode): launched is "auto" | "full" {
-  return launched === "auto" || launched === "full";
+/** Only the current PTY's confirmed mode counts, never a pending selection. */
+export function allowsPromptList(mode?: PermissionMode): mode is "auto" | "full" {
+  return mode === "auto" || mode === "full";
 }
 
 interface LaunchOptions {

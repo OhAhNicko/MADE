@@ -3,6 +3,7 @@ import { inspectDialog } from "./composer-dialog.ts";
 import { editorText } from "./composer-control.ts";
 import { loginPrompt } from "./cli-login.ts";
 import { liveExchange } from "./composer-live.ts";
+import type { ModelDefaults } from "./composer-models";
 import { receipt, retryQueue, pauseQueue, type PromptQueue } from "./prompt-queue.ts";
 
 export type Frame = { lines: string[]; bottom: boolean };
@@ -28,7 +29,7 @@ const hints = [
   "Ask anything", "Ask Antigravity",
 ];
 
-function input(cli: TerminalType, frame: Frame) {
+function input(cli: TerminalType, frame: Frame, steering = false) {
   const ordinary = editorText(cli, frame);
   if (ordinary !== undefined) return ordinary;
   const lines = frame.lines.map(s => s.trim());
@@ -36,7 +37,13 @@ function input(cli: TerminalType, frame: Frame) {
   // 16-line editor scan. Require both borders of that editor.
   for (let i = lines.length - 1; i >= 0; i--) {
     if (cli === "codex" && /^[›»](?:\s|$)/u.test(lines[i]) &&
-        lines.slice(i + 1).some(l => /\bgpt-[\w.-]+.*(?:context|\d+% left)|\? for shortcuts/i.test(l))) {
+        lines.slice(i + 1).some(l => /\bgpt-[\w.-]+.*(?:context|\d+% left)|\? for shortcuts/i.test(l)
+          || (steering && /tab to queue|enter to steer/i.test(l)))) {
+      if (steering) {
+        const footer = lines.findIndex((l, n) => n > i && /^(?:[─━═]{3,}|.*\b(?:tab to queue|enter to steer|gpt-[\w.-]+.*context)\b)/i.test(l));
+        if (footer < 0) return;
+        return [lines[i].slice(1), ...lines.slice(i + 1, footer)].join(" ").trim();
+      }
       return lines[i].slice(1).trim();
     }
     if (cli !== "agy" || i === 0 || !/^>(?:\s|$)/.test(lines[i]) || !/^[─━═]{3,}$/u.test(lines[i - 1])) continue;
@@ -47,7 +54,10 @@ function input(cli: TerminalType, frame: Frame) {
 
 export function idleQueueEditor(cli: TerminalType, frame: Frame) {
   if (!safeFrame(cli, frame)) return false;
-  const text = input(cli, frame);
+  return emptyInput(cli, input(cli, frame));
+}
+
+function emptyInput(cli: TerminalType, text?: string) {
   if (text === undefined) return false;
   if (!text) return true;
   if (cli === "codex") return ["Ask Codex to do anything", "Explain this codebase",
@@ -60,8 +70,8 @@ export function idleQueueEditor(cli: TerminalType, frame: Frame) {
 }
 
 const compact = (value: string) => value.replace(/\s+/g, "");
-function pasted(cli: TerminalType, frame: Frame, text: string) {
-  const value = input(cli, frame);
+function pasted(cli: TerminalType, frame: Frame, text: string, steering = false) {
+  const value = input(cli, frame, steering);
   if (value === undefined) return false;
   if (compact(value) === compact(text)) return true;
   // Long bracketed pastes are represented by a single chip in the TUI.
@@ -73,6 +83,47 @@ function pasted(cli: TerminalType, frame: Frame, text: string) {
 }
 
 export type Delivery = "sent" | "busy" | "review" | "failed" | "cancelled";
+
+// Claude queues a new turn on Enter. For unsupported or ambiguous controls,
+// let MADE apply the note as a verified follow-up before the next task.
+function steeringKey(cli: TerminalType, frame: Frame, preference?: ModelDefaults["queuedMessages"]) {
+  if (!frame.bottom || inspectDialog(frame.lines, cli).kind !== "none" || loginPrompt(cli, frame.lines, true)) return;
+  const tail = frame.lines.map(line => line.trim()).filter(Boolean).slice(-18);
+  if (cli === "codex" && tail.some(line => /esc to interrupt/i.test(line)) &&
+      tail.slice(-4).some(line => /tab to queue|enter to steer|gpt-[\w.-]+.*context/i.test(line))) return "\r";
+  if (cli === "agy" && tail.slice(-4).some(line => /esc to cancel/i.test(line))) {
+    // Alt+M reverses the configured behavior. Use the actual shortcut hint
+    // so the user's queuedMessages preference cannot invert our choice.
+    const footer = tail.slice(-3).join(" ");
+    if (/alt\+m (?:to )?send (?:now|immediately)/i.test(footer)) return "\x1bm";
+    if (/alt\+m (?:to )?queue/i.test(footer)) return "\r";
+    if (preference === "queue") return "\x1bm";
+    if (preference === "send-immediately") return "\r";
+  }
+}
+
+export function canSteer(cli: TerminalType, frame: Frame, preference?: ModelDefaults["queuedMessages"]) {
+  return !!steeringKey(cli, frame, preference) && emptyInput(cli, input(cli, frame, true));
+}
+
+export async function steer(cli: TerminalType, text: string,
+  { current, write, read, delay = ms => new Promise(resolve => setTimeout(resolve, ms)) }: Transport,
+  preference?: ModelDefaults["queuedMessages"]): Promise<Delivery> {
+  const before = await read().catch(() => null);
+  if (!current()) return "cancelled";
+  if (!before || !canSteer(cli, before, preference)) return "busy";
+  const key = steeringKey(cli, before, preference);
+  if (!key || !await write("\x1b[200~" + text + "\x1b[201~")) return "failed";
+  for (let i = 0; i < 15; i++) {
+    await delay(120);
+    if (!current()) return "cancelled";
+    const live = await read().catch(() => null);
+    if (!current()) return "cancelled";
+    if (!live || steeringKey(cli, live, preference) !== key) return "review";
+    if (pasted(cli, live, text, true)) return await write(key) ? "sent" : "review";
+  }
+  return "review";
+}
 
 /** Some remote panes only expose the live editor. A matching echo alone
  * could still be a draft. Require an active generation in the same frame. */

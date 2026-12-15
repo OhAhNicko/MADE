@@ -3,10 +3,13 @@ import type { ComposerTarget } from "../components/ComposerPicker";
 import type { ChatMessage } from "../lib/composer-turns";
 import { inspectDialog } from "../lib/composer-dialog";
 import { allowsPromptList } from "../lib/composer-permissions";
+import { sessionPermission } from "../lib/session-permissions";
+import { readDefaults } from "../lib/composer-launch";
+import type { ModelDefaults } from "../lib/composer-models";
 import { checkpoints, forgetQueue, queueOwners, saveQueue } from "../lib/queue-checkpoints";
-import { activeQueue, newQueue, observeQueue, pauseQueue, queueRequest, receipt, resumeQueue, retryQueue,
+import { activeQueue, dispatchTurn, newQueue, observeQueue, pauseQueue, queueRequest, receipt, resumeQueue, retryQueue, steeringRequest, withQueueNote,
   type PromptQueue, type QueueOptions } from "../lib/prompt-queue";
-import { deliver, failureBanner, idleQueueEditor, liveQueueReply, recoverFailure, workingReceipt,
+import { canSteer, deliver, failureBanner, idleQueueEditor, liveQueueReply, recoverFailure, steer, workingReceipt,
   type Frame, type QueueWriter } from "../lib/queue-transport";
 import { useQueueAwake } from "./useQueueAwake";
 
@@ -81,13 +84,13 @@ export function usePromptQueue(target: Target) {
   useLayoutEffect(() => {
     const value = current.current;
     if (!value) return;
-    if (activeQueue(value) && (!binding.current() || !allowsPromptList(state.launchedPermission)
+    if (activeQueue(value) && (!binding.current() || !allowsPromptList(state.permission)
         || (value.sessionId && sessionId !== value.sessionId))) {
       commit(pauseQueue(value, "Agent session changed. Check the pane before resuming."));
     } else if (sessionId && !value.sessionId && activeQueue(value)) {
       commit({ ...value, sessionId });
     }
-  }, [commit, state.isCurrent, state.launchedPermission, sessionId]);
+  }, [commit, state.isCurrent, state.permission, sessionId]);
 
   const observe = useCallback((rows: readonly ChatMessage[], source: string, reset: boolean) => {
     const value = current.current;
@@ -113,7 +116,7 @@ export function usePromptQueue(target: Target) {
         return;
       }
     }
-    const next = observeQueue(value, rows);
+    const next = observeQueue(value, rows, Date.now(), latest.current.terminalType);
     if (next !== value) commit(next);
   }, [commit]);
 
@@ -124,9 +127,10 @@ export function usePromptQueue(target: Target) {
     let timer: number;
     let idleSince = Date.now();
     let waitingForReply = 0;
+    let preference: { note: string; mode: ModelDefaults["queuedMessages"] } | undefined;
     const valid = () => !stopped && alive.current && activeQueue(current.current)
       && current.current.id === activeId && binding.current()
-      && allowsPromptList(latest.current.state.launchedPermission)
+      && allowsPromptList(latest.current.state.permission)
       && (!current.current.sessionId || current.current.sessionId === latest.current.sessionId);
 
     async function tick() {
@@ -143,10 +147,15 @@ export function usePromptQueue(target: Target) {
         return;
       }
       const problem = failureBanner(frame.lines);
+      if (sessionPermission(cli, frame, io.state.launchedPermission) === "ask") {
+        io.state.reportPermission("ask");
+        commit(pauseQueue(value, "Permissions changed. Switch to Auto or Full access to resume."));
+        return;
+      }
       if (value.sent) {
         idleSince = now;
         const idle = idleQueueEditor(cli, frame);
-        if (!idle || !value.received) waitingForReply = 0;
+        if (!idle) waitingForReply = 0;
         if (inspectDialog(frame.lines, cli).kind !== "none") {
           setNotice("Waiting for your response in the terminal");
           return;
@@ -160,12 +169,33 @@ export function usePromptQueue(target: Target) {
           commit(recoverFailure(value, problem, now));
           return;
         }
-        // Prefer the complete transcript. On SSH or a delayed/missing log,
-        // only an exact terminal receipt may finish this specific request.
-        if (io.backend === "ssh" || !io.sessionId || now - value.sent > 5000) {
+        const note = steeringRequest(value);
+        if (note && cli === "agy" && io.sessionId && io.backend !== "ssh" && preference?.note !== note) {
+          const defaults = await readDefaults(cli, io.backend);
+          if (!valid() || current.current !== value) return;
+          preference = { note, mode: defaults?.queuedMessages };
+        }
+        if (note && io.sessionId && io.backend !== "ssh" && !io.busy() && !io.state.isPasting() && canSteer(cli, frame, preference?.mode)) {
+          const steering = value.sentNotes ?? 0;
+          if (!commit({ ...value, steering })) return;
+          const same = () => valid() && current.current?.steering === steering && receipt(current.current) === receipt(value);
+          const delivered = await steer(cli, note, { current: same, read: io.read, write: io.write }, preference?.mode);
+          if (!same()) return;
+          if (delivered === "review") {
+            commit(pauseQueue(current.current!, "Check the note in Terminal. The agent input changed before submission."));
+          } else if (delivered !== "sent") {
+            commit({ ...current.current!, steering: undefined });
+          }
+          return;
+        }
+        // Give the local transcript time to finish writing after the editor
+        // returns. A terminal capture can contain hard-wrapped paths and
+        // commands even when the complete answer is just one poll away.
+        if (idle) waitingForReply ||= now;
+        if (io.backend === "ssh" || !io.sessionId || (idle && now - waitingForReply >= 3500)) {
           const reply = liveQueueReply(value, cli, frame);
           if (reply) {
-            const next = observeQueue(value, [reply], now);
+            const next = observeQueue(value, [reply], now, cli);
             if (next !== value) { commit(next); return; }
           }
         }
@@ -175,12 +205,9 @@ export function usePromptQueue(target: Target) {
         }
         // A missing log entry never counts as success. Ask for the report
         // only after delivery was acknowledged and the editor stayed idle.
-        if (idle && value.received) {
-          waitingForReply ||= now;
-          if (now - waitingForReply >= deliveryDelay) {
-            commit(retryQueue(value, "Missing final reply", now + 1500, true));
-            return;
-          }
+        if (idle && value.received && now - waitingForReply >= deliveryDelay) {
+          commit(retryQueue(value, "Missing final reply", now + 1500, true));
+          return;
         }
         setNotice("");
         return;
@@ -195,20 +222,23 @@ export function usePromptQueue(target: Target) {
       banner.current = problem;
       waitingForReply = 0;
       const text = queueRequest(value);
-      const pending = { ...value, sent: now, retryAt: undefined, retryReason: undefined };
+      const pending = dispatchTurn(value, now);
       if (!commit(pending)) return;
       const ticket = receipt(pending);
       const same = () => valid() && !!current.current?.sent && receipt(current.current) === ticket;
       const result = await deliver(cli, text, { read: io.read, write: io.write, current: same });
       if (!same()) return;
+      // The user can add a note while the PTY is redrawing. Keep it on
+      // every exit, including a failed transport or a late approval.
+      const updated = current.current!;
       if (result === "sent") {
         io.onSubmit(value.prompts[value.results.length] ?? "Prompt list · Final verification");
       } else if (result === "busy") {
-        commit(value);
+        commit({ ...value, notes: updated.notes });
       } else if (result === "failed") {
-        commit(retryQueue(value, "Terminal write failed", Date.now() + 5000));
+        commit(retryQueue(updated, "Terminal write failed", Date.now() + 5000));
       } else {
-        commit(pauseQueue(pending, "Could not confirm the pasted input. Check the terminal before resuming."));
+        commit(pauseQueue(updated, "Could not confirm the pasted input. Check the terminal before resuming."));
       }
     }
     const poll = async () => {
@@ -223,7 +253,7 @@ export function usePromptQueue(target: Target) {
   }, [activeId, commit]);
 
   function arm(next: PromptQueue) {
-    if (activeQueue(current.current) || !state.isCurrent() || !allowsPromptList(state.launchedPermission)) return false;
+    if (activeQueue(current.current) || !state.isCurrent() || state.permissionBusy || !allowsPromptList(state.permission)) return false;
     if ([...queueOwners.values()].includes(next.id)) {
       setError("This list is already running in another pane.");
       return false;
@@ -234,6 +264,14 @@ export function usePromptQueue(target: Target) {
 
   return {
     run, active, power, notice, error, observe,
+    addNote: (text: string) => {
+      const saved = current.current;
+      if (!activeQueue(saved) || saved.id !== run?.id || !binding.current()
+          || (saved.sessionId && saved.sessionId !== latest.current.sessionId)) {
+        throw new Error("The run changed. Your message is still in the composer.");
+      }
+      return commit(withQueueNote(saved, text));
+    },
     start: (prompts: string[], options: QueueOptions) => arm(newQueue(prompts, options, sessionId)),
     pause: () => {
       if (activeQueue(current.current))

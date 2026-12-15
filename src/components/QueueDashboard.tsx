@@ -1,11 +1,15 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { LuCheck, LuChevronDown, LuCircle, LuCircleAlert, LuCircleCheck, LuDownload, LuCopy, LuLoaderCircle, LuPause, LuPlay, LuX } from "react-icons/lu";
 import type { Checklist } from "../lib/agy-steps";
 import type { QueueController } from "../hooks/usePromptQueue";
 import type { ComposerState } from "../hooks/useMadeComposer";
 import { elapsedLabel } from "../lib/composer-activity";
 import { allowsPromptList } from "../lib/composer-permissions";
-import { heading, inReview, queueReport } from "../lib/prompt-queue";
+import { heading, inReview, queueReport, type ItemResult } from "../lib/prompt-queue";
+import { describeSuite, describeTask } from "../lib/queue-report";
+import type { ComposerLinkTarget } from "../lib/composer-links";
+import ComposerReply, { CopyMessage } from "./ComposerReply";
+import QueueFinalAnswer, { type PrepareChange } from "./QueueFinalAnswer";
 import { saveMarkdown } from "../lib/queue-markdown";
 import { confirmAction } from "../lib/prompt-modal";
 import "./queue.css";
@@ -17,12 +21,16 @@ interface Props {
   steps?: Checklist;
   action: string;
   agents: number;
+  links: ComposerLinkTarget;
+  prepare: PrepareChange;
 }
 
-export default function QueueDashboard({ queue, state, openTerminal, steps, action, agents }: Props) {
+export default function QueueDashboard({ queue, state, openTerminal, steps, action, agents, links, prepare }: Props) {
   const { run, active, notice, error, power } = queue;
   const [now, setNow] = useState(Date.now);
   const [message, setMessage] = useState("");
+  const report = useMemo(() => run ? queueReport(run) : "", [run]);
+  const suite = useMemo(() => run?.suite && describeSuite(run.suite), [run?.suite]);
   useEffect(() => {
     setMessage("");
     setNow(Date.now());
@@ -35,13 +43,12 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
   const waiting = !!run.retryAt && run.retryAt > now;
   const done = run.results.filter(result => result.status === "done").length;
   const blocked = run.results.length - done;
-  const permitted = state.ready && allowsPromptList(state.launchedPermission);
+  const permitted = state.ready && allowsPromptList(state.permission);
   const stage = waiting ? "Waiting" : !run.sent ? "Queued" : !run.received ? "Sending…"
-    : run.mode === "report" ? "Reporting" : steps ? `${steps.done}/${steps.total} steps`
+    : run.mode === "report" ? "Reporting" : run.followUp ? "Applying notes" : steps ? `${steps.done}/${steps.total} steps`
     : run.estimate != null ? `~${run.estimate}%` : "Working";
   const activity = active && run.received && !notice && !waiting && (steps?.action || (action !== "Working…" && action));
   const runName = "prompt-report-" + run.id.slice(0, 8) + ".md";
-  const report = queueReport(run);
   const title = run.ended ? (blocked || run.suite?.status !== "pass" ? "Needs review" : "Complete")
     : run.paused ? "Paused" : review ? "Final tests" : "Prompt list";
   async function exportReport(copy: boolean) {
@@ -63,7 +70,8 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
     })) return;
     queue.resume();
   }
-  return <section className="mq" aria-label="Prompt list progress" data-ctx-surface="composer-chat" data-ctx-label={report}>
+  return <>
+  <section className="mq" aria-label="Prompt list progress" data-ctx-surface="composer-chat" data-ctx-label={report}>
     <header>
       <strong>{title}</strong>
       <span>{done}/{run.prompts.length} done{blocked ? ` · ${blocked} blocked` : ""}</span>
@@ -82,29 +90,44 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
               result ? <LuCircleAlert className="mq-problem" aria-label="Blocked"/> :
               working ? <LuLoaderCircle className="mq-spin" aria-hidden/> : <LuCircle aria-label="Pending"/>}
             <span title={text}>{heading(text)}</span>
-            <small>{result ? (result.status === "blocked" ? "Blocked" : elapsedLabel(0, result.duration))
+            <small>{result ? (result.status === "blocked" ? "Blocked" : result.duration < 1000 ? "<1s" : elapsedLabel(0, result.duration))
               : current ? (active ? stage : "Paused") : ""}</small>
-            {result && <LuChevronDown className="mq-chevron"/>}
+            <LuChevronDown className="mq-chevron"/>
           </summary>
-          <div className="mq-detail">{result ? <Outcome body={result.body}/> : text}
-            {result?.unverified && <div><strong>Unverified reply</strong>{"\n"}{result.unverified}</div>}
-          </div>
+          <PromptDetail text={text} result={result} links={links}/>
         </details>;
       })}
     </div>
-    {review && <details className="mq-review" open={!!run.suite}>
+    {review && <details className="mq-review">
       <summary>
         {run.suite ? (run.suite.status === "pass" ? <LuCheck className="mq-done"/> : <LuCircleAlert className="mq-problem"/>)
           : active && !waiting ? <LuLoaderCircle className="mq-spin"/> : <LuCircle/>}
-        <span>Focused test suite</span><small>{run.suite?.status ?? (active ? stage : "Paused")}</small><LuChevronDown className="mq-chevron"/>
+        <span>Focused test suite</span><small>{run.suite ? { pass: "Passed", fail: "Failed", blocked: "Blocked" }[run.suite.status] : (active ? stage : "Paused")}</small><LuChevronDown className="mq-chevron"/>
       </summary>
-      <div className="mq-detail">{run.suite ? <Outcome body={run.suite.body}/> : "Checking the combined changes across affected files and features."}</div>
+      <div className="mq-detail">{suite && run.suite ? <>
+        <div>{suite.summary}</div>
+        {suite.review && <div>{suite.review}</div>}
+        {suite.caveat && <div className="mq-caveat">{suite.caveat}</div>}
+        <details className="mq-evidence">
+          <summary>Technical details<LuChevronDown className="mq-chevron"/></summary>
+          <ComposerReply row={{ role: "assistant", text: run.suite.body }} target={links}/>
+        </details>
+      </> : "Checking the combined changes across affected files and features."}</div>
     </details>}
+    {!!run.notes?.length && <div className="mq-notes" aria-live="polite">
+      {run.notes.map((note, i) => <div key={i} data-ctx-surface="composer-chat" data-ctx-label={note.text}>
+        <small>Note · {note.item < run.results.length || run.ended ? "Included"
+          : run.steering === i ? "Sending…"
+          : i >= (run.sentNotes ?? 0) ? (run.sent ? "Queued for this task" : "Queued")
+          : run.received ? "Received" : "Sending…"}</small>
+        <div>{note.text}</div>
+      </div>)}
+    </div>}
     <div role="status" aria-live="polite">
       {activity && <p>{activity}</p>}
       {(run.paused || notice || error) && <p>{error || run.paused || notice}</p>}
       {waiting && <p>{run.retryReason} · Retry {run.retries}/2 at {new Date(run.retryAt!).toLocaleString()}</p>}
-      {run.paused && !permitted && <p>Choose Auto or Full access in Permissions before resuming.</p>}
+      {run.paused && !permitted && <p>{!state.ready ? "Waiting for the agent to start." : "Choose Auto or Full access in Permissions before resuming."}</p>}
       {message && <p>{message}</p>}
     </div>
     {run.paused && run.unverified && <details>
@@ -120,12 +143,25 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
         <button onClick={() => exportReport(false)}><LuDownload/>Report .md</button>
       </>}
     </footer>
-  </section>;
+  </section>
+  {run.ended && run.suite && <QueueFinalAnswer run={run} prepare={prepare}/>}
+  </>;
 }
 
-function Outcome({ body }: { body: string }) {
-  return body.split(/\n(?=(?:Result|Checks|Review|Test|Decision):)/i).map((part, i) => {
-    const label = /^(Result|Checks|Review|Test|Decision):\s*/i.exec(part);
-    return <div key={i}>{label && <strong>{label[1]} </strong>}{part.slice(label?.[0].length ?? 0)}</div>;
-  });
-}
+const PromptDetail = memo(function PromptDetail({ text, result, links }: {
+  text: string; result?: ItemResult; links: ComposerLinkTarget;
+}) {
+  const task = result && describeTask(result);
+  return <div className="mq-detail">
+    <div className="mq-original">
+      <div className="mq-label">Original prompt<CopyMessage text={text} label="Copy original prompt"/></div>
+      <ComposerReply row={{ role: "user", text }} target={links}/>
+    </div>
+    {task && <div className="mq-implementation">
+      <div className="mq-label">{result?.status === "blocked" ? "Blocker" : "Implementation"}</div>
+      <div>{task.result}</div>
+      {task.implementation && task.implementation !== task.result && <div>{task.implementation}</div>}
+      {task.checks && <div className="mq-checks">{task.checks}</div>}
+    </div>}
+  </div>;
+});

@@ -852,7 +852,19 @@ fn model_defaults(cli: &str, text: &str) -> Value {
         let config: Value = serde_json::from_str(text).unwrap_or_default();
         let model = config["model"].as_str().filter(|s| safe(s));
         let effort = config["effortLevel"].as_str().filter(|s| safe(s));
-        return json!({ "model": model, "effort": effort, "hasStatusLine": config.get("statusLine").is_some() });
+        let mut defaults = json!({ "model": model, "effort": effort, "hasStatusLine": config.get("statusLine").is_some() });
+        // Alt+M sends the opposite of this preference. Never infer the
+        // shortcut from an unreadable file or copy arbitrary setting text.
+        if cli == "agy" && config.is_object() {
+            match config.get("queuedMessages") {
+                None => defaults["queuedMessages"] = json!("queue"),
+                Some(Value::String(mode)) if matches!(mode.as_str(), "queue" | "send-immediately") => {
+                    defaults["queuedMessages"] = json!(mode);
+                }
+                _ => {}
+            }
+        }
+        return defaults;
     }
 
     let mut section = "";
@@ -953,6 +965,20 @@ pub async fn composer_codex_models(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_note_delivery_accepts_only_known_modes() {
+        assert_eq!(model_defaults("agy", "{}")["queuedMessages"], "queue");
+        for mode in ["queue", "send-immediately"] {
+            let config = json!({"queuedMessages":mode,"secret":"private"});
+            let result = model_defaults("agy", &config.to_string());
+            assert_eq!(result["queuedMessages"], mode);
+            assert!(result.get("secret").is_none());
+        }
+        for text in ["", "{", "null", r#"{"queuedMessages":"unknown"}"#] {
+            assert!(model_defaults("agy", text).get("queuedMessages").is_none());
+        }
+    }
 
     #[test]
     fn model_defaults_are_profile_aware_and_exclude_unrelated_settings() {

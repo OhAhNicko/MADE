@@ -23,6 +23,7 @@ import type { Screen } from "../hooks/useComposerScreen";
 import type { ComposerTarget } from "./ComposerPicker";
 import type { QueueController } from "../hooks/usePromptQueue";
 import QueueDashboard from "./QueueDashboard";
+import type { PrepareChange } from "./QueueFinalAnswer";
 import { visibleQueueChat } from "../lib/prompt-queue";
 import { beforeClear, conversationTurns, withChatNotices, type ChatNotice, type ChatImage, type ChatMessage as Message } from "../lib/composer-turns";
 import ComposerTurnRail from "./ComposerTurnRail";
@@ -110,12 +111,13 @@ type ChatProps = ComposerTarget & {
   setSent: (sent: null) => void;
   openTerminal: () => void;
   queue: QueueController;
+  prepareChange: PrepareChange;
   notifyChat: React.RefObject<((text: string) => void) | null>;
 };
 
 export default function ComposerChat({ sessionId, terminalType, backend, workingDir, terminalId, serverId,
   screen, read, write, sent, sentImages, showImages, setShowImages, onImageCount,
-  setSent, visible, openTerminal, state, queue, expectTranscript = false,
+  setSent, visible, openTerminal, state, queue, prepareChange, expectTranscript = false,
   hasHistory = false, openHistory, notifyChat }: ChatProps) {
   const expectHistory = expectTranscript || hasHistory;
   const { active: queueActive, observe: observeQueue } = queue;
@@ -151,6 +153,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
   const answering = useRef(false);
   const list = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
+  const presentedReport = useRef<string | undefined>(undefined);
   const cursor = useRef<string | null>(null);
   const mounted = useRef(false);
   const dialog = inspectDialog(screen.lines, terminalType);
@@ -223,11 +226,11 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     return () => { mounted.current = false; };
   }, [visible]);
   useEffect(() => {
-    if (!visible || terminalType === "agy" || dialog.kind === "none" || (screen.bottom && dialog.kind === "question")) return;
+    if (!visible || state.permissionBusy || terminalType === "agy" || dialog.kind === "none" || (screen.bottom && dialog.kind === "question")) return;
     // Allow a partial TUI redraw to finish before handing off to Terminal.
     const timer = setTimeout(() => terminal.current(), 450);
     return () => clearTimeout(timer);
-  }, [visible, dialog.kind, screen.bottom, terminalType]);
+  }, [visible, dialog.kind, screen.bottom, terminalType, state.permissionBusy]);
   useEffect(() => {
     if (!visible) return;
     const tick = () => setBusy(isTerminalActive(terminalId) ||
@@ -325,13 +328,17 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     setAttempt(n => n + 1);
   }
 
+  // Keep the finished card and answer at their turn when the user sends
+  // a follow-up. Before the CLI echoes the first request, show them last.
+  const queueAnchor = useMemo<Message>(() => ({ role: "event", text: "" }), [queue.run?.id]);
   const rendered = useMemo(() => visibleQueueChat([
     ...archive, ...withChatNotices(rows, notices), ...visibleLiveRows(liveTurns),
-  ], queue.run?.id).map(row => displayMessage(row, sentImages)), [archive, rows, notices, liveTurns, sentImages, queue.run?.id]);
+  ], queue.run?.id, queueAnchor).map(row => displayMessage(row, sentImages)),
+    [archive, rows, notices, liveTurns, sentImages, queue.run?.id, queueAnchor]);
   useLayoutEffect(() => {
-    displayed.current = rendered;
+    displayed.current = rendered.filter(row => row !== queueAnchor);
     livePreview.current = liveTurns[liveTurns.length - 1]?.reply;
-  }, [rendered, liveTurns]);
+  }, [rendered, liveTurns, queueAnchor]);
   const groups = useMemo(() => groupCommands(rendered), [rendered]);
   const turns = useMemo(() => conversationTurns(rendered), [rendered]);
   const mediaRows = useMemo(() => [
@@ -353,7 +360,14 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
   const action = running ? progressLabel(progress, activity.agents.length, currentTurn?.reply?.phase === "progress") : "";
   useLayoutEffect(() => {
     const el = list.current;
-    if (visible && el && follow.current) el.scrollTop = el.scrollHeight;
+    if (!visible || !el || !follow.current) return;
+    const finished = queue.run?.ended ? queue.run.id : undefined;
+    const answer = finished && presentedReport.current !== finished
+      ? el.querySelector<HTMLElement>(".mq-final:last-child") : null;
+    // On a long report show the start of the answer instead of dropping
+    // the reader at the last test step. Short reports still fit in full.
+    presentedReport.current = finished;
+    el.scrollTop = answer ? Math.max(0, answer.offsetTop - 12) : el.scrollHeight;
   }, [rendered, status, running, visible, dialog.kind, steps?.total, action, queue.run?.id, queue.run?.results.length, queue.run?.ended]);
 
   async function answer(index: number) {
@@ -375,6 +389,8 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
   }
   useEffect(() => { setAnswered(""); }, [signature]);
 
+  const dashboard = queue.run && <QueueDashboard key={queue.run.id} queue={queue} state={state} openTerminal={openTerminal}
+    links={links} prepare={prepareChange} steps={steps} action={action} agents={activity.agents.length}/>;
   return <ChatImageProvider {...{ target, terminalId, showImages, setShowImages, onImageCount, visible }} rows={mediaRows}>
   <section className="mc-chat" data-ctx-surface="composer-chat" hidden={!state.chat}>
     <div className="mc-history">
@@ -382,6 +398,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
         <div className="mc-thread">
           {groups.map((group, i) => {
             const row = group[0];
+            if (row === queueAnchor) return dashboard;
             if (row.role === "command" && (group.length > 1 || row.action === "command")) {
               const summary = commandSummary(group, progress.pending, running);
               return <details key={row.id ?? i} className="mc-commands">
@@ -402,8 +419,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
             </Fragment>;
           })}
           {action && !queueActive && <LiveStatus label={action}/>}
-          {queue.run && <QueueDashboard queue={queue} state={state} openTerminal={openTerminal}
-            steps={steps} action={action} agents={activity.agents.length}/>}
+          {!rendered.includes(queueAnchor) && dashboard}
           {!queue.run && recovering && <div role="status" className="mc-transcript-state">
             <span>{backend === "ssh" ? "Session history is available in Terminal over SSH."
               : status === "loading" ? "Loading conversation…"

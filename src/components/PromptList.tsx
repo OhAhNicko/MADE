@@ -7,12 +7,11 @@ import { confirmAction } from "../lib/prompt-modal";
 import { heading, type PromptQueue } from "../lib/prompt-queue";
 import { appendPrompts, editablePrompts, listError, MAX_LIST_BYTES, parsePromptList, splitPrompts } from "../lib/prompt-list";
 import type { QueueController } from "../hooks/usePromptQueue";
-import { restartWithPermission } from "./ComposerPermissions";
-import type { ComposerTarget } from "./ComposerPicker";
+import { choosePermission, type PermissionTarget } from "./ComposerPermissions";
 
 interface Props {
   queue: QueueController;
-  target: Pick<ComposerTarget, "terminalId" | "terminalType" | "state" | "sessionId">;
+  target: PermissionTarget;
   ready: boolean;
   remote: boolean;
 }
@@ -22,7 +21,7 @@ export default function PromptList({ queue, target, ready, remote }: Props) {
   const [history, setHistory] = useState<PromptQueue[] | null>(null);
   const [team, setTeam] = useState(false);
   const [awake, setAwake] = useState(false);
-  const permission = target.state.launchedPermission;
+  const permission = target.state.permission;
   const permitted = allowsPromptList(permission);
   const confirming = useRef(false);
   const [open, setOpen] = useState(false);
@@ -74,12 +73,12 @@ export default function PromptList({ queue, target, ready, remote }: Props) {
     } finally { setBusy(false); }
   }
 
-  async function switchMode(mode: "auto" | "full") {
+  async function switchMode(mode: "auto" | "full" | "check") {
     if (confirming.current || busy || !ready) return;
     confirming.current = true;
     setBusy(true);
     try {
-      await restartWithPermission(target, mode, panel);
+      await choosePermission({ ...target, onError: setError }, mode, panel);
     } finally {
       confirming.current = false;
       setBusy(false);
@@ -146,7 +145,7 @@ export default function PromptList({ queue, target, ready, remote }: Props) {
           <button aria-label="Delete saved run" onClick={() => remove(item)}><LuTrash2 size={14}/></button>
         </div>)}
       </> : active && run ? <>
-        <p>Follow this run in Chat. Pausing stops new prompts after the current turn.</p>
+        <p>Send a note in Chat to clarify the current task and remaining prompts. Pausing stops new prompts after the current turn.</p>
         <footer><button onClick={() => { queue.pause(); close(); }}>Pause queue</button>
           <button onClick={close}>Back to Chat</button></footer>
       </> : <>
@@ -185,7 +184,7 @@ export default function PromptList({ queue, target, ready, remote }: Props) {
         {team && <p>The lead delegates independent work when supported and verifies the result. Otherwise it works solo.</p>}
         {remote && <p>SSH uses visible terminal receipts. Missing replies pause the queue.</p>}
         {permitted ? <>
-          <p>One prompt per turn, then a focused test review. Runs are saved locally.</p>
+          <p>Uses this conversation, one prompt per turn, then a focused test review. Runs are saved locally.</p>
           <footer>
             <small>{!ready ? "Check the terminal" : permission === "auto"
               ? "Auto · Some tools may still ask" : "Full access · Only run trusted prompts"}</small>
@@ -194,11 +193,14 @@ export default function PromptList({ queue, target, ready, remote }: Props) {
             </button>
           </footer>
         </> : <>
-          <p>Prompt lists require Auto or Full access. Restart this pane to switch modes. The setting stays active for later messages in this pane.</p>
+          <p>{target.state.permissionBusy ? "Checking permissions…" :
+            "Choose Auto or Full access. MADE tries to switch in this conversation and asks before any restart."}</p>
           <footer>
             <button className="mc-list-run" disabled={!ready || busy} onClick={() => switchMode("auto")}>Use Auto</button>
             <button disabled={!ready || busy} onClick={() => switchMode("full")}>Use Full access</button>
-            {!ready && <small>Check the terminal</small>}
+            {target.terminalType === "codex" &&
+              <button disabled={!ready || busy} onClick={() => switchMode("check")}>Check mode</button>}
+            {!ready && !target.state.permissionBusy && <small>Check the terminal</small>}
           </footer>
         </>}
       </>}

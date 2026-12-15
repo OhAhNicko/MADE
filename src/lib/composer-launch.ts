@@ -7,7 +7,7 @@ import { getCachedDistro } from "./wsl-cache";
 // Share only concurrent reads. Reopening a pane after changing the CLI's
 // config should pick up the change without restarting MADE.
 const pending = new Map<string, Promise<ModelDefaults | undefined>>();
-function readDefaults(cli: TerminalType, backend: TerminalBackend) {
+export function readDefaults(cli: TerminalType, backend: TerminalBackend) {
   const distro = backend === "wsl" ? getCachedDistro() : null;
   const key = JSON.stringify([cli, backend, distro]);
   const existing = pending.get(key);

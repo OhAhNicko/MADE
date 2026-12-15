@@ -39,7 +39,13 @@ export function modelArgs(cli: TerminalType, model: ComposerModel, effort: strin
 /** Only explicitly confirmed choices belong in storage. Never persist a
  * launch argument list, permissions or a paid service tier as a default. */
 export interface ModelChoice { id: string; effort?: string }
-export interface ModelDefaults { model?: string; effort?: string; statusLine?: string[]; hasStatusLine?: boolean }
+export interface ModelDefaults {
+  model?: string;
+  effort?: string;
+  statusLine?: string[];
+  hasStatusLine?: boolean;
+  queuedMessages?: "queue" | "send-immediately";
+}
 
 export function choiceFromArgs(args: string[]): ModelChoice | undefined {
   if (!validSlug(args[1]) || (args[0] !== "-m" && args[0] !== "--model")) return;

@@ -46,8 +46,10 @@ import { recalledImages, rememberImages } from "../lib/composer-images";
 import ComposerChat, { type Sent } from "./ComposerChat";
 import ComposerPicker, { type ComposerTarget } from "./ComposerPicker";
 import ComposerPermissions from "./ComposerPermissions";
+import { codexPermissionMenu, sessionPermission } from "../lib/session-permissions";
 import PromptList from "./PromptList";
 import { usePromptQueue } from "../hooks/usePromptQueue";
+import { prepareReview, type ReviewDraft } from "../lib/queue-report";
 import type { QueueWriter } from "../lib/queue-transport";
 import "./composer.css";
 import ImagePreviewModal from "./ImagePreviewModal";
@@ -334,7 +336,23 @@ export default function PromptComposer({
     offered.current = false;
     return () => { authDialog.current?.abort(); };
   }, [state.isCurrent]);
-  const waiting = modelBusy || signingIn || (chat && inspectDialog(screen.lines, terminalType).kind !== "none");
+  // Only accept the current process's live controls. A replacement PTY can
+  // reuse the same session id and initially display the previous frame.
+  const permissionFrame = useRef({ screen, process: state.isCurrent, changing: state.permissionBusy });
+  useEffect(() => {
+    const previous = permissionFrame.current;
+    // Consume frames even while switching. A polling frame may still show
+    // the old menu when the live transaction already confirmed the new mode.
+    permissionFrame.current = { screen, process: state.isCurrent, changing: state.permissionBusy };
+    if (!docked || !state.isCurrent() || state.permissionBusy || signingIn || previous.screen === screen) return;
+    let observed = sessionPermission(terminalType, screen, state.launchedPermission);
+    if (terminalType === "codex") {
+      const manual = previous.process === state.isCurrent && !previous.changing && codexPermissionMenu(previous.screen);
+      observed = codexPermissionMenu(screen)?.active ?? (manual ? observed : undefined);
+    }
+    if (observed) state.reportPermission(observed);
+  }, [screen, docked, terminalType, state.isCurrent, state.permissionBusy, state.launchedPermission, state.reportPermission, signingIn]);
+  const waiting = modelBusy || state.permissionBusy || signingIn || (chat && inspectDialog(screen.lines, terminalType).kind !== "none");
   const [hidden, setHidden] = useState(false);
   const hiddenRef = useRef(false);
   const visible = !signingIn && (docked ? chat : (nativeInline ? offset != null : !hidden));
@@ -417,12 +435,35 @@ export default function PromptComposer({
   const submitInFlightRef = useRef(false);
   const queue = usePromptQueue({
     scope: listKey, terminalId, terminalType, backend, sessionId, state, read, write, onSubmit,
-    busy: () => submitInFlightRef.current || modelBusy || signingIn,
+    busy: () => submitInFlightRef.current || modelBusy || state.permissionBusy || signingIn,
   });
+  const permissionTarget = {
+    terminalId, terminalType, state, sessionId, read, write, openTerminal: showTerminal,
+    blocked: queue.active || waiting || submitInFlightRef.current, onError: setAttachmentError,
+  };
   const promptLineIdxRef = useRef(-1); // last known prompt line for re-scanning
   const submittedLineIdxRef = useRef(-1); // line to skip after submit (old echoed >)
   const valueRef = useRef(value);
   valueRef.current = value;
+  const preparedChange = useRef<ReviewDraft | null>(null);
+  function prepareChange(key: string, text: string) {
+    const change = prepareReview(preparedChange.current, valueRef.current, queue.run?.id + key, text);
+    preparedChange.current = change;
+    const { draft } = change;
+    setValue(draft);
+    setHistoryIdx(-1);
+    setGhostText("");
+    setSlashMatches([]);
+    setAtMatches([]);
+    draftRef.current = "";
+    requestAnimationFrame(() => {
+      const field = textareaRef.current;
+      if (!field?.isConnected || field.value !== draft) return;
+      field.focus({ preventScroll: true });
+      field.setSelectionRange(draft.length, draft.length);
+      field.scrollTop = field.scrollHeight;
+    });
+  }
   const imgCycleRef = useRef<{ num: number } | null>(null); // tracks current [Img N] for Tab cycling
   const slashTokenRef = useRef<{ start: number; end: number } | null>(null); // position of current slash token in value
   const [localImages, setLocalImages] = useState<ClipboardImage[]>([]);
@@ -1512,6 +1553,7 @@ export default function PromptComposer({
   }
 
   function computeSlashMatches(val: string, cursorPos: number): SlashCommand[] {
+    if (queue.active) { slashTokenRef.current = null; return []; }
     const builtins = SLASH_COMMANDS[terminalType] ?? [];
     // User skills take precedence: remove any built-in whose name is overridden by a skill
     const skillNames = new Set(userSkills.map((s) => s.name));
@@ -1714,15 +1756,11 @@ export default function PromptComposer({
   }
 
   async function submit() {
-    if (queue.active) {
-      setAttachmentError("Pause the prompt list before sending another message.");
-      return;
-    }
     const ta = textareaRef.current;
     if (!ta) return;
     let text = ta.value.trim();
-    if (submitInFlightRef.current || runHistoryCommand(text)) return;
-    if ((!text && (!docked || !localImages.length)) || !state.ready || waiting) return;
+    if (submitInFlightRef.current || (!queue.active && runHistoryCommand(text))) return;
+    if ((!text && (!docked || !localImages.length)) || !state.ready || (waiting && !queue.active)) return;
     // One submit at a time. Everything below can suspend — image upload,
     // reference resolution — while the text stays in the textarea, so a second
     // Enter in that window re-read it and handed the CLI the same prompt twice.
@@ -1812,7 +1850,7 @@ export default function PromptComposer({
       let outgoing = text;
       /** Sources actually appended, recorded only once the prompt has gone out. */
       let supplied: { entityId: string; revision: number }[] | null = null;
-      if (isAgentPane && knowledgeUsable) {
+      if (!queue.active && isAgentPane && knowledgeUsable) {
         const refs = extractRefs(text);
         if (refs.length > 0) {
           const pkg = await resolveRefsForSubmit(refs);
@@ -1828,8 +1866,19 @@ export default function PromptComposer({
           }
         }
       }
-      if (!text.trim() || !await pastePrompt(outgoing)) return;
-      if (docked) {
+      if (!text.trim()) return;
+      if (queue.active) {
+        // The queue owns PTY input. Save the note first, even if a dialog
+        // is open, and let the driver deliver it in the right turn.
+        try {
+          if (!queue.addNote(text)) return;
+          setAttachmentError("");
+        } catch (e) {
+          setAttachmentError(e instanceof Error ? e.message : "Could not save your note.");
+          return;
+        }
+      } else if (!await pastePrompt(outgoing)) return;
+      if (docked && !queue.active) {
         compactRequest.current = terminalType === "agy" && /^\/compact(?:\s|$)/i.test(text)
           ? { expires: Date.now() + 120000, count: compactCount } : null;
         if (!/^\/(?:clear|new|compact)(?:\s|$)/i.test(text) && !(terminalType === "claude" && text === "/reset")) {
@@ -1843,7 +1892,7 @@ export default function PromptComposer({
         }
       }
       addPromptHistory(terminalId, text);
-      onSubmit(text);
+      if (!queue.active) onSubmit(text);
       // The prompt is out. NOW the ledger can honestly say what went with it —
       // the revisions from the package that was actually appended, not a fresh
       // resolution of whatever the graph holds a moment later.
@@ -2354,7 +2403,7 @@ export default function PromptComposer({
     )}
     {docked && !signingIn && <ComposerChat key={terminalId + terminalType} {...{ sessionId, expectTranscript, backend, terminalId, terminalType, context, state, workingDir, serverId, screen, read, write, sent }}
       hasHistory={live?.hasHistory} openHistory={ticketPane ? undefined : openSessionHistory}
-      queue={queue} notifyChat={notifyChat}
+      queue={queue} prepareChange={prepareChange} notifyChat={notifyChat}
       visible={isTabActive && chat} openTerminal={showTerminal} setSent={setSent}
       sentImages={imageSession.current && imageSession.current !== mediaKey ? [] : sentImages} onImageCount={setImageCount} showImages={showImages} setShowImages={setShowImages}/>}
     <div
@@ -2611,7 +2660,7 @@ export default function PromptComposer({
       <div className={docked ? "mc-entry" : undefined} style={docked ? undefined : { flex: 1, position: "relative", minWidth: 0, top: isAntigravity ? 4 : isCodex ? 4 : 0 }}>
         <textarea
           aria-label="Message"
-          placeholder={docked && !effectiveGhost ? "Ask anything, @ or /" : undefined}
+          placeholder={docked && !effectiveGhost ? (queue.active ? "Add a note to this run…" : "Ask anything, @ or /") : undefined}
           ref={textareaRef}
           value={value}
           onChange={(e) => {
@@ -3078,9 +3127,9 @@ export default function PromptComposer({
       <div className={docked ? "mc-toolbar" : undefined} style={docked ? undefined : { display: "contents" }}>
       {docked && <>
         <button aria-label="Attach files" data-tooltip="Attach files" onClick={attachFiles}><LuPlus size={16}/></button>
-        <ComposerPermissions {...{ terminalId, terminalType, state, sessionId }}/>
+        <ComposerPermissions {...permissionTarget}/>
         {isAgentPane && <PromptList key={listKey} queue={queue}
-          target={{ terminalId, terminalType, state, sessionId }}
+          target={permissionTarget}
           ready={state.ready && !waiting} remote={backend === "ssh"}/>}
       </>}
       <button type="button" className="mc-promptifier" aria-label="Promptifier"
@@ -3110,8 +3159,10 @@ export default function PromptComposer({
           <button className="mc-voice" aria-label="Voice typing" data-tooltip="Use Windows voice typing (Win+H)" onClick={() => {
             textareaRef.current?.focus(); setAttachmentError("Press Win+H to dictate into the message field.");
           }}><LuMic size={15}/></button>
-          <button className="mc-send" aria-label="Send" onClick={submit}
-            disabled={queue.active || (!isHistoryCommand(value, chat, ticketPane) && (!state.ready || waiting || (!value.trim() && !localImages.length)))}>
+          <button className="mc-send" aria-label={queue.active ? "Send note" : "Send"} onClick={submit}
+            data-tooltip={queue.active ? "Clarify the current task and remaining prompts" : undefined}
+            disabled={queue.active ? !state.ready || (!value.trim() && !localImages.length)
+              : !isHistoryCommand(value, chat, ticketPane) && (!state.ready || waiting || (!value.trim() && !localImages.length))}>
             <LuArrowUp size={17}/>
           </button>
         </div>

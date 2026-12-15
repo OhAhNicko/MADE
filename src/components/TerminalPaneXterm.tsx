@@ -2110,7 +2110,7 @@ export default function TerminalPane({
           onSwapPane={onSwapPane}
           serverName={serverName}
           serverId={serverId}
-          isYolo={composer.launchedPermission === "full"}
+          isYolo={composer.permission === "full"}
           composerView={composer.docked ? (chat ? "chat" : "terminal") : undefined}
           onSwitchComposerView={() => {
             onFocus();

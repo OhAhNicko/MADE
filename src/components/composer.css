@@ -217,7 +217,7 @@
   --mc-rail-inset: max(var(--mc-scrollbar, 0px), var(--mc-gutter));
   position: relative; flex: 1; min-height: 0;
 }
-.mc-scroll { position: relative; height: 100%; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: #444 transparent; }
+.mc-scroll { position: relative; height: 100%; overflow: auto; scrollbar-gutter: stable; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: #444 transparent; }
 .mc-surface .mc-chat button.mc-jump-latest {
   position: absolute; z-index: 2; left: 50%; bottom: 12px; transform: translateX(-50%);
   width: 32px; height: 32px; background: #252525; color: #eee; border-radius: 50%;
@@ -258,7 +258,13 @@
   .mc-history { --mc-rail-inset: max(var(--mc-scrollbar, 0px), 4px); }
   .mc-turn-preview { padding: 9px 10px; }
 }
-.mc-thread { min-width: 0; margin-inline: var(--mc-thread-gutter); padding: 16px 0 4px; user-select: text; overflow-wrap: anywhere; }
+/* Use the existing right gutter for classic scrollbars. An overlay scrollbar
+   measures zero, so both renderers keep the same content edges. */
+.mc-thread {
+  min-width: 0; margin-inline-start: var(--mc-thread-gutter);
+  margin-inline-end: max(0px, var(--mc-thread-gutter) - var(--mc-scrollbar, 0px));
+  padding: 16px 0 4px; user-select: text; overflow-wrap: anywhere;
+}
 /* Keep text and message actions out of the expanded marks' hit area. */
 .mc-history:has(.mc-turns) .mc-thread { padding-inline-end: max(0px, 38px - var(--mc-thread-gutter)); }
 @container (max-width: 360px) {
