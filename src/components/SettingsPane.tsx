@@ -386,6 +386,11 @@ function JiraExtraFieldsRow({
   );
 }
 
+const MESSAGE_TIME_FORMATS = [
+  { value: "24h" as const, label: "24-hour" },
+  { value: "12h" as const, label: "AM/PM" },
+];
+
 const METER_MODES = [
   { value: "used" as const, label: "Used" },
   { value: "remaining" as const, label: "Remaining" },
@@ -2686,6 +2691,8 @@ export default function SettingsPane() {
   const composerUsageMode = useAppStore(s => s.composerUsageMode);
   const setComposerContextMode = useAppStore(s => s.setComposerContextMode);
   const setComposerUsageMode = useAppStore(s => s.setComposerUsageMode);
+  const composerTimeFormat = useAppStore(s => s.composerTimeFormat);
+  const setComposerTimeFormat = useAppStore(s => s.setComposerTimeFormat);
   const promptComposerEnabled = useAppStore((s) => s.promptComposerEnabled);
   const setPromptComposerEnabled = useAppStore((s) => s.setPromptComposerEnabled);
   const promptComposerAlwaysVisible = useAppStore((s) => s.promptComposerAlwaysVisible);
@@ -4503,6 +4510,9 @@ export default function SettingsPane() {
                       </SettingsRow>
                       <SettingsRow label="Account usage meter">
                         <SegmentedControl options={METER_MODES} value={composerUsageMode} onChange={setComposerUsageMode} />
+                      </SettingsRow>
+                      <SettingsRow label="Message time">
+                        <SegmentedControl options={MESSAGE_TIME_FORMATS} value={composerTimeFormat} onChange={setComposerTimeFormat} />
                       </SettingsRow>
                     </>
                   ) : (

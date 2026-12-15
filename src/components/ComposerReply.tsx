@@ -1,4 +1,4 @@
-import { memo, useMemo, useState, type ReactNode } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { Root, RootContent } from "hast";
@@ -61,30 +61,86 @@ function linkReferences(target: ComposerLinkTarget) {
   return () => (root: Root) => visit(root.children);
 }
 
-function AnswerHeading({ text }: { text: string }) {
-  const [copy, setCopy] = useState("Copy answer");
-  async function copyAnswer() {
+// Work on the parsed Markdown. Splitting the source before parsing would
+// break a list, a code fence or a link that spans two live updates.
+function markAppend(from: number) {
+  function mark(nodes: RootContent[]) {
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      const node = nodes[i];
+      const start = node.position?.start.offset;
+      const end = node.position?.end.offset;
+      if (start == null || end == null || end <= from) continue;
+      if (node.type === "element") {
+        if (start >= from && node.tagName !== "a") node.properties["data-mc-new"] = "";
+        else if (node.tagName !== "pre" && node.tagName !== "code") mark(node.children);
+      } else if (node.type === "text" && end - start === node.value.length) {
+        const cut = Math.max(0, from - start);
+        const suffix = node.value.slice(cut);
+        if (!suffix.trim()) continue;
+        node.value = node.value.slice(0, cut);
+        nodes.splice(i + 1, 0, { type: "element", tagName: "span", properties: { "data-mc-new": "" },
+          children: [{ type: "text", value: suffix }] });
+      }
+    }
+  }
+  return () => (root: Root) => mark(root.children);
+}
+
+// Grouping and trimming history can remount a previously painted reply.
+// Weak keys expire with the pane's rows and do not retain message text.
+const painted = new WeakSet<object>();
+
+export function CopyMessage({ text, label }: { text: string; label: string }) {
+  const [status, setStatus] = useState("");
+  useEffect(() => {
+    if (!status) return;
+    const timer = window.setTimeout(() => setStatus(""), 1600);
+    return () => window.clearTimeout(timer);
+  }, [status]);
+  async function copy() {
     try {
       await navigator.clipboard.writeText(text);
-      setCopy("Copied");
-    } catch { setCopy("Copy failed"); }
+      setStatus("Copied");
+    } catch { setStatus("Copy failed"); }
   }
+  return <button type="button" aria-label={status || label} data-tooltip={status || label} onClick={copy}>
+    {status === "Copied" ? <LuCheck size={14}/> : <LuCopy size={14}/>}
+  </button>;
+}
+
+function AnswerHeading({ text }: { text: string }) {
   return <div className="mc-answer-heading">
     <LuCircleCheck aria-hidden="true" size={15}/>
     <span>Final answer</span>
     <div/>
-    <button aria-label={copy} data-tooltip={copy} onClick={copyAnswer}
-      onMouseLeave={() => setCopy("Copy answer")} onBlur={() => setCopy("Copy answer")}>
-      {copy === "Copied" ? <LuCheck size={14}/> : <LuCopy size={14}/>}
-    </button>
+    <CopyMessage text={text} label="Copy answer"/>
   </div>;
 }
 
 export default memo(function ComposerReply({ row, target }: { row: ChatMessage; target: ComposerLinkTarget }) {
-  const plugins = useMemo(() => [linkReferences(target)], [target]);
+  const body = useRef<HTMLDivElement>(null);
+  const reveal = row.reveal;
+  const plugins = useMemo(() => reveal?.from
+    ? [linkReferences(target), markAppend(reveal.from)]
+    : [linkReferences(target)], [target, reveal]);
+  useLayoutEffect(() => {
+    const el = body.current;
+    if (!el || !reveal || painted.has(reveal)) return;
+    painted.add(reveal);
+    if (!matchMedia("(prefers-reduced-motion: no-preference)").matches || !el.getClientRects().length) return;
+    const parts = reveal.from ? el.querySelectorAll<HTMLElement>("[data-mc-new]") : [el];
+    for (const part of parts) {
+      // Relative positioning moves inline text without changing its wrapping.
+      const inline = getComputedStyle(part).display === "inline";
+      part.animate(inline
+        ? [{ opacity: .2, top: "2px" }, { opacity: 1, top: "0" }]
+        : [{ opacity: .2, transform: "translateY(3px)" }, { opacity: 1, transform: "translateY(0)" }],
+        { duration: 180, easing: "cubic-bezier(.2,.7,.25,1)" });
+    }
+  }, [reveal]);
   return <>
     {row.phase === "final" && <AnswerHeading text={row.text}/>}
-    <div className="mc-reply">
+    <div ref={body} className="mc-reply">
       <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={plugins}
         urlTransform={url => resolveComposerLink(url, target) ? url : ""}
         components={{

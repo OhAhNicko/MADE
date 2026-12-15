@@ -432,6 +432,7 @@ export interface RecentProjectsSlice {
   rememberComposerModel: (cli: TerminalType, choice: ModelChoice) => void;
   composerContextMode: MeterMode;
   composerUsageMode: MeterMode;
+  composerTimeFormat: "24h" | "12h";
   promptComposerEnabled: boolean;
   promptComposerAlwaysVisible: boolean;
   composerExpansion: ComposerExpansion;
@@ -903,6 +904,7 @@ export interface RecentProjectsSlice {
   setPromptComposerV2: (value: boolean) => void;
   setComposerContextMode: (mode: MeterMode) => void;
   setComposerUsageMode: (mode: MeterMode) => void;
+  setComposerTimeFormat: (format: "24h" | "12h") => void;
   setPromptComposerEnabled: (value: boolean) => void;
   setPromptComposerAlwaysVisible: (value: boolean) => void;
   setComposerExpansion: (value: ComposerExpansion) => void;
@@ -974,6 +976,7 @@ export const createRecentProjectsSlice: StateCreator<
   })),
   composerContextMode: "used",
   composerUsageMode: "remaining",
+  composerTimeFormat: "24h",
   promptComposerEnabled: false,
   promptComposerAlwaysVisible: false,
   composerExpansion: "up" as ComposerExpansion,
@@ -1561,6 +1564,7 @@ export const createRecentProjectsSlice: StateCreator<
   setPromptComposerV2: (value) => set({ promptComposerV2: value }),
   setComposerContextMode: (composerContextMode) => set({ composerContextMode }),
   setComposerUsageMode: (composerUsageMode) => set({ composerUsageMode }),
+  setComposerTimeFormat: (composerTimeFormat) => set({ composerTimeFormat }),
   setPromptComposerEnabled: (value) => {
     set({ promptComposerEnabled: value });
   },

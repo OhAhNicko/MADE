@@ -288,10 +288,22 @@ fn user_message(out: &mut Vec<Value>, body: &Value, images: Vec<Value>) {
 
 // Codex can persist a replacement history, a notification and a completed
 // item for one compaction. Never copy their content into public messages.
-fn context_compacted(out: &mut Vec<Value>) {
-    let last = out.iter().rev().find(|row| row["role"] != "complete");
-    if !last.is_some_and(|row| row["role"] == "event" && row["text"] == "Context compacted") {
-        out.push(json!({"role":"event","text":"Context compacted"}));
+fn context_compacted(out: &mut Vec<Value>) -> &mut Value {
+    let index = out.iter().rposition(|row| row["role"] != "complete")
+        .filter(|&i| out[i]["role"] == "event" && out[i]["text"] == "Context compacted")
+        .unwrap_or_else(|| {
+            out.push(json!({"role":"event","text":"Context compacted"}));
+            out.len() - 1
+        });
+    &mut out[index]
+}
+
+fn add_counts(marker: &mut Value, before: Option<u64>, after: Option<u64>) {
+    if let (Some(a), Some(b)) = (before, after) {
+        if b > 0 && b < a && a <= u32::MAX as u64 && marker["tokensBefore"].is_null() {
+            marker["tokensBefore"] = json!(a);
+            marker["tokensAfter"] = json!(b);
+        }
     }
 }
 
@@ -302,8 +314,8 @@ fn codex(out: &mut Vec<Value>, row: &Value) {
     }
     let p = &row["payload"];
     match (row["type"].as_str(), p["type"].as_str()) {
-        (Some("compacted"), _) if p.is_object() => context_compacted(out),
-        (Some("event_msg"), Some("context_compacted")) => context_compacted(out),
+        (Some("compacted"), _) if p.is_object() => { context_compacted(out); }
+        (Some("event_msg"), Some("context_compacted")) => { context_compacted(out); }
         (Some("event_msg"), Some("user_message")) => {
             let mut images: Vec<Value> = p["images"]
                 .as_array()
@@ -328,7 +340,7 @@ fn codex(out: &mut Vec<Value>, row: &Value) {
         (Some("event_msg"), Some("item_completed")) => {
             let item = &p["item"];
             match item["type"].as_str() {
-                Some("ContextCompaction") => context_compacted(out),
+                Some("ContextCompaction") => { context_compacted(out); }
                 Some("UserMessage") => {
                     user_message(out, &item["content"], part_images(&item["content"]))
                 }
@@ -387,7 +399,8 @@ fn claude(out: &mut Vec<Value>, row: &Value) {
         return;
     }
     if row["type"] == "system" && row["subtype"] == "compact_boundary" {
-        context_compacted(out);
+        let meta = &row["compactMetadata"];
+        add_counts(context_compacted(out), meta["preTokens"].as_u64(), meta["postTokens"].as_u64());
         return;
     }
     if (row["type"] == "system" && row["subtype"] == "turn_duration")
@@ -455,6 +468,7 @@ fn agy(out: &mut Vec<Value>, row: &Value) {
         (Some("CHECKPOINT"), Some("SYSTEM")) => {
             let body = row["content"].as_str().unwrap_or("").trim();
             if body == "Conversation compacted"
+                || body.lines().next() == Some("# Resuming from a compaction")
                 || (body.starts_with("<COMPACTED_HISTORY>") && body.ends_with("</COMPACTED_HISTORY>"))
             {
                 context_compacted(out);
@@ -589,11 +603,65 @@ fn read_image(cli: &str, path: &Path, [offset, len, index]: [u64; 3]) -> Result<
     Ok(data)
 }
 
+// A compaction and its usage samples can straddle separate tail reads.
+// Keep only numeric state in this pane's cursor, never a global session cache.
+#[derive(Default)]
+struct Poll {
+    activity: Vec<Value>,
+    latest: u64,
+    // None outside a boundary. Zero identifies an already handled boundary,
+    // so duplicate Codex notifications cannot consume the next turn's usage.
+    boundary: Option<u64>,
+}
+
+fn agy_input(row: &Value) -> Option<u64> {
+    row["input_tokens"].as_u64()?.checked_add(row["cache_read_tokens"].as_u64()?)
+}
+
+impl Poll {
+    fn record(&mut self, cli: &str, row: &Value, out: &mut Vec<Value>) {
+        // Use the last context size, never total_token_usage (cumulative spend).
+        // Antigravity's next planner response also contains visible text, so
+        // finish the marker before appending that response.
+        let payload = &row["payload"];
+        let sample = match cli {
+            "codex" if row["type"] == "event_msg" && payload["type"] == "token_count" =>
+                payload["info"]["last_token_usage"]["total_tokens"].as_u64(),
+            "agy" if row["type"] == "PLANNER_RESPONSE" && row["source"] == "MODEL"
+                && row["status"] == "DONE" => agy_input(row),
+            _ => None,
+        };
+        if let Some(tokens) = sample.filter(|n| *n > 0) {
+            if let Some(before) = self.boundary.filter(|&n| n > 0) {
+                add_counts(context_compacted(out), Some(before), Some(tokens));
+                self.boundary = Some(0);
+            }
+            self.latest = tokens;
+        }
+
+        let start = out.len();
+        parse_public(cli, row, out);
+        for entry in &out[start..] {
+            if entry["role"] == "event" && entry["text"] == "Context compacted" {
+                let before = match cli {
+                    "codex" => self.latest,
+                    "agy" => agy_input(row).unwrap_or_default(),
+                    _ => 0,
+                };
+                self.boundary.get_or_insert(before);
+            } else if entry["role"] != "complete" {
+                self.boundary = None;
+            }
+        }
+        activity::collect(cli, row, &mut self.activity);
+    }
+}
+
 // Commit through the last newline only. A JSONL writer can flush midway
 // through a record (including midway through a UTF-8 code point).
 fn lines(
     cli: &str, bytes: &[u8], start: u64, skip_first: bool,
-    out: &mut Vec<Value>, mut updates: Option<&mut Vec<Value>>,
+    out: &mut Vec<Value>, mut poll: Option<&mut Poll>,
 ) -> u64 {
     let mut consumed = 0;
     for (i, line) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
@@ -603,9 +671,10 @@ fn lines(
         if i != 0 || !skip_first {
             let at = out.len();
             if let Ok(row) = serde_json::from_slice::<Value>(line) {
-                parse_public(cli, &row, out);
-                if let Some(events) = updates.as_deref_mut() {
-                    activity::collect(cli, &row, events);
+                if let Some(poll) = poll.as_deref_mut() {
+                    poll.record(cli, &row, out);
+                } else {
+                    parse_public(cli, &row, out);
                 }
             }
             mark_images(&mut out[at..], start + consumed, line.len());
@@ -673,12 +742,12 @@ fn read_chat(cli: &str, path: &Path, previous: &str) -> Result<Value, String> {
         .next()
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
-    let old_size = parts
-        .next()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
+    let old_size = parts.nth_back(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let mut poll = Poll::default();
     if offset <= old_size && old_size > 0 && size > old_size && size - offset <= TAIL {
         reset = false;
+        poll.latest = parts.next().and_then(|s| s.parse().ok()).unwrap_or_default();
+        poll.boundary = parts.next().and_then(|s| s.parse().ok());
     }
     let start = if reset {
         size.saturating_sub(TAIL)
@@ -700,8 +769,9 @@ fn read_chat(cli: &str, path: &Path, previous: &str) -> Result<Value, String> {
     file.take(size - start)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    let mut activity = Vec::new();
-    let committed = start + lines(cli, &bytes, start, partial, &mut rows, Some(&mut activity));
+    let committed = start + lines(cli, &bytes, start, partial, &mut rows, Some(&mut poll));
+    let boundary = poll.boundary.map(|n| n.to_string()).unwrap_or_default();
+    let cursor = format!("{committed}:{}:{boundary}{suffix}", poll.latest);
     let truncated = rows.len() > KEEP || (reset && size > TAIL);
     if rows.len() > KEEP {
         rows.drain(..rows.len() - KEEP);
@@ -717,8 +787,8 @@ fn read_chat(cli: &str, path: &Path, previous: &str) -> Result<Value, String> {
     } else {
         "available"
     };
-    Ok(json!({"cursor":format!("{committed}{suffix}"),"status":status,
-        "reset":reset,"truncated":truncated,"messages":rows,"activity":activity}))
+    Ok(json!({"cursor":cursor,"status":status,
+        "reset":reset,"truncated":truncated,"messages":rows,"activity":poll.activity}))
 }
 
 /// Requested ids come from the scoped session list. A batch never launches
@@ -904,6 +974,70 @@ secret = "private"
         }));
         assert_eq!(model_defaults("claude", r#"{"model":"sonnet","secret":"private"}"#),
             json!({"model":"sonnet", "effort":null, "hasStatusLine":false}));
+    }
+
+    #[test]
+    fn codex_compaction_counts_survive_separate_and_partial_polls() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("made-compact-{}.jsonl", uuid::Uuid::new_v4()));
+        let count = |n: u64| json!({"type":"event_msg","payload":{"type":"token_count","info":{
+            "last_token_usage":{"total_tokens":n},"total_token_usage":{"total_tokens":8000000}
+        }}});
+        let mut file = File::create(&path).unwrap();
+        writeln!(file, "{}", count(780630)).unwrap();
+        let first = read_chat("codex", &path, "").unwrap();
+        writeln!(file, "{}", json!({"type":"compacted","payload":{"replacement_history":["private"]}})).unwrap();
+        write!(file, "{}", count(69682)).unwrap();
+        let second = read_chat("codex", &path, first["cursor"].as_str().unwrap()).unwrap();
+        assert_eq!(second["messages"], json!([{"role":"event","text":"Context compacted"}]));
+        writeln!(file).unwrap();
+        writeln!(file, "{}", json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"ContextCompaction"}}})).unwrap();
+        writeln!(file, "{}", count(54165)).unwrap();
+        drop(file);
+        let last = read_chat("codex", &path, second["cursor"].as_str().unwrap()).unwrap();
+        let replay = read_chat("codex", &path, "").unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(last["reset"], false);
+        assert_eq!(last["messages"], replay["messages"]);
+        assert_eq!(last["messages"], json!([{"role":"event","text":"Context compacted",
+            "tokensBefore":780630,"tokensAfter":69682}]));
+    }
+
+    #[test]
+    fn only_measured_context_reductions_get_counts() {
+        let mut poll = Poll::default();
+        let mut out = vec![];
+        poll.record("codex", &json!({"type":"event_msg","payload":{"type":"token_count",
+            "info":{"last_token_usage":{"total_tokens":8000}}}}), &mut out);
+        poll.record("codex", &json!({"type":"compacted","payload":{}}), &mut out);
+        poll.record("codex", &json!({"type":"event_msg","payload":{"type":"user_message","message":"next"}}), &mut out);
+        poll.record("codex", &json!({"type":"event_msg","payload":{"type":"token_count",
+            "info":{"last_token_usage":{"total_tokens":1000}}}}), &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0], json!({"role":"event","text":"Context compacted"}));
+        for post in [Value::Null, json!(0), json!(10001), json!("123")] {
+            out.clear();
+            claude(&mut out, &json!({"type":"system","subtype":"compact_boundary",
+                "compactMetadata":{"preTokens":10000,"postTokens":post}}));
+            assert_eq!(out, [json!({"role":"event","text":"Context compacted"})]);
+        }
+    }
+
+    #[test]
+    fn claude_and_agy_compactions_keep_only_public_counts() {
+        let mut out = vec![];
+        claude(&mut out, &json!({"type":"system","subtype":"compact_boundary","content":"hidden",
+            "compactMetadata":{"preTokens":90000,"postTokens":19000,"other":"hidden"}}));
+        assert_eq!(out, [json!({"role":"event","text":"Context compacted","tokensBefore":90000,"tokensAfter":19000})]);
+        out.clear();
+        let mut poll = Poll::default();
+        poll.record("agy", &json!({"type":"CHECKPOINT","source":"SYSTEM","status":"DONE",
+            "content":"# Resuming from a compaction\nprivate summary","input_tokens":14852,"cache_read_tokens":500000}), &mut out);
+        poll.record("agy", &json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+            "input_tokens":16712,"cache_read_tokens":0,"output_tokens":20,"content":"Reply"}), &mut out);
+        assert_eq!(out[0], json!({"role":"event","text":"Context compacted","tokensBefore":514852,"tokensAfter":16712}));
+        assert_eq!(out[1]["text"], "Reply");
+        assert_eq!(out.len(), 2);
     }
 
     #[test]

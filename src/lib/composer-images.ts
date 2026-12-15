@@ -67,7 +67,12 @@ export function mergeMessages(previous: ChatMessage[], incoming: ChatMessage[]) 
   const byId = new Map(rows.map((row, i) => [row.id, i]));
   for (const row of incoming) {
     // Compaction can be recorded by both the tool and the CLI across polls.
-    if (row.role === "event" && rows[rows.length - 1]?.role === "event" && rows[rows.length - 1]?.text === row.text) continue;
+    const last = rows[rows.length - 1];
+    if (row.role === "event" && last?.role === "event" && last.text === row.text) {
+      // The first post-compaction measurement can arrive in a later poll.
+      if (row.tokensAfter != null && last.tokensAfter == null) rows[rows.length - 1] = { ...last, ...row };
+      continue;
+    }
     // Older logs separate a turn's completion from its public text. Fold
     // that signal into the last eligible reply, even across poll boundaries.
     // Activity after a reply and explicit progress are never an answer.
@@ -95,7 +100,6 @@ export function mergeMessages(previous: ChatMessage[], incoming: ChatMessage[]) 
     }
     // One Claude response can contain several public text blocks. Keep a
     // single divider and Copy action for adjacent blocks of the same answer.
-    const last = rows[rows.length - 1];
     if (row.role === "assistant" && row.phase === "final" && !row.images?.length && !row.id &&
         last?.role === "assistant" && last.phase === "final" && !last.id && !last.images?.length) {
       rows[rows.length - 1] = { ...last, text: last.text + "\n\n" + row.text };

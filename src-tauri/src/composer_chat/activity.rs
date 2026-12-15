@@ -317,16 +317,16 @@ mod tests {
     #[test]
     fn activity_only_cursor_updates_never_create_chat_messages() {
         let mut messages = vec![];
-        let mut events = vec![];
+        let mut poll = super::super::Poll::default();
         let input = concat!(
             r#"{"type":"event_msg","payload":{"type":"task_started"}}"#, "\n",
             r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"SubAgentActivity","kind":"started","agent_thread_id":"a"}}}"#, "\n",
         );
-        let offset = super::super::lines("codex", input.as_bytes(), 0, false, &mut messages, Some(&mut events));
-        assert_eq!(events.len(), 2);
+        let offset = super::super::lines("codex", input.as_bytes(), 0, false, &mut messages, Some(&mut poll));
+        assert_eq!(poll.activity.len(), 2);
         let done = b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\"}}\n";
-        super::super::lines("codex", done, offset, false, &mut messages, Some(&mut events));
+        super::super::lines("codex", done, offset, false, &mut messages, Some(&mut poll));
         assert!(messages.is_empty());
-        assert_eq!(events, [json!({"kind":"end","at":null})]);
+        assert_eq!(poll.activity, [json!({"kind":"end","at":null})]);
     }
 }

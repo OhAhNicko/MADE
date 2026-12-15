@@ -1,5 +1,6 @@
 import type { TerminalType } from "../types";
 import type { ChatImage, ChatMessage } from "./composer-turns";
+import { revealText } from "./composer-reveal.ts";
 import { inspectDialog } from "./composer-dialog.ts";
 import { loginPrompt, codeChallenge } from "./cli-login.ts";
 
@@ -7,6 +8,7 @@ export type Sent = { text: string; sessionId?: string; at: number; images?: Chat
 export type LiveTurn = {
   request: Sent;
   previousCopies: number;
+  fromScreen?: boolean;
   acknowledged?: boolean;
   reply?: ChatMessage;
   previousReply?: string;
@@ -145,7 +147,7 @@ export function reconcileTurns(turns: LiveTurn[], rows: ChatMessage[]) {
 }
 
 export function observeReply(turns: LiveTurn[], rows: ChatMessage[], cli: TerminalType,
-  lines: string[], allowTerminal: boolean, at: number): LiveTurn[] {
+  lines: string[], allowTerminal: boolean, at: number, revealLive = false): LiveTurn[] {
   const turn = turns[turns.length - 1];
   const direct = allowTerminal && liveExchange(cli, lines);
   if (direct && (!turn || (turn.reply?.phase === "final" && !matchesEcho(direct.prompt, turn.request.text)))) {
@@ -154,6 +156,7 @@ export function observeReply(turns: LiveTurn[], rows: ChatMessage[], cli: Termin
     if (!accepted && copies(rows, direct.prompt)) return turns;
     const result = queueTurn(turns, { text: direct.prompt, at }, rows);
     const added = result[result.length - 1];
+    added.fromScreen = true;
     added.reply = { ...direct.reply, at };
     if (accepted) {
       added.acknowledged = true;
@@ -166,14 +169,17 @@ export function observeReply(turns: LiveTurn[], rows: ChatMessage[], cli: Termin
   if (!frame || (!frame.prompt && frame.reply.text === turn.previousReply)) return turns;
   const { reply } = frame;
   if (turn.reply?.text === reply.text && turn.reply.phase === reply.phase) return turns;
-  return [...turns.slice(0, -1), { ...turn, reply: { ...reply, at } }];
+  const reveal = revealLive && !turn.fromScreen ? revealText(reply.text, turn.reply?.text) : undefined;
+  return [...turns.slice(0, -1), { ...turn, reply: { ...reply, at, reveal } }];
 }
 
 export function visibleLiveRows(turns: LiveTurn[]): ChatMessage[] {
   const rows: ChatMessage[] = [];
   for (const turn of turns) {
     const { request } = turn;
-    if (!turn.acknowledged) rows.push({ role: "user", text: request.text, images: request.images, at: request.at });
+    // A terminal replay tells us when we noticed a prompt, not when it was sent.
+    if (!turn.acknowledged) rows.push({ role: "user", text: request.text, images: request.images,
+      at: turn.fromScreen ? undefined : request.at });
     if (turn.reply) rows.push(turn.reply);
   }
   return rows;

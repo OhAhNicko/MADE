@@ -12,12 +12,16 @@ export interface ChatImage {
 export interface ChatMessage {
   role: "user" | "assistant" | "command" | "agent" | "image" | "complete" | "event";
   phase?: "progress" | "final";
+  /** One local reveal per live update. Never stored in the transcript. */
+  reveal?: { from: number };
   images?: ChatImage[];
   text: string;
   id?: string;
   output?: string;
   at?: string | number;
   durationMs?: number;
+  tokensBefore?: number;
+  tokensAfter?: number;
   action?: "command" | "coordinate" | "read" | "edit" | "search";
   failed?: boolean;
 }

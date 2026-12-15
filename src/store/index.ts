@@ -85,6 +85,7 @@ export const useAppStore = create<AppStore>()(
         composerModels: state.composerModels,
         composerContextMode: state.composerContextMode,
         composerUsageMode: state.composerUsageMode,
+        composerTimeFormat: state.composerTimeFormat,
         promptComposerEnabled: state.promptComposerEnabled,
         promptComposerAlwaysVisible: state.promptComposerAlwaysVisible,
         composerExpansion: state.composerExpansion,

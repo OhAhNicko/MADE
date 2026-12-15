@@ -14,7 +14,19 @@ const labels: Record<Action, string> = {
 
 export function messageTime(row: ChatMessage) {
   const ms = typeof row.at === "string" ? Date.parse(row.at) : row.at;
-  return ms && Number.isFinite(ms) && ms > 0 ? ms : undefined;
+  return ms && Number.isFinite(ms) && ms > 0 && ms <= 8.64e15 ? ms : undefined;
+}
+
+const clock24 = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+const clock12 = new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit", hour12: true });
+const calendar = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" });
+
+export function sentTime(date: Date, format: "24h" | "12h" = "24h", today = new Date()) {
+  const time = (format === "12h" ? clock12 : clock24).format(date);
+  if (date.toDateString() === today.toDateString()) return time;
+  // Calendar days can be shorter or longer than 24 hours at DST changes.
+  const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
+  return (date.toDateString() === yesterday.toDateString() ? "Yesterday" : calendar.format(date)) + " " + time;
 }
 
 /** Each user row owns its own timing. Identical prompts and cleared

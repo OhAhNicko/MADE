@@ -1,8 +1,10 @@
 import { Fragment, memo, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
-import ComposerReply from "./ComposerReply";
+import ComposerReply, { CopyMessage } from "./ComposerReply";
+import { mergeChatBatch } from "../lib/composer-reveal";
+import { compactionCounts } from "../lib/composer-usage";
 import ComposerActivity from "./ComposerActivity";
 import { LiveStatus, TurnTime } from "./ComposerProgress";
-import { commandSummary, messageTime, progressLabel, screenAction, turnProgress } from "../lib/composer-progress";
+import { commandSummary, messageTime, progressLabel, screenAction, sentTime, turnProgress } from "../lib/composer-progress";
 import ComposerApproval from "./ComposerApproval";
 import ComposerSteps from "./ComposerSteps";
 import { checklist, screenChecklist } from "../lib/agy-steps";
@@ -10,7 +12,8 @@ import { emptyActivity, showActivity, updateActivity, type ActivityUpdate } from
 import type { ComposerLinkTarget } from "../lib/composer-links";
 import { liveExchange, observeReply, queueTurn, reconcileTurns, visibleLiveRows, type LiveTurn, type Sent } from "../lib/composer-live";
 import { invoke } from "@tauri-apps/api/core";
-import { LuBot, LuChevronDown, LuMessageCircleQuestion, LuPencil, LuSquareTerminal, LuX } from "react-icons/lu";
+import { useAppStore } from "../store";
+import { LuBot, LuChevronDown, LuMessageCircleQuestion, LuMinimize2, LuPencil, LuSquareTerminal, LuX } from "react-icons/lu";
 import { refreshPaneSession } from "../lib/session-probe";
 import { getCachedDistro } from "../lib/wsl-cache";
 import { toWslPath } from "../lib/terminal-config";
@@ -29,16 +32,48 @@ import { ChatImageProvider, ChatThumbnails } from "./ComposerChatImages";
 interface Batch { status?: "missing" | "empty" | "available"; cursor: string | null; reset: boolean; truncated?: boolean; messages: Message[]; activity?: ActivityUpdate[] }
 export type { Sent };
 
-const Turn = memo(function Turn({ row, links }: { row: Message; links: ComposerLinkTarget }) {
+function SentMessage({ row }: { row: Message }) {
+  const format = useAppStore(s => s.composerTimeFormat);
   const [full, setFull] = useState(false);
-  if (row.role === "event") return <div className="mc-event" role="separator" aria-label={row.text}>{row.text}</div>;
+  const [today, setToday] = useState(() => new Date());
+  const ms = messageTime(row);
+  const date = ms ? new Date(ms) : undefined;
+  const long = row.text.length > 420 || row.text.split("\n").length > 8;
+  // Refresh relative dates when revealed, even if a pane stayed open overnight.
+  function refreshDate() {
+    const now = new Date();
+    if (now.toDateString() !== today.toDateString()) setToday(now);
+  }
+  return <article className="mc-sent" data-ctx-surface="composer-chat" data-ctx-label={row.text}
+    onPointerEnter={refreshDate} onFocus={refreshDate}>
+    <div className="mc-user">
+      {row.images?.length ? <ChatThumbnails images={row.images}/> : null}
+      {row.text && <div className={long && !full ? "mc-truncated" : ""}>{row.text}</div>}
+      {long && <button aria-expanded={full} onClick={() => setFull(!full)}>{full ? "Show less" : "Show full message"}</button>}
+    </div>
+    {(date || row.text) && <div className="mc-sent-meta">
+      {row.text && <CopyMessage text={row.text} label="Copy message"/>}
+      {date && <time dateTime={date.toISOString()} data-tooltip={date.toLocaleString(format === "12h" ? "en-US" : "en-GB")}>{sentTime(date, format, today)}</time>}
+    </div>}
+  </article>;
+}
+
+const Turn = memo(function Turn({ row, links }: { row: Message; links: ComposerLinkTarget }) {
+  if (row.role === "user") return <SentMessage row={row}/>;
+  if (row.role === "event") {
+    const compacted = row.text === "Context compacted";
+    const counts = compacted && compactionCounts(row.tokensBefore, row.tokensAfter);
+    const label = counts ? row.text + " · " + counts : row.text;
+    return <div className={"mc-event" + (compacted ? " mc-compacted" : "")} role="separator" aria-label={label}>
+      {compacted && <LuMinimize2 size={12} aria-hidden="true"/>}
+      <span data-tooltip={counts ? row.tokensBefore?.toLocaleString() + " → " + row.tokensAfter?.toLocaleString() + " tokens" : undefined}>
+        {label}
+      </span>
+    </div>;
+  }
   return <article data-ctx-surface="composer-chat" data-ctx-label={row.text} className={"mc-" + row.role + (row.phase === "final" ? " mc-final" : "")}>
     {row.images?.length ? <ChatThumbnails images={row.images} caption={row.role === "image" ? row.text : undefined}/> : null}
-    {row.role === "image" ? null : row.role === "user" ? <>
-      {row.text && <div className={full || (row.text.length <= 420 && row.text.split("\n").length <= 8) ? "" : "mc-truncated"}>{row.text}</div>}
-      {(row.text.length > 420 || row.text.split("\n").length > 8) &&
-        <button onClick={() => setFull(!full)}>{full ? "Show less" : "Show full message"}</button>}
-    </> : row.role === "assistant" ?
+    {row.role === "image" ? null : row.role === "assistant" ?
       <ComposerReply row={row} target={links}/> :
       <details>
         <summary>{row.role === "agent" ? <LuBot/> : <LuSquareTerminal/>}<span>{row.text}</span><LuChevronDown/></summary>
@@ -107,6 +142,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
   const [attempt, setAttempt] = useState(0);
   const [liveTurns, setLiveTurns] = useState<LiveTurn[]>([]);
   const lastSent = useRef<Sent | null>(null);
+  const livePreview = useRef<Message | undefined>(undefined);
   const terminalUsed = useRef(false);
   const generation = useRef(0);
   const previous = useRef({ target, terminalId, serverId });
@@ -178,8 +214,9 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     // process's TUI, never prompt history or another pane's most recent log.
     const direct = terminalUsed.current || (expectTranscript && !!sessionId && !rows.length);
     const at = Date.now();
-    setLiveTurns(turns => observeReply(turns, rows, terminalType, screen.lines, direct, at));
-  }, [state.chat, state.isCurrent, screen, terminalType, dialog.kind, rows, expectTranscript, sessionId]);
+    const reveal = visible && state.chat && !document.hidden && follow.current;
+    setLiveTurns(turns => observeReply(turns, rows, terminalType, screen.lines, direct, at, reveal));
+  }, [visible, state.chat, state.isCurrent, screen, terminalType, dialog.kind, rows, expectTranscript, sessionId]);
 
   useEffect(() => {
     mounted.current = visible;
@@ -221,6 +258,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     }
     const token = generation.current;
     let cancelled = false;
+    let catchingUp = true;
     let timer: number;
     const stale = () => cancelled || generation.current !== token;
     const poll = async () => {
@@ -236,6 +274,8 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
           setActivity(emptyActivity());
         } else {
           const initial = !cursor.current;
+          const live = !initial && !batch.reset && !catchingUp && visible && state.chat && !document.hidden && follow.current;
+          catchingUp = document.hidden;
           cursor.current = batch.cursor;
           // Completion can be the only update in this batch.
           if (initial || batch.reset || batch.activity?.length) {
@@ -247,7 +287,9 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
           } else if (batch.messages.length) {
             setStatus("ready");
             observeQueue(batch.messages, sessionId, initial || batch.reset);
-            setRows(old => mergeMessages(batch.reset ? [] : old, batch.messages).slice(-400));
+            const tail = displayed.current[displayed.current.length - 1];
+            const preview = tail?.role === "assistant" && tail === livePreview.current ? tail.text : undefined;
+            setRows(old => mergeChatBatch(batch.reset ? [] : old, batch.messages, live, preview).slice(-400));
             const images = batch.messages.filter(row => row.images?.length);
             if (batch.reset || images.length) {
               setOlderImages(old => mergeMessages(batch.reset ? [] : old, images));
@@ -274,7 +316,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     };
     void poll();
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [visible, sessionId, backend, target, attempt, expectHistory, observeQueue, queueActive, state.ready]);
+  }, [visible, state.chat, sessionId, backend, target, attempt, expectHistory, observeQueue, queueActive, state.ready]);
 
   function retry() {
     generation.current++;
@@ -286,7 +328,10 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
   const rendered = useMemo(() => visibleQueueChat([
     ...archive, ...withChatNotices(rows, notices), ...visibleLiveRows(liveTurns),
   ], queue.run?.id).map(row => displayMessage(row, sentImages)), [archive, rows, notices, liveTurns, sentImages, queue.run?.id]);
-  useLayoutEffect(() => { displayed.current = rendered; }, [rendered]);
+  useLayoutEffect(() => {
+    displayed.current = rendered;
+    livePreview.current = liveTurns[liveTurns.length - 1]?.reply;
+  }, [rendered, liveTurns]);
   const groups = useMemo(() => groupCommands(rendered), [rendered]);
   const turns = useMemo(() => conversationTurns(rendered), [rendered]);
   const mediaRows = useMemo(() => [

@@ -20,6 +20,12 @@ function compactTokens(tokens: number) {
   return String(Math.round(tokens));
 }
 
+export function compactionCounts(before?: number, after?: number) {
+  if (before == null || after == null || !Number.isSafeInteger(before) ||
+      !Number.isSafeInteger(after) || after <= 0 || before <= after) return;
+  return compactTokens(before) + " → " + compactTokens(after) + " tokens";
+}
+
 export function contextLine(info: Pick<ContextInfo, "window" | "remaining"> | null, mode: MeterMode = "used"): MeterLine | null {
   if (!info || !Number.isFinite(info.window) || info.window <= 0 || !Number.isFinite(info.remaining)) return null;
   const remaining = Math.max(0, Math.min(info.window, info.remaining));

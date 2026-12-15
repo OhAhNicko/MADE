@@ -261,10 +261,30 @@
   .mc-history:has(.mc-turns) .mc-thread { padding-inline-end: 16px; }
 }
 .mc-thread article { margin: 0 0 10px; }
-.mc-thread .mc-user { width: fit-content; max-width: 80%; margin: 16px 0 16px auto; padding: 12px 14px; border-radius: 14px; background: #252525; border: 1px solid #323232; white-space: pre-wrap; }
+.mc-thread .mc-sent {
+  display: flex; flex-direction: column; align-items: flex-end;
+  width: fit-content; max-width: 80%; margin: 16px 0 12px auto;
+}
+.mc-sent-meta {
+  display: flex; align-items: center; justify-content: flex-end; gap: 6px;
+  max-width: 100%; padding: 3px 4px 0 0; color: var(--mc-dim);
+  font-size: calc(12px * var(--mc-scale)); font-variant-numeric: tabular-nums;
+  text-align: right; opacity: 0; pointer-events: none; user-select: none;
+}
+.mc-surface .mc-sent-meta button { width: 24px; height: 24px; flex: none; }
+/* One continuous hover target keeps Copy reachable at the bubble edge. */
+.mc-sent:is(:hover, :has(:focus-visible)) .mc-sent-meta { opacity: 1; pointer-events: auto; }
+@media (hover: none) { .mc-sent-meta { opacity: 1; pointer-events: auto; } }
+@media (prefers-reduced-motion: no-preference) { .mc-sent-meta { transition: opacity 110ms ease; } }
+.mc-thread .mc-user { width: fit-content; max-width: 100%; padding: 12px 14px; border-radius: 14px; background: #252525; border: 1px solid #323232; white-space: pre-wrap; }
 .mc-truncated { max-height: 12.8em; overflow: hidden; }
 .mc-surface .mc-user button { display: flex; margin: 6px 0 0 auto; font-size: calc(var(--mc-scale) * 12px); font-weight: 600; }
-.mc-assistant { color: #cecece; }
+.mc-assistant { color: #d3d3d3; }
+.mc-reply { line-height: 1.65; }
+.mc-reply [data-mc-new] { position: relative; }
+.mc-reply :where(p, li, blockquote) { text-wrap: pretty; }
+.mc-reply :where(h1, h2, h3, h4, h5, h6) { text-wrap: balance; }
+.mc-reply :where(pre, code) { font-family: var(--ezy-font-mono, ui-monospace, monospace); }
 .mc-thread .mc-final {
   margin-block: 20px 24px; color: #e6e6e6;
   font-size: calc(14px * var(--mc-scale)); line-height: 1.65;
@@ -287,11 +307,24 @@
 .mc-event::before, .mc-event::after {
   content: ""; height: 1px; min-width: 16px; flex: 1; background: #2b2b2b;
 }
+.mc-compacted {
+  justify-content: center; gap: 7px; color: var(--mc-dim);
+  font-variant-numeric: tabular-nums;
+}
+.mc-compacted::before, .mc-compacted::after { flex: 0 1 32px; min-width: 0; }
+.mc-compacted svg { opacity: .8; }
+.mc-compacted span { flex: none; max-width: calc(100% - 34px); text-wrap: balance; }
+@container (max-width: 380px) {
+  .mc-compacted { margin-inline: 0; gap: 4px; }
+  .mc-compacted span { max-width: calc(100% - 24px); }
+}
 .mc-reply > :first-child { margin-top: 0; }
 .mc-reply > :last-child { margin-bottom: 0; }
 .mc-reply :where(p, ul, ol, blockquote, pre, table) { margin: .65em 0; }
 .mc-reply :where(ul, ol) { padding-inline-start: 1.5em; list-style: revert; }
-.mc-reply li { margin: .18em 0; padding-inline-start: .12em; }
+.mc-reply li { margin: .24em 0; padding-inline-start: .12em; }
+.mc-reply li::marker { color: #a4afaa; }
+.mc-reply li > :where(ul, ol) { margin-block: .32em; }
 .mc-final li { margin: .28em 0; }
 .mc-final li::marker { color: #8ecbb0; font-weight: 600; }
 .mc-reply li > p { margin: .22em 0; }
@@ -303,7 +336,10 @@
 .mc-final .mc-reply h1 { font-size: 1.32em; }
 .mc-final .mc-reply h2 { font-size: 1.2em; }
 .mc-reply :is(h1,h2,h3,h4,h5,h6):first-child { margin-top: 0; }
-.mc-reply blockquote { border-inline-start: 2px solid #5b8171; padding-inline: 1em; color: #bababa; }
+.mc-reply blockquote {
+  margin: .85em 0; padding-inline: 1em; border-inline-start: 2px solid #5b8171;
+  color: #c0c0c0;
+}
 .mc-reply hr { border: 0; border-top: 1px solid var(--mc-line); margin-block: 1.2em; }
 .mc-reply code, .mc-chat pre {
   background: #222; padding: 1px 5px; border: 1px solid #363636; border-radius: 5px;

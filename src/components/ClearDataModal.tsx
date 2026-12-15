@@ -65,6 +65,7 @@ const CATEGORIES: Category[] = [
       "promptComposerV2",
       "composerContextMode",
       "composerUsageMode",
+      "composerTimeFormat",
       "promptComposerAlwaysVisible",
       "composerExpansion",
       "autoStartServerCommand",

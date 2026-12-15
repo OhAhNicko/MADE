@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { commandSummary, progressLabel, screenAction, turnProgress } from "../src/lib/composer-progress.ts";
+import { compactionCounts } from "../src/lib/composer-usage.ts";
+import { commandSummary, messageTime, progressLabel, screenAction, sentTime, turnProgress } from "../src/lib/composer-progress.ts";
 import { mergeMessages } from "../src/lib/composer-images.ts";
 import { observeReply, queueTurn, visibleLiveRows } from "../src/lib/composer-live.ts";
 
@@ -58,5 +59,32 @@ test("action labels follow tooling, agent handoffs, the public spinner and live 
       ["search","Searching"],["coordinate","Coordinating with another agent"]]) {
     const current=turnProgress([prompt,call("one",action)],"claude");
     assert.equal(progressLabel(current,0),label);
+  }
+});
+
+test("sent times follow the local calendar including yesterday across a year boundary", () => {
+  const today = new Date(2026, 0, 1, 0, 7);
+  const yesterday = new Date(2025, 11, 31, 23, 53);
+  assert.equal(sentTime(today, undefined, today), "00:07");
+  assert.equal(sentTime(today, "12h", today), "12:07 AM");
+  assert.equal(sentTime(yesterday, "24h", today), "Yesterday 23:53");
+  assert.equal(sentTime(yesterday, "12h", today), "Yesterday 11:53 PM");
+  assert.match(sentTime(new Date(2025, 11, 30), "24h", today), /2025/);
+  assert.equal(messageTime({at:yesterday.toISOString()}), yesterday.getTime());
+  for (const at of [undefined, 0, Infinity, 1e17, "bad"]) assert.equal(messageTime({at}), undefined);
+  const inferred = observeReply([], [], "codex", ["› Check", "• Done.", "› "], true, today.getTime());
+  assert.equal(messageTime(visibleLiveRows(inferred)[0]), undefined);
+});
+
+test("a later measurement enriches the existing compaction exactly once without resetting the turn", () => {
+  const marker = {role:"event", text:"Context compacted"};
+  const counted = {...marker, tokensBefore:780630, tokensAfter:69682};
+  const rows = mergeMessages([prompt, marker], [counted, marker, {...counted,tokensAfter:54165}, final]);
+  assert.deepEqual(rows,[prompt, counted, final]);
+  assert.equal(turnProgress(rows, "codex").durations.get(prompt), 15000);
+  assert.equal(compactionCounts(rows[1].tokensBefore, rows[1].tokensAfter), "780.6k → 69.7k tokens");
+  assert.equal(compactionCounts(2110000,901), "2.1M → 901 tokens");
+  for (const pair of [[undefined,20],[10,null],[0,2],[9,9],[30,40],[50,0],[99,NaN]]) {
+    assert.equal(compactionCounts(...pair),undefined);
   }
 });
