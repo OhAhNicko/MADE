@@ -5,7 +5,8 @@ import {
   LuArrowDown, LuArrowUp, LuArrowUpRight, LuCheck, LuChevronDown, LuCornerDownLeft,
   LuLaptop, LuLoaderCircle, LuLockKeyhole, LuRefreshCw, LuServer, LuX,
 } from "react-icons/lu";
-import { AI_CLI_LABEL, backendLabel, serverById } from "../lib/cli-availability";
+import { AI_CLI_LABEL, backendLabel, cliTarget, serverById } from "../lib/cli-availability";
+import { modelCatalog } from "../lib/composer-catalog";
 import { browserChoice, codeChallenge, loginPrompt, providerUrl } from "../lib/cli-login";
 import { authStatus, startLogin } from "../lib/cli-login-pty";
 import type { CliInstallRequest } from "../lib/cli-install-modal";
@@ -38,6 +39,12 @@ export default function CliSignIn({ req, installed, finish, close }: Props) {
   const field = useRef<HTMLInputElement>(null);
   const done = phase === "done";
   const running = phase === "running";
+  useEffect(() => {
+    if (!done || cli === "claude") return;
+    const server = serverById(req.serverId);
+    if (req.serverId && !server) return;
+    modelCatalog(cli, cliTarget(server ? "ssh" : backend, server)).invalidate();
+  }, [done, cli, backend, req.serverId]);
   const url = providerUrl(cli, lines);
   const text = lines.join("\n");
   const choice = browserChoice(cli, lines);

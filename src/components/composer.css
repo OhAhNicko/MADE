@@ -170,7 +170,15 @@
   color: #999; max-width: 100%; height: 28px; padding: 0 7px; white-space: nowrap;
   font-size: calc(var(--mc-scale) * 12px);
 }
-.mc-model strong, .mc-effort strong { color: #ddd; font-weight: 600; }
+.mc-picker-label { display: inline-flex; align-items: baseline; gap: 5px; min-width: 0; overflow: hidden; }
+.mc-picker-label strong { color: #ddd; font-weight: 600; }
+.mc-picker-effort { flex: none; }
+/* Keep the range and its pointer target still while previewing effort levels. */
+.mc-effort:has(.mc-rail) .mc-picker-label { flex: 0 1 5.5em; }
+@media (prefers-reduced-motion: no-preference) {
+  .mc-picker-label { transition: opacity 180ms ease-out; }
+  .mc-picker-label[data-changing] { opacity: 0; transition: opacity 120ms ease-in; }
+}
 .mc-picker .mc-model-dialog {
   position: absolute; right: min(12cqw, 80px); bottom: 36px; z-index: 30;
   display: flex; flex-direction: column; width: min(416px, 100% - min(12cqw, 80px));
@@ -179,8 +187,7 @@
   border: 1px solid #313131; border-radius: 10px;
   background: #0c0c0c; box-shadow: 0 15px 40px #0006; overflow: hidden;
 }
-.mc-model-dialog label, .mc-effort { display: flex; }
-.mc-model-dialog label { gap: 8px; align-items: center; padding: 0 11px; height: 36px; flex-shrink: 0; border-bottom: 1px solid #242424; color: var(--mc-dim); }
+.mc-model-dialog label { display: flex; gap: 8px; align-items: center; padding: 0 11px; height: 36px; flex-shrink: 0; border-bottom: 1px solid #242424; color: var(--mc-dim); }
 .mc-model-dialog label input { flex: 1; min-width: 0; color: #eee; outline: none; background: transparent; }
 .mc-models { flex: 1; min-height: 0; overflow: auto; scrollbar-color: #444 transparent; scrollbar-width: thin; }
 .mc-surface .mc-models button {
@@ -188,7 +195,11 @@
 }
 .mc-surface .mc-models button.highlight { background: #292929; }
 .mc-models p { color: var(--mc-dim); margin: 12px; }
-.mc-effort { border-top: 1px solid #242424; gap: 10px; height: 40px; padding: 0 10px; align-items: center; flex-shrink: 0; font-size: calc(var(--mc-scale) * 12px); }
+.mc-effort {
+  display: flex; align-items: center; justify-content: center; gap: 10px;
+  height: 40px; padding: 0 10px; flex-shrink: 0; border-top: 1px solid #242424;
+  font-size: calc(var(--mc-scale) * 12px);
+}
 .mc-provider { display: inline-flex; flex: none; align-items: center; color: #cecece; }
 .mc-effort strong { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .mc-rail {
@@ -199,11 +210,10 @@
 .mc-rail i { width: 4px; height: 4px; border-radius: 50%; background: #828282; }
 .mc-rail input { appearance: none; cursor: pointer; position: absolute; inset: -4px 0; width: 100%; background: transparent; margin: 0; }
 .mc-rail input::-webkit-slider-thumb { appearance: none; width: 24px; height: 24px; border-radius: 50%; background: #191919; border: 1px solid #707070; }
-.mc-surface .mc-effort button { margin-left: auto; padding: 1px 9px; color: #aaa; border: 1px solid var(--mc-line); }
+.mc-surface .mc-effort button { flex: none; padding: 1px 9px; color: #aaa; border: 1px solid var(--mc-line); }
 .mc-surface .mc-effort button.mc-refresh { border: 0; padding: 4px; color: var(--mc-dim); }
-.mc-surface .mc-effort button + button { margin-left: 0; }
 .mc-surface .mc-effort button[aria-pressed=true] { background: #363636; color: white; }
-.mc-model[aria-busy=true] { opacity: .7; }
+.mc-surface .mc-picker .mc-model[aria-busy=true] { cursor: progress; }
 .mc-rail input { touch-action: none; }
 .mc-chat { min-width: 0; min-height: 0; position: relative; z-index: 12; display: flex; flex-direction: column; background: var(--mc-canvas); }
 .mc-chat[hidden] { display: none; }
@@ -571,7 +581,7 @@
 .mc-surface .mc-question footer button { padding: 5px 16px; min-width: 92px; border: 1px solid #383838; }
 @container (max-width: 420px) {
   .mc-picker .mc-model-dialog { right: 0; width: 100%; }
-  .mc-model span { display: none; }
+  .mc-model .mc-picker-effort { display: none; }
   .mc-toolbar, .mc-send-tools { gap: 2px; }
   .mc-meter { width: 24px; }
   .mc-surface .mc-toolbar > button:not(.mc-image-count), .mc-surface .mc-permissions > button { width: 24px; }
@@ -598,7 +608,7 @@
   .mc-toolbar, .mc-send-tools { gap: 0; }
   .mc-surface .mc-toolbar > button:not(.mc-image-count), .mc-surface .mc-permissions > button, .mc-meter { width: 21px; }
   .mc-surface .mc-toolbar > .mc-image-count { padding: 0 2px; gap: 2px; min-width: 0; }
-  .mc-toolbar .mc-model strong { display: none; }
+  .mc-toolbar .mc-model .mc-picker-label { display: none; }
   .mc-surface .mc-permission-menu button { grid-template-columns: 10px 14px minmax(0, 1fr); gap: 4px; padding-inline: 3px; }
   .mc-effort { flex-wrap: wrap; height: auto; padding-block: 8px; }
   .mc-rail { min-width: 70px; }

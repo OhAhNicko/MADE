@@ -1,5 +1,6 @@
 import { useState, useMemo, useEffect, useRef } from "react";
 import LoadingDots from "./LoadingDots";
+import { CATALOG_PREFIX } from "../lib/composer-catalog";
 import { useModal } from "../store/modalCoordinationSlice";
 import { MODAL_BACKDROP, MODAL_MAX_HEIGHT } from "../lib/modal-layout";
 import { library } from "../lib/prompt-library";
@@ -126,7 +127,8 @@ const CATEGORIES: Category[] = [
   {
     id: "clicache",
     label: "CLI detection cache",
-    description: "Cached Claude/Codex/Antigravity binary paths. Safe to clear \u2014 will re-detect on next use.",
+    description: "Saved CLI paths and model lists. MADE will refresh them on next use.",
+    rawPrefixes: [CATALOG_PREFIX],
     stateKeys: [],
     rawKeys: [
       "made-wsl-cli-cache",
