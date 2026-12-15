@@ -1,11 +1,11 @@
 import type { TerminalType } from "../types";
+import type { Screen } from "../hooks/useComposerScreen";
 import { inspectDialog } from "./composer-dialog.ts";
 import { loginPrompt } from "./cli-login.ts";
 import { matchesAgyChoice } from "./agy-models.ts";
 import { codexFooter } from "./cli-statusline.ts";
 import { validSlug, type ModelChoice } from "./composer-models.ts";
 
-type Screen = { lines: string[]; bottom: boolean };
 export type ChangeKind = "model" | "effort" | "speed";
 export interface ModelChange {
   kind: ChangeKind;
@@ -37,18 +37,21 @@ const trim = (line: string) => line.trim().replace(/^[│┃]\s*|\s*[│┃]$/gu
 
 /** A selection on an approval screen can have the same chevron. Require
  * the live editor and, before Enter, its complete echo of our own command. */
-export function editorText(cli: TerminalType, screen: Screen) {
-  if (!screen.bottom || inspectDialog(screen.lines, cli).kind !== "none" || loginPrompt(cli, screen.lines, true)) return;
+export function editorText(cli: TerminalType, screen: Screen): string | undefined {
+  if (!screen.bottom) return;
+  const editor = cli === "agy" && screen.editorLines ? screen.editorLines : screen.lines;
+  // Validate both the physical and logical rows before submitting a wrapped command.
   // The pane's activity badge can stay lit after an earlier switch.
   // Check the fresh TUI frame, including right before pressing Enter.
-  if (/esc to (?:interrupt|cancel)|ctrl\+b to run in background|[↓↑]\s*[\d.,]+k?\s*tokens/i
-    .test(screen.lines.slice(-18).join(" "))) return;
-  const lines = screen.lines.map(trim);
+  const blocked = (rows: string[]) => inspectDialog(rows, cli).kind !== "none" || loginPrompt(cli, rows, true) ||
+    /esc to (?:interrupt|cancel)|ctrl\+b to run in background|[↓↑]\s*[\d.,]+k?\s*tokens/i.test(rows.slice(-18).join(" "));
+  if (blocked(screen.lines) || (editor !== screen.lines && blocked(editor))) return;
+  const lines = editor.map(trim);
   while (lines.length && !lines[lines.length - 1]) lines.pop();
   const prompt = cli === "codex" ? /^[›»](?:\s|$)/u : cli === "claude" ? /^❯(?:\s|$)/u : /^>(?:\s|$)/;
   for (let i = lines.length - 1; i >= Math.max(0, lines.length - 16); i--) {
     if (!prompt.test(lines[i])) continue;
-    if (cli === "agy" && /^[│┃]/u.test(screen.lines[i].trimStart())) {
+    if (cli === "agy" && /^[│┃]/u.test(editor[i].trimStart())) {
       return lines[i].slice(1).trim();
     }
     const end = lines.findIndex((line, n) => n > i && (rule.test(line) || (cli === "agy" && agyRule.test(line))));
@@ -142,7 +145,7 @@ export async function changeLive(cli: TerminalType, change: ModelChange,
       const result = await read().catch(() => null);
       if (!current()) return "cancelled";
       if (!result || loginPrompt(cli, result.lines, true) || inspectDialog(result.lines, cli).kind !== "none") return "review";
-      const outcome = changeResult(cli, change, before.lines, result.lines);
+      const outcome = changeResult(cli, change, before.editorLines ?? before.lines, result.editorLines ?? result.lines);
       if (outcome) return outcome;
       // Antigravity can acknowledge with a display name rather than the
       // requested slug. Its pane-specific title also reports the actual id.

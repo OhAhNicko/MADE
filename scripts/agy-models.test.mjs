@@ -19,22 +19,58 @@ const entries = [
   ...family("claude-sonnet-5-5", "Claude Sonnet 5.5", "Low Medium High"),
 ];
 
-test("all real variants are grouped before the five-model limit and only supported levels appear", () => {
-  const models = agyModels([...entries, {id:"older",name:"Older"}, entries[0]]);
-  assert.deepEqual(models.map(m => m.name), [
-    "Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen", "Claude Opus 5.5", "Claude Sonnet 5.5",
-  ]);
-  assert.deepEqual(models[0].efforts, ["low","medium","high","xhigh"]);
-  assert.deepEqual(models[1].efforts, ["low","medium","high"]);
-  assert.equal(agySelection(models[1], "xhigh"), undefined);
-  assert.equal(agySelection(models[1]).id, "gemini-4-carbon-medium");
-  assert.equal(agyVariant(models[0], "gemini-4-neon-low").effort, "low");
-  assert.equal(activeAgyModel(models, "Gemini 4 Neon (XHigh)"), models[0]);
-  assert.equal(activeAgyModel(models, "claude-sonnet-5-5-high"), models[4]);
-  assert.equal(activeAgyModel(models, "Claude Sonnet 5.5"), models[4]);
+const expected = [
+  "Gemini 4 Neon", "Orchestrator (Neon)", "Orchestrator (Carbon)",
+  "Gemini 4 Hydrogen", "Orchestrator (Argon)", "Gemini 4 Carbon",
+  "Claude Sonnet 5.5", "Claude Opus 5.5",
+];
+
+test("available families follow launch order independent of catalog order, without Flash or duplicates", () => {
+  const models = agyModels([...entries, {id:"older",name:"Older"}, entries[0],
+    ...family("gemini-3-8-flash","Gemini 3.8 Flash","Medium High")]);
+  assert.deepEqual(models.map(m => m.name),expected);
+  assert.deepEqual(agyModels([...entries].reverse()).map(m => m.name), expected);
+  const neon = models[0], carbon = models[5];
+  assert.deepEqual(neon.efforts, ["low","medium","high","xhigh"]);
+  assert.deepEqual(carbon.efforts, ["low","medium","high"]);
+  assert.equal(agySelection(carbon, "xhigh"), undefined);
+  assert.equal(agySelection(carbon).id, "gemini-4-carbon-medium");
+  assert.equal(agyVariant(neon, "gemini-4-neon-low").effort, "low");
+  assert.equal(activeAgyModel(models, "Gemini 4 Neon (XHigh)"), neon);
+  assert.equal(activeAgyModel(models, "claude-sonnet-5-5-high"), models[6]);
+  assert.equal(activeAgyModel(models, "Claude Sonnet 5.5"), models[6]);
   assert.equal(agyLabel("Gemini 4 Neon (XHigh)").effort, "xhigh");
-  assert.equal(agyModels([{id:"bad;id",name:"Bad"}]).length,0);
-  assert.deepEqual(agyModels([{id:"fixed",name:"Fixed"}])[0].efforts, []);
+  assert.equal(agyModels([{id:"bad;id",name:"Gemini 4 Neon"}]).length,0);
+});
+
+test("standalone Argon appears only when the host advertises it, separate from Orchestrator", () => {
+  assert.equal(activeAgyModel(agyModels(entries), "Gemini 4 Argon"),undefined);
+  const withArgon = agyModels([...family("gemini-4-argon","Gemini 4 Argon","Medium High"), ...entries]);
+  assert.deepEqual(withArgon.map(m => m.name), [...expected.slice(0,6), "Gemini 4 Argon", ...expected.slice(6)]);
+  assert.equal(agySelection(withArgon[6],"high").id,"gemini-4-argon-high");
+  assert.equal(activeAgyModel(withArgon,"Orchestrator (Argon)"),withArgon[4]);
+  assert.deepEqual(agyModels(entries.slice(11,12)).map(m => m.name),["Orchestrator (Carbon)"]);
+});
+
+test("Orchestrator switches and restores by the actual CLI id without inheriting effort", () => {
+  const models = agyModels(entries);
+  for (const {id,name} of entries.filter(e=>e.id.includes("orchestrator"))) {
+    const model = activeAgyModel(models,id);
+    assert.equal(activeAgyModel(models,name),model);
+    assert.deepEqual(model.efforts,[]);
+    const variant = agySelection(model);
+    assert.equal(variant.id,id);
+    assert.equal(variant.effort,undefined);
+    assert.equal(agySelection(model,"high"),undefined);
+    const args = modelArgs("agy",model,"xhigh",false);
+    assert.deepEqual(args,["--model",id]);
+    const choice = choiceFromArgs(args);
+    assert.deepEqual(launchModel("agy",choice,[],false).args,args);
+    const change = {kind:"model",choice,variantName:variant.name};
+    assert.equal(changeCommand("agy",change),"/model " + id);
+    assert.equal(changeResult("agy",change,[],["Model set to " + name]),"applied");
+    assert.equal(changeResult("agy",change,[],["Model set to Gemini 4 Neon (High)"]),undefined);
+  }
 });
 
 test("model picker, effort slider and next launch all use the same exact variant", () => {
@@ -87,4 +123,15 @@ test("live switching submits only the variant slug and accepts the matching fres
   assert.equal(matchesAgyChoice({id:"Gemini 4 Carbon",effort:"medium"},change.choice,change.variantName),true);
   assert.equal(matchesAgyChoice({id:"Gemini 4 Carbon",effort:"high"},change.choice,change.variantName),false);
   assert.equal(changeResult("agy", change, [], ["Invalid model 'other'"]),"rejected");
+});
+
+test("a verified xterm wrap preserves the model id and the context rule without accepting a dialog", () => {
+  const cmd = "/model gemini-pro-orchestrator-argon";
+  const lines = ["─────────","> /model gemini-pro-orches","trator-argon","──── ctx 25.4k","/1M ───"];
+  const editorLines = ["─────────","> " + cmd,"──── ctx 25.4k/1M ───"];
+  assert.equal(editorText("agy",{bottom:true,lines}),undefined);
+  assert.equal(editorText("agy",{bottom:true,lines,editorLines}),cmd);
+  assert.equal(editorText("agy",{bottom:true,lines:[...lines,"Trust this workspace? [y/n]"],editorLines}),undefined);
+  assert.equal(editorText("agy",{bottom:true,lines,editorLines:[...editorLines,"Trust this workspace? [y/n]"]}),undefined);
+  assert.equal(editorText("agy",{bottom:false,lines,editorLines}),undefined);
 });

@@ -8,7 +8,7 @@ import { useAppStore } from "../store";
 import { inspectDialog } from "../lib/composer-dialog";
 
 type ElementRef = RefObject<HTMLDivElement | null>;
-export type Screen = { lines: string[]; bottom: boolean };
+export type Screen = { lines: string[]; bottom: boolean; editorLines?: string[] };
 const empty: Screen = { lines: [], bottom: false };
 
 // No text deletion here. A plain native buffer read cannot tell typed input
@@ -40,11 +40,22 @@ export function useComposerScreen(
     }
     if (!xterm) return empty;
     const buf = xterm.buffer.active;
-    return {
-      bottom: buf.baseY === buf.viewportY,
-      lines: Array.from({ length: xterm.rows }, (_, i) => buf.getLine(buf.baseY + i)?.translateToString(true) ?? ""),
-    };
-  }, [nativeId, xterm]);
+    const rows = Array.from({ length: xterm.rows }, (_, i) => buf.getLine(buf.baseY + i));
+    const lines = rows.map(row => row?.translateToString(true) ?? "");
+    const result: Screen = { bottom: buf.baseY === buf.viewportY, lines };
+    // Retain physical rows for positioning, activity and approval checks.
+    // Rejoin only xterm-confirmed soft wraps for Antigravity's model editor.
+    if (cli === "agy" && rows.some(row => row?.isWrapped)) {
+      const logical: string[] = [];
+      rows.forEach((row, i) => {
+        const text = rows[i + 1]?.isWrapped ? row?.translateToString(false) ?? "" : lines[i];
+        if (row?.isWrapped && logical.length) logical[logical.length - 1] += text;
+        else logical.push(text);
+      });
+      result.editorLines = logical;
+    }
+    return result;
+  }, [nativeId, xterm, cli]);
 
   useEffect(() => {
     if (!visible || (!chat && !readStatus && (docked || nativeId == null))) return;

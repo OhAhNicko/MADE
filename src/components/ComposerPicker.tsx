@@ -103,7 +103,10 @@ export default function ComposerPicker({ terminalId, terminalType: cli, backend,
   const modelName = current?.name || agy?.name || active.replace(/^gpt-/, "GPT-").replace(/-[a-z]/g, s => s.toUpperCase()) ||
     (cli === "codex" ? "Codex" : cli === "claude" ? "Claude" : "Antigravity CLI");
   const options = current?.efforts ?? [];
-  const activeEffort = confirmed ? confirmed.choice.effort :
+  // Fixed Orchestrator IDs have no effort selector. A stale status line
+  // from the previous model must not add an effort to their label.
+  const activeEffort = cli === "agy" && current && !options.length ? undefined :
+    confirmed ? confirmed.choice.effort :
     agy?.effort || liveModel?.effort || (agy && current && agyVariant(current, active)?.effort) ||
     context?.effort || (same(state.launchedModel?.id, active) ? state.launchedModel?.effort : "");
   const level = [effort, activeEffort, current?.defaultEffort, "high"].find(e => e && options.includes(e)) ?? options[0] ?? "";
@@ -246,6 +249,7 @@ export default function ComposerPicker({ terminalId, terminalType: cli, backend,
       {activeEffort && <span>{effortName(activeEffort)}</span>}<LuChevronDown size={12}/>
     </button>
     {open && <div role="dialog" aria-label="Model and effort" data-mc-popup data-provider={cli} className="mc-model-dialog"
+      style={cli === "agy" ? { "--mc-model-count": models.length || 5 } as React.CSSProperties : undefined}
       onKeyDown={e => {
         if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setOpen(false); }
       }}>

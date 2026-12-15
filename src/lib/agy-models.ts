@@ -13,15 +13,29 @@ export function agyLabel(label: string) {
   };
 }
 
-/** Keep CLI order. The listing has no release dates. Group before limiting
- * so a model with four levels uses one row and all four remain selectable. */
+// agy models lists executable IDs and labels without dates. Use the
+// Antigravity launch order for Gemini and Anthropic's model launch dates for
+// Claude. Within each release, prefer the stronger coding option. Argon's
+// Orchestrator has no separate date, so group it with the original rollout.
+// https://antigravity.google/docs/changelog/?tab=cli
+// https://www.anthropic.com/claude-sonnet-5-5 and /claude-opus-5-5
+const pickerOrder = [
+  "Gemini 4 Neon", "Orchestrator (Neon)",                       // Nov 18, 2026
+  "Orchestrator (Carbon)", "Gemini 4 Hydrogen", "Orchestrator (Argon)", // Nov 12
+  "Gemini 4 Carbon",                                           // Nov 10
+  "Gemini 4 Argon",                                            // Oct 13
+  "Claude Sonnet 5.5",                                         // Sep 28
+  "Claude Opus 5.5",                                           // Sep 22
+].map(clean);
+
+/** Never invent a model ID or an effort level for a missing family. */
 export function agyModels(entries: AgyEntry[]): ComposerModel[] {
   const families = new Map<string, ComposerModel>();
   for (const item of entries) {
     if (!validSlug(item.id) || typeof item.name !== "string" || !item.name.trim()) continue;
     const { name, effort } = agyLabel(item.name.trim());
-    if (/^orchestrator(?:\s|$)/i.test(name) || /(?:^|-)orchestrator(?:-|$)/i.test(item.id)) continue;
     const key = clean(name);
+    if (!pickerOrder.includes(key)) continue;
     let family = families.get(key);
     if (!family) {
       family = { id: item.id, name, efforts: [], defaultEffort: effort };
@@ -32,9 +46,10 @@ export function agyModels(entries: AgyEntry[]): ComposerModel[] {
       (family.variants ??= []).push({ ...item, effort });
     }
   }
-  return Array.from(families.values()).slice(0, 5).map(model => ({
-    ...model, efforts: order.filter(level => model.efforts.includes(level)),
-  }));
+  return pickerOrder.flatMap(key => {
+    const model = families.get(key);
+    return model ? [{ ...model, efforts: order.filter(level => model.efforts.includes(level)) }] : [];
+  });
 }
 
 export function agyVariant(model: ComposerModel, value: string) {
@@ -50,6 +65,7 @@ export function activeAgyModel(models: ComposerModel[], value: string) {
 /** A level choice must use the exact variant returned by this account.
  * In particular, "xhigh" from Neon must never carry over to Carbon. */
 export function agySelection(model: ComposerModel, selected?: string) {
+  if (selected && !model.efforts.includes(selected)) return;
   const variant = model.variants?.find(v => v.effort === (selected ?? model.defaultEffort));
   if (model.variants?.length && !variant) return;
   return { id: variant?.id ?? model.id, name: variant?.name ?? model.name, effort: variant?.effort };

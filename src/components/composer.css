@@ -178,8 +178,12 @@
   background: #0c0c0c; box-shadow: 0 15px 40px #0006; overflow: hidden;
 }
 .mc-picker .mc-model-dialog[data-provider="agy"] {
-  /* Search + five model families + effort rail. */
-  height: min(258px, 100cqh - 85px);
+  /* Keep the search field still while filtering. Short panes scroll the list. */
+  --mc-picker-chrome: 38px;
+  height: min(calc(var(--mc-model-count) * 36px + var(--mc-picker-chrome)), 100cqh - 85px);
+}
+.mc-picker .mc-model-dialog[data-provider="agy"]:has(.mc-effort) {
+  --mc-picker-chrome: 78px;
 }
 .mc-model-dialog label, .mc-catalog, .mc-effort { display: flex; }
 .mc-model-dialog label { gap: 8px; align-items: center; padding: 0 11px; height: 36px; flex-shrink: 0; border-bottom: 1px solid #242424; color: var(--mc-dim); }
