@@ -83,8 +83,10 @@ test("the final review needs its own receipt, explicit suite status, checks and 
   const failure=observeQueue(dispatched(q),[answer(q,"FAIL","Checks: npm test failed\nReview: flaky integration")]);
   assert.equal(failure.suite.status,"fail");
   const missing = observeQueue(dispatched({...q, retries:2}),[user(q),{role:"complete",text:""}]);
-  assert.ok(missing.paused);
-  assert.ok(!missing.ended);
+  assert.ok(!missing.paused);
+  assert.ok(missing.ended);
+  assert.equal(missing.suite.status,"blocked");
+  assert.match(queueReport(missing),/Needs review/);
   assert.match(queueReport(failure),/\*\*FAIL\*\*/);
 });
 
@@ -93,7 +95,8 @@ test("a completed item stays complete on retry and recovery never replays automa
   const sent=dispatched(a);
   const paused=pauseQueue(sent,"Paused");
   assert.ok(!activeQueue(paused));
-  const resumed=resumeQueue(paused,"new");
+  assert.throws(()=>resumeQueue(paused,"new"),/destination conversation/);
+  const resumed=resumeQueue(paused,"new",Date.now(),true);
   assert.equal(resumed.results.length,1);
   assert.match(queueRequest(resumed),/existing work first/);
   assert.notEqual(receipt(resumed),receipt(sent));

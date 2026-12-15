@@ -63,12 +63,23 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
     } catch (e) { setMessage("Could not export the report. " + String(e)); }
   }
   async function resume() {
-    if (run?.sent && !await confirmAction({
+    if (queue.differentConversation) {
+      const verified = run?.sessionId;
+      if (!await confirmAction({
+        title: "Resume in this conversation?",
+        detail: (verified
+          ? "This pane is not verified as the original conversation."
+          : "The original conversation could not be verified.") +
+          " Continuing here sends the remaining prompts, earlier results and notes to this conversation. Completed items stay checked." +
+          (run?.sent ? " Check that the earlier turn has stopped." : ""),
+        confirmLabel: "Resume here",
+      })) return;
+    } else if (run?.sent && !await confirmAction({
       title: "Resume the unfinished turn?",
       detail: "Check that the agent has stopped. MADE will ask it to inspect existing work and continue only the unfinished item.",
       confirmLabel: "Resume",
     })) return;
-    queue.resume();
+    queue.resume(queue.differentConversation);
   }
   return <>
   <section className="mq" aria-label="Prompt list progress" data-ctx-surface="composer-chat" data-ctx-label={report}>
@@ -102,7 +113,7 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
       <summary>
         {run.suite ? (run.suite.status === "pass" ? <LuCheck className="mq-done"/> : <LuCircleAlert className="mq-problem"/>)
           : active && !waiting ? <LuLoaderCircle className="mq-spin"/> : <LuCircle/>}
-        <span>Focused test suite</span><small>{run.suite ? { pass: "Passed", fail: "Failed", blocked: "Blocked" }[run.suite.status] : (active ? stage : "Paused")}</small><LuChevronDown className="mq-chevron"/>
+        <span>Focused test suite</span><small>{run.suite?.issue ? "Needs review" : run.suite ? { pass: "Passed", fail: "Failed", blocked: "Blocked" }[run.suite.status] : (active ? stage : "Paused")}</small><LuChevronDown className="mq-chevron"/>
       </summary>
       <div className="mq-detail">{suite && run.suite ? <>
         <div>{suite.summary}</div>
@@ -110,7 +121,7 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
         {suite.caveat && <div className="mq-caveat">{suite.caveat}</div>}
         <details className="mq-evidence">
           <summary>Technical details<LuChevronDown className="mq-chevron"/></summary>
-          <ComposerReply row={{ role: "assistant", text: run.suite.body }} target={links}/>
+          <ComposerReply row={{ role: "assistant", text: run.suite.issue && run.unverified ? run.unverified : run.suite.body }} target={links}/>
         </details>
       </> : "Checking the combined changes across affected files and features."}</div>
     </details>}
@@ -126,7 +137,8 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
     <div role="status" aria-live="polite">
       {activity && <p>{activity}</p>}
       {(run.paused || notice || error) && <p>{error || run.paused || notice}</p>}
-      {waiting && <p>{run.retryReason} · Retry {run.retries}/2 at {new Date(run.retryAt!).toLocaleString()}</p>}
+      {waiting && <p>{run.retryReason} · Retry {run.retries}/{run.correction ? 1 : 2} at {new Date(run.retryAt!).toLocaleString()}</p>}
+      {run.paused && queue.differentConversation && <p>Original conversation not verified. Resuming here requires confirmation.</p>}
       {run.paused && !permitted && <p>{!state.ready ? "Waiting for the agent to start." : "Choose Auto or Full access in Permissions before resuming."}</p>}
       {message && <p>{message}</p>}
     </div>

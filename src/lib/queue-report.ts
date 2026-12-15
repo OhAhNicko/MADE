@@ -130,6 +130,7 @@ export function describeTask(result: ItemResult) {
 
 export function describeSuite(suite: Suite) {
   const values = fields(suite.body);
+  if (suite.issue) return { summary: "Needs review", review: suite.issue, caveat: "", decisions: decisions(values) };
   const rawChecks = read(values, "checks");
   const review = read(values, "review");
   const explicit = read(values, "caveat");

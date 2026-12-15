@@ -124,6 +124,7 @@ test("checkpoints retain notes without splitting paragraphs into tasks",()=>{
 test("live steering rechecks the busy editor and refuses approvals and unknown shortcuts",async()=>{
   const frame=(...lines)=>({bottom:true,lines});
   const codex=value=>frame("Working (esc to interrupt)","› "+value,"tab to queue message");
+  const combined=(...lines)=>frame(...lines,"────────","esc to interrupt · tab to queue message");
   const agy=(value,shortcut)=>frame("────────","> "+value,"────────","esc to cancel · "+shortcut+" · auto · Gemini");
   const message=steeringRequest(withQueueNote(start(run()),text));
   const io=(...frames)=>{
@@ -134,6 +135,7 @@ test("live steering rechecks the busy editor and refuses approvals and unknown s
   const draft="[Pasted text #1 +2 lines]";
   for (const [cli,before,after,key] of [
     ["codex",codex(""),codex(draft),"\r"],
+    ["codex",combined("› "),combined("› "+draft),"\r"],
     ["agy",agy("","alt+m send now"),agy(draft,"alt+m send now"),"\x1bm"],
     ["agy",agy("","alt+m to queue"),agy(draft,"alt+m to queue"),"\r"],
   ]) {
@@ -151,6 +153,11 @@ test("live steering rechecks the busy editor and refuses approvals and unknown s
   assert.equal(await steer("agy",message,changed,"queue"),"review");
   assert.equal(changed.writes.length,1);
   assert.ok(!canSteer("codex",codex("unsent")));
+  assert.ok(!canSteer("codex",combined("› ","my draft")));
+  assert.ok(!canSteer("codex",combined("› my draft")));
+  const edited=io(combined("› "),combined("› "+draft,"my draft"));
+  assert.equal(await steer("codex",message,edited),"review");
+  assert.equal(edited.writes.length,1);
   assert.ok(!canSteer("claude",frame("❯ ","esc to interrupt")));
   const approval=io(codex(""),frame("Allow this command? [y/N]"));
   assert.equal(await steer("codex",message,approval),"review");

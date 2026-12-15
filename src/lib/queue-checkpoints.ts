@@ -1,13 +1,39 @@
 import type { PromptQueue } from "./prompt-queue.ts";
 import { listError } from "./prompt-list.ts";
+import { verifiedSuite } from "./queue-evidence.ts";
 
 // A run can outlive a session or pane id. Partition by workspace, agent and
 // backend, then use pane/session identity to select the initial dashboard.
 const prefix = (scope: string) => "made.queue.v1:" + scope + ":";
-export interface Checkpoint { pane: string; run: PromptQueue }
+export interface Checkpoint { pane: string; run: PromptQueue; runningIn?: string }
+
+// All workspace panes share the main webview. A live owner, never the
+// last persisted pane id, distinguishes running work from a crash recovery.
+export const queueOwners = new Map<string, string>();
+const listeners = new Set<(id: string, pane?: string) => void>();
+export function watchQueues(listener: (id: string, pane?: string) => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+export function runningPane(id: string) {
+  for (const [pane, active] of queueOwners) if (active === id) return pane;
+}
+export function publishQueue(pane: string, run?: PromptQueue) {
+  const previous = queueOwners.get(pane);
+  if (run && !run.ended && !run.paused) queueOwners.set(pane, run.id);
+  else queueOwners.delete(pane);
+  const id = run?.id ?? previous;
+  if (id) for (const listener of listeners) listener(id, pane);
+}
 
 function valid({ run, pane }: Checkpoint) {
   return typeof pane === "string" && run && /^[a-f0-9-]{36}$/.test(run.id)
+    && (run.sessionId === undefined || typeof run.sessionId === "string")
+    && (run.correction === undefined || (typeof run.correction === "string" && !listError(run.correction)))
+    && (run.choices === undefined || (Array.isArray(run.choices) && run.choices.every(c =>
+      Number.isInteger(c?.item) && typeof c.question === "string" && typeof c.selected === "string"
+      && Array.isArray(c.alternatives) && c.alternatives.every(option => typeof option === "string")
+      && !listError([c.question, c.selected, ...c.alternatives].join("\n")))))
     && Array.isArray(run.prompts) && run.prompts.length > 0
     && run.prompts.every(text => typeof text === "string" && text.trim())
     && !listError(run.prompts.join("\n\n"))
@@ -21,7 +47,8 @@ function valid({ run, pane }: Checkpoint) {
     && run.results.every(row => ["done", "blocked"].includes(row?.status)
       && typeof row.body === "string" && !listError(row.body))
     && (!run.suite || (run.results.length === run.prompts.length
-      && ["pass", "fail", "blocked"].includes(run.suite.status) && typeof run.suite.body === "string"))
+      && ["pass", "fail", "blocked"].includes(run.suite.status) && typeof run.suite.body === "string"
+      && (run.suite.issue === undefined || typeof run.suite.issue === "string")))
     && !!run.ended === !!run.suite
     && Number.isSafeInteger(run.started) && Number.isSafeInteger(run.itemStarted)
     && Number.isSafeInteger(run.attempt) && run.attempt > 0 && Number.isSafeInteger(run.retries)
@@ -36,7 +63,9 @@ export function checkpoints(scope: string, storage: Storage = localStorage) {
     try {
       const row = JSON.parse(storage.getItem(key) ?? "null") as Checkpoint;
       if (!row || !valid(row) || key !== prefix(scope) + row.run.id) continue;
-      if (!row.run.ended && !row.run.paused)
+      row.runningIn = runningPane(row.run.id);
+      if (row.run.suite) row.run.suite = verifiedSuite(row.run.suite);
+      if (!row.runningIn && !row.run.ended && !row.run.paused)
         row.run.paused = "Saved checkpoint. Review the current item before resuming.";
       saved.push(row);
     } catch { /* An incomplete entry must not hide other intact runs. */ }
@@ -45,15 +74,15 @@ export function checkpoints(scope: string, storage: Storage = localStorage) {
 }
 
 export function saveQueue(scope: string, pane: string, run: PromptQueue, storage: Storage = localStorage) {
+  const owner = runningPane(run.id);
+  if (owner && owner !== pane) throw new Error("This run belongs to another pane.");
   // localStorage replaces a single record atomically. Fail before any PTY
   // dispatch if storage is unavailable or the checkpoint would exceed quota.
   storage.setItem(prefix(scope) + run.id, JSON.stringify({ pane, run }));
 }
 
 export function forgetQueue(scope: string, id: string, storage: Storage = localStorage) {
+  if (runningPane(id)) return;
   storage.removeItem(prefix(scope) + id);
+  for (const listener of listeners) listener(id);
 }
-
-// Keep active panes out of automatic hibernation during long tool calls and
-// quota waits. Never attach a second runner to the same checkpoint.
-export const queueOwners = new Map<string, string>();

@@ -1,10 +1,12 @@
 import type { ChatMessage } from "./composer-turns";
 import type { TerminalType } from "../types";
 import { listError } from "./prompt-list.ts";
-import { finalAnswerText, reportFields } from "./queue-report.ts";
+import { describeSuite, describeTask, finalAnswerText, reportFields } from "./queue-report.ts";
+import { passIssue, verifiedSuite } from "./queue-evidence.ts";
+import { routineQuestion, type RoutineChoice } from "./queue-events.ts";
 
 export type ItemResult = { status: "done" | "blocked"; body: string; duration: number; unverified?: string };
-export type Suite = { status: "pass" | "fail" | "blocked"; body: string };
+export type Suite = { status: "pass" | "fail" | "blocked"; body: string; issue?: string };
 export type QueueOptions = { team: boolean; awake: boolean };
 export interface QueueNote {
   text: string;
@@ -31,6 +33,8 @@ export interface PromptQueue extends QueueOptions {
   estimate?: number;
   candidate?: string;
   unverified?: string;
+  correction?: string;
+  choices?: RoutineChoice[];
   notes?: QueueNote[];
   // Number of notes included in the outstanding request. Notes added
   // later require acknowledgment before this item can be checked off.
@@ -63,7 +67,7 @@ export function withQueueNote(run: PromptQueue, input: string): PromptQueue {
   // A note arriving between a malformed reply and its report-only retry
   // needs a real adjustment turn, not just another copy of the report.
   return !run.sent && run.mode === "report"
-    ? { ...run, notes, mode: "implement", followUp: true }
+    ? { ...run, notes, mode: "implement", followUp: true, correction: undefined }
     : { ...run, notes };
 }
 
@@ -105,7 +109,7 @@ export function queueRequest(run: PromptQueue): string {
     : "Implement this one prompt fully. Run focused checks where useful, fix regressions and retest. If it depends on blocked work or remains blocked after reasonable attempts, explain the blocker and how to unblock it. Do not start another item.";
   const format = review
     ? `${marker} PASS (or FAIL or BLOCKED)
-Checks: one sentence with test counts, scope and outcome, no commands or paths
+Checks: final run only, N/N tests passed or the actual failed/blocked counts and affected scope, no commands or paths
 Review: one short sentence on remaining risks, fixes or corrections to test steps
 Caveat: skipped checks, pre-existing errors or limitations, or none`
     : `${marker} DONE (or BLOCKED)
@@ -122,10 +126,13 @@ Alternative: one specific alternative
 Change: how to switch later`;
   return [
     `${marker} · ${task}`,
-    run.mode === "report"
+    "This is an unattended run. Resolve routine decisions yourself using your recommended reversible choice. Do not pause to ask the user or present a choice menu. Record the choice, reasoning and alternatives for review afterward. Stay within authorized permissions. If a necessary action is not authorized, use a safe alternative or report the item BLOCKED so independent work can continue.",
+    review && run.correction
+      ? `Correct the verification report once using the existing evidence. ${run.correction} Do not edit files or repeat work. Provide the actual final test counts or the exact check and outcome. Report FAIL for unresolved failures and BLOCKED if tests were not run or cannot be verified.`
+      : run.mode === "report"
       ? "Your previous reply lacked the required result. Only return the missing report for that same task from the available evidence. Do not repeat work. If uncertain use BLOCKED."
       : [team, work, run.mode === "recover" && "This is a retry. Inspect existing work first and resume only what is unfinished. Never repeat irreversible actions.",
-        "Respect permissions, preserve unrelated work and limit changes to the requested scope. Choose recommended routine options yourself. During substantial work, post occasional public estimates on a line like Progress: 40% when supported."].filter(Boolean).join(" "),
+        "Preserve unrelated work and limit changes to the requested scope. During substantial work, post occasional public estimates on a line like Progress: 40% when supported."].filter(Boolean).join(" "),
     prior && run.mode !== "report" && "Recorded earlier outcomes for context only:\n" + prior,
     !review && run.mode !== "report" && "Requested work:\n" + run.prompts[run.results.length],
     notes && "User clarifications for this and remaining tasks, in order. Later clarifications take precedence where relevant:\n" + notes,
@@ -154,6 +161,7 @@ export function queueReport(run: PromptQueue): string {
       return `## ${i + 1}. ${heading(text)}\n\n${result ? "**" + result.status.toUpperCase() + "**\n\n" + body : "Unverified"}`;
     }),
     "## Final focused suite\n\n" + (run.suite ? "**" + run.suite.status.toUpperCase() + "**\n\n" + run.suite.body : "Awaiting verification"),
+    run.suite?.issue && run.unverified && "### Unverified agent response\n\n" + run.unverified,
   ].filter(Boolean).join("\n\n") + "\n";
 }
 
@@ -161,15 +169,34 @@ export function pauseQueue(run: PromptQueue, reason: string): PromptQueue {
   return { ...run, paused: reason };
 }
 
-export function resumeQueue(run: PromptQueue, sessionId?: string, now = Date.now()): PromptQueue {
+export function requiresConversationChoice(run: PromptQueue, sessionId?: string) {
+  return !run.sessionId || run.sessionId !== sessionId;
+}
+
+export function resumeQueue(run: PromptQueue, sessionId?: string, now = Date.now(), confirmed = false): PromptQueue {
   if (run.ended) return run;
-  const resume = run.sent || (run.sessionId && run.sessionId !== sessionId);
+  if (!confirmed && requiresConversationChoice(run, sessionId)) throw new Error("Confirm the destination conversation first.");
+  const resume = run.sent || requiresConversationChoice(run, sessionId);
   return { ...run, sessionId, paused: undefined, retries: 0, sent: undefined, candidate: undefined, steering: undefined,
     received: false, attempt: run.attempt + 1, mode: resume ? "recover" : run.mode,
     retryAt: run.retryAt && run.retryAt > now ? run.retryAt : undefined };
 }
 
+function needsReview(run: PromptQueue, issue: string, now: number, reply?: string): PromptQueue {
+  const reports = [run.unverified, reply?.slice(0, 4000)].filter(Boolean);
+  return {
+    ...run, ended: now, paused: undefined, correction: undefined, sent: undefined, received: false,
+    retryAt: undefined, retryReason: undefined, candidate: undefined, estimate: undefined, steering: undefined,
+    unverified: [...new Set(reports)].join("\n\n") || undefined,
+    suite: { status: "blocked", issue, body: recordChoices(run, "Checks: Unverified\nReview: " + issue) },
+  };
+}
+
 export function retryQueue(run: PromptQueue, reason: string, when: number, reportOnly = false): PromptQueue {
+  if (inReview(run) && run.correction && !pendingNotes(run) && run.sent && run.received)
+    return needsReview(run, run.correction, Date.now(), run.candidate);
+  if (inReview(run) && run.retries >= 2 && reportOnly)
+    return needsReview(run, "The agent did not return a verifiable final report.", Date.now(), run.candidate);
   if (run.retries >= 2) return pauseQueue(run, reason + " Automatic retries exhausted.");
   return { ...run, sent: undefined, received: false, candidate: undefined, estimate: undefined, steering: undefined,
     retryAt: when, retries: run.retries + 1, retryReason: reason, attempt: run.attempt + 1,
@@ -181,11 +208,39 @@ function normalize(text: string) {
     line.trim().replace(/^[#*\x60 ]+|[*\x60]+$/g, "").replace(/^([\w ]+):\*\*\s*/, "$1: ")).join("\n");
 }
 
+// A confirmed delivery followed by a persistently idle editor has the same
+// bounded report recovery as a completed turn with no usable final reply.
+// Never treat a progress fragment as proof of completion.
+export function missingQueueReply(run: PromptQueue, now: number): PromptQueue {
+  if (!activeQueue(run) || !run.sent || !run.received) return run;
+  return finish(run, "", now);
+}
+
+function recordChoices(run: PromptQueue, body: string) {
+  for (const choice of run.choices ?? []) {
+    if (choice.item !== run.results.length) continue;
+    const blocks = body.split(/(?=^Decision:)/im);
+    const existing = blocks.findIndex(block => reportFields(block)("decision") === choice.question);
+    const block = existing === -1 ? "Decision: " + choice.question : blocks[existing];
+    const field = reportFields(block);
+    const lines = [block.trimEnd()];
+    if (!field("selected")) lines.push("Selected: " + choice.selected);
+    if (!field("reason")) lines.push("Reason: The agent recommended this option during the run.");
+    const options = [field("alternative"), field("alternatives")].join("\n").split(/\n|\s+\|\s+/);
+    for (const option of choice.alternatives) {
+      if (!options.includes(option)) lines.push("Alternative: " + option);
+    }
+    blocks[existing === -1 ? blocks.length : existing] = lines.join("\n");
+    body = blocks.map(block => block.trimEnd()).join("\n");
+  }
+  return body;
+}
+
 function finish(run: PromptQueue, response: string, now: number): PromptQueue {
   if (pendingNotes(run)) {
     // This result predates a new note. Keep the same task and roll over
     // the receipt so a delayed result cannot advance the clarification.
-    return { ...run, sent: undefined, received: false, followUp: true, mode: "implement", steering: undefined,
+    return { ...run, sent: undefined, received: false, followUp: true, mode: "implement", steering: undefined, correction: undefined,
       attempt: run.attempt + 1, retries: 0, estimate: undefined, candidate: undefined, unverified: undefined };
   }
   const [first, ...lines] = normalize(response).split("\n");
@@ -197,26 +252,37 @@ function finish(run: PromptQueue, response: string, now: number): PromptQueue {
   let outcome = status[1]?.toLowerCase();
   let unverified: string | undefined;
   const checks = field("checks");
-  const missingEvidence = outcome === "pass" &&
-    (checks.length < 8 || /^(?:not run|none|skipped|unavailable|no tests|n\/a|actual commands)\b/i.test(checks));
-  if (!receiptOk || !checks || missingEvidence || body.length > 24000 || listError(body) ||
+  const issue = review && receiptOk && outcome === "pass" ? passIssue(body) : undefined;
+  if (!receiptOk || !checks || issue || body.length > 24000 || listError(body) ||
       (review ? !["pass", "fail", "blocked"].includes(outcome) || !field("review")
         : !["done", "blocked"].includes(outcome) || !field("result") ||
           (outcome === "done" && (!(field("test") || field("tests")) || !field("decision"))))) {
-    unverified = response.slice(0, 4000) || run.unverified;
-    if (run.retries < 2 || review) {
-      const reason = run.retries >= 2 ? "No verified suite result." : "Requesting the missing report";
-      return retryQueue({ ...run, unverified }, reason, now + 1500, true);
+    unverified = response.slice(0, 4000) || run.candidate?.slice(0, 4000) || run.unverified;
+    if (review && run.correction) {
+      return needsReview(run, issue || run.correction, now, unverified);
+    }
+    if (review && receiptOk && outcome === "pass") {
+      const correction = issue || "The PASS report is incomplete.";
+      const retry = retryQueue({ ...run, retries: 0, unverified }, "Checking test evidence", now + 1500, true);
+      return { ...retry, correction };
+    }
+    if (review && run.retries >= 2)
+      return needsReview(run, "The agent did not return a verifiable final report.", now, response);
+    if (run.retries < 2) {
+      if (!review && !receiptOk && run.received && run.mode !== "report" && routineQuestion(response || run.candidate || ""))
+        return retryQueue({ ...run, unverified }, "Continuing with the agent’s recommendation", now + 1500);
+      return retryQueue({ ...run, unverified }, "Requesting the missing report", now + 1500, true);
     }
     // The turn explicitly ended but even the report-only follow-ups were
     // incomplete. Continue independent tasks without inventing success.
     outcome = "blocked";
     body = "Result: Could not verify the agent’s reply. Inspect the changes before retrying.\nChecks: unverified";
   }
-  const clean: PromptQueue = { ...run, received: false, sent: undefined, candidate: undefined, followUp: false,
+  body = recordChoices(run, body);
+  const clean: PromptQueue = { ...run, received: false, sent: undefined, candidate: undefined, followUp: false, correction: undefined,
     unverified: undefined, estimate: undefined, retries: 0, mode: "implement", attempt: 1, retryAt: undefined, retryReason: undefined };
   if (review) {
-    return { ...clean, ended: now, suite: { status: outcome as Suite["status"], body } };
+    return { ...clean, ended: now, paused: undefined, suite: { status: outcome as Suite["status"], body } };
   }
   return { ...clean, itemStarted: now, results: [...run.results,
     { status: outcome as ItemResult["status"], body, unverified, duration: Math.max(0, now - run.itemStarted) }] };
@@ -264,16 +330,32 @@ export function observeQueue(run: PromptQueue, messages: readonly ChatMessage[],
   return next;
 }
 
+// After a handoff the old conversation no longer owns the checklist.
+// Keep its useful outcome without reviving progress or an unchecked PASS.
+function earlierReply(status: string, body: string) {
+  const field = reportFields(body);
+  if (status === "DONE" || (status === "BLOCKED" && field("result"))) {
+    if (!field("result")) return "Task report needs review.";
+    const task = describeTask({ body, status: status === "DONE" ? "done" : "blocked", duration: 0 });
+    return (status === "BLOCKED" ? "Blocked · " : "") + task.result;
+  }
+  const suite = verifiedSuite({ body, status: status === "PASS" ? "pass" : status === "FAIL" ? "fail" : "blocked" });
+  const report = describeSuite(suite);
+  return [report.summary, report.review, report.caveat].filter(Boolean).join("\n\n");
+}
+
 /** Keep the queue protocol out of Chat and its turn rail. The raw rows
  * still go to the observer, with all command output visible in Terminal. */
 export function visibleQueueChat(rows: ChatMessage[], id?: string, anchor?: ChatMessage): ChatMessage[] {
   let own = false;
+  let earlier = false;
   let placed = false;
   const visible: ChatMessage[] = [];
   for (const row of rows) {
     if (row.role === "user") {
       const match = /^MQ-([a-f0-9]{8})-\d+-\d+ · (Task \d+ of \d+|Final verification|Note \d+)/.exec(row.text);
       own = !!match && match[1] === id?.slice(0, 8);
+      earlier = !!match && !own;
       if (own && anchor && !placed) {
         visible.push(anchor);
         placed = true;
@@ -284,9 +366,11 @@ export function visibleQueueChat(rows: ChatMessage[], id?: string, anchor?: Chat
       }
     }
     if (own) continue;
-    if (row.role === "assistant" && /^MQ-[a-f0-9]{8}-\d+-\d+ (DONE|BLOCKED|PASS|FAIL)\b/.test(row.text)) {
+    if (earlier && row.role === "assistant" && /^Progress:\s*\d+%\s*$/i.test(row.text)) continue;
+    const reply = row.role === "assistant" && /^MQ-[a-f0-9]{8}-\d+-\d+ (DONE|BLOCKED|PASS|FAIL)\b/.exec(row.text);
+    if (reply) {
       if (!id || !row.text.startsWith("MQ-" + id.slice(0, 8) + "-"))
-        visible.push({ ...row, text: row.text.replace(/^MQ-\S+ /, "") });
+        visible.push({ ...row, text: earlierReply(reply[1], row.text.slice(reply[0].length).trim()) });
     } else visible.push(row);
   }
   return visible;

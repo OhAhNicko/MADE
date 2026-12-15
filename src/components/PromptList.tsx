@@ -5,6 +5,9 @@ import { saveMarkdown } from "../lib/queue-markdown";
 import { allowsPromptList } from "../lib/composer-permissions";
 import { confirmAction } from "../lib/prompt-modal";
 import { heading, type PromptQueue } from "../lib/prompt-queue";
+import { runningPane, watchQueues, type Checkpoint } from "../lib/queue-checkpoints";
+import { findAllTerminalLeaves } from "../lib/layout-utils";
+import { useAppStore } from "../store";
 import { appendPrompts, editablePrompts, listError, MAX_LIST_BYTES, parsePromptList, splitPrompts } from "../lib/prompt-list";
 import type { QueueController } from "../hooks/usePromptQueue";
 import { choosePermission, type PermissionTarget } from "./ComposerPermissions";
@@ -18,7 +21,8 @@ interface Props {
 
 export default function PromptList({ queue, target, ready, remote }: Props) {
   const { run, active } = queue;
-  const [history, setHistory] = useState<PromptQueue[] | null>(null);
+  const [history, setHistory] = useState<Checkpoint[] | null>(null);
+  const showingHistory = history !== null;
   const [team, setTeam] = useState(false);
   const [awake, setAwake] = useState(false);
   const permission = target.state.permission;
@@ -34,7 +38,7 @@ export default function PromptList({ queue, target, ready, remote }: Props) {
   const editor = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
     if (!open) return;
-    if (!history && !active) editor.current?.focus();
+    if (!showingHistory && !active) editor.current?.focus();
     else panel.current?.focus();
     function dismiss(event: PointerEvent) {
       if (confirming.current) return;
@@ -43,7 +47,15 @@ export default function PromptList({ queue, target, ready, remote }: Props) {
     }
     window.addEventListener("pointerdown", dismiss, true);
     return () => window.removeEventListener("pointerdown", dismiss, true);
-  }, [open, history, active]);
+  }, [open, showingHistory, active]);
+
+  useEffect(() => {
+    if (!open || !showingHistory) return;
+    return watchQueues(() => {
+      try { setHistory(queue.saved()); }
+      catch { setError("Could not refresh saved lists."); }
+    });
+  }, [open, showingHistory, queue.saved]);
 
   const validation = useMemo(() => listError(draft), [draft]);
   const { prompts, explicit } = useMemo(() => parsePromptList(validation ? "" : draft), [draft, validation]);
@@ -101,6 +113,23 @@ export default function PromptList({ queue, target, ready, remote }: Props) {
     catch { setError("Could not read saved lists."); }
   }
 
+  function openRun(item: PromptQueue) {
+    const owner = runningPane(item.id);
+    if (!owner) {
+      queue.select(item);
+      close();
+      return;
+    }
+    const store = useAppStore.getState();
+    const tab = store.tabs.find(t => t.layout && findAllTerminalLeaves(t.layout).some(leaf => leaf.terminalId === owner));
+    if (!tab) { setError("The active pane is unavailable."); return; }
+    close();
+    if (store.activeTabId !== tab.id) store.setActiveTab(tab.id);
+    requestAnimationFrame(() => window.dispatchEvent(new CustomEvent("made:focus-terminal", {
+      detail: { terminalId: owner, takeFocus: true },
+    })));
+  }
+
   async function remove(item: PromptQueue) {
     confirming.current = true;
     try {
@@ -137,12 +166,15 @@ export default function PromptList({ queue, target, ready, remote }: Props) {
       </header>
       {history ? <>
         {!history.length && <p>No saved runs for this workspace and agent.</p>}
-        {history.map(item => <div key={item.id} className="mq-history-row">
-          <button data-ctx-label={item.prompts[0]} onClick={() => { queue.select(item); close(); }}>
+        {history.map(({ run: item, runningIn }) => <div key={item.id} className="mq-history-row">
+          <button data-ctx-label={item.prompts[0]} onClick={() => openRun(item)}>
             <strong>{heading(item.prompts[0])}</strong>
-            <small>{new Date(item.started).toLocaleString()} · {item.results.length}/{item.prompts.length} · {item.suite?.status ?? "Paused"}</small>
+            <small>{new Date(item.started).toLocaleString()} · {item.results.length}/{item.prompts.length} · {runningIn
+              ? "Running · Go to pane" : item.suite
+                ? (item.suite.status === "pass" && item.results.every(r => r.status === "done") ? "Complete" : "Needs review")
+                : "Paused"}</small>
           </button>
-          <button aria-label="Delete saved run" onClick={() => remove(item)}><LuTrash2 size={14}/></button>
+          {!runningIn && <button aria-label="Delete saved run" onClick={() => remove(item)}><LuTrash2 size={14}/></button>}
         </div>)}
       </> : active && run ? <>
         <p>Send a note in Chat to clarify the current task and remaining prompts. Pausing stops new prompts after the current turn.</p>
@@ -182,9 +214,9 @@ export default function PromptList({ queue, target, ready, remote }: Props) {
           <label><input type="checkbox" checked={awake} onChange={e => setAwake(e.target.checked)}/>Keep awake</label>
         </div>
         {team && <p>The lead delegates independent work when supported and verifies the result. Otherwise it works solo.</p>}
-        {remote && <p>SSH uses visible terminal receipts. Missing replies pause the queue.</p>}
+        {remote && <p>SSH uses visible terminal receipts. Unconfirmed delivery pauses the queue.</p>}
         {permitted ? <>
-          <p>Uses this conversation, one prompt per turn, then a focused test review. Runs are saved locally.</p>
+          <p>Runs here one prompt at a time, then tests affected features. The agent makes routine choices and saves alternatives locally for review.</p>
           <footer>
             <small>{!ready ? "Check the terminal" : permission === "auto"
               ? "Auto · Some tools may still ask" : "Full access · Only run trusted prompts"}</small>

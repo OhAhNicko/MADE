@@ -434,7 +434,7 @@ export default function PromptComposer({
    */
   const submitInFlightRef = useRef(false);
   const queue = usePromptQueue({
-    scope: listKey, terminalId, terminalType, backend, sessionId, state, read, write, onSubmit,
+    scope: listKey, terminalId, terminalType, workingDir, backend, sessionId, state, read, write, onSubmit,
     busy: () => submitInFlightRef.current || modelBusy || state.permissionBusy || signingIn,
   });
   const permissionTarget = {

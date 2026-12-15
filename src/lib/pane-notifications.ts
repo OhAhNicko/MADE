@@ -22,6 +22,7 @@ import { findAllTerminalLeaves } from "./layout-utils";
 import { ensureProjectSound, playNotificationSound } from "./notification-sounds";
 import { toWslPath } from "./terminal-config";
 import { readSessionLastAssistantText } from "./sessions-index";
+import { queueOwners } from "./queue-checkpoints";
 import type { TerminalBackend, TerminalType } from "../types";
 
 /** Parity with the Rust scanner's NOTIFY_PAYLOAD_CAP. */
@@ -80,6 +81,7 @@ export interface PaneNotificationSource {
   backend?: TerminalBackend;
   serverId?: string;
   sessionResumeId?: string;
+  queueEvent?: "finished" | "permission";
 }
 
 /** How long to wait before the single snippet retry — end-of-turn transcript
@@ -91,13 +93,11 @@ const SNIPPET_RETRY_MS = 1000;
  * Desktop Windows grants this without a prompt; the dance is for API parity. */
 let osNotifGranted: boolean | null = null;
 
-export async function sendOsToast(title: string, body: string): Promise<void> {
+export async function sendOsToast(title: string, body: string, mayPrompt = true): Promise<void> {
   try {
     if (osNotifGranted === null) {
-      osNotifGranted = await isPermissionGranted();
-      if (!osNotifGranted) {
-        osNotifGranted = (await requestPermission()) === "granted";
-      }
+      if (await isPermissionGranted()) osNotifGranted = true;
+      else if (mayPrompt) osNotifGranted = (await requestPermission()) === "granted";
     }
     if (!osNotifGranted) {
       console.debug("[pane-notif] OS notification permission not granted");
@@ -132,6 +132,9 @@ export async function addPaneNotification(src: PaneNotificationSource): Promise<
   // Master switch (Settings > Terminal > Notifications). `?? true` because the
   // field is new — an older persisted store simply has no value yet.
   if (!(useAppStore.getState().notifEnabled ?? true)) return;
+  // A queue owns its own completion and blocker notifications. Do not
+  // surface every intermediate CLI turn or leak its internal receipts.
+  if (!src.queueEvent && queueOwners.has(src.terminalId)) return;
   const body = src.body.trim();
   if (!body) return;
 
@@ -152,9 +155,7 @@ export async function addPaneNotification(src: PaneNotificationSource): Promise<
 
   // Permission prompts carry their meaning in the OSC text itself ("Claude
   // needs your permission to use Bash") — there is no reply to snippet yet.
-  const kind: "permission" | "finished" = /permission/i.test(body)
-    ? "permission"
-    : "finished";
+  const kind = src.queueEvent ?? (/permission/i.test(body) ? "permission" : "finished");
 
   let displayBody = body;
   if (
@@ -207,6 +208,7 @@ export async function addPaneNotification(src: PaneNotificationSource): Promise<
     void sendOsToast(
       src.paneLabel ? `${projectName} · ${src.paneLabel}` : projectName,
       displayBody,
+      !src.queueEvent,
     );
   }
 

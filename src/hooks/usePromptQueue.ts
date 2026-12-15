@@ -2,19 +2,23 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import type { ComposerTarget } from "../components/ComposerPicker";
 import type { ChatMessage } from "../lib/composer-turns";
 import { inspectDialog } from "../lib/composer-dialog";
+import { loginPrompt } from "../lib/cli-login";
 import { allowsPromptList } from "../lib/composer-permissions";
 import { sessionPermission } from "../lib/session-permissions";
 import { readDefaults } from "../lib/composer-launch";
 import type { ModelDefaults } from "../lib/composer-models";
-import { checkpoints, forgetQueue, queueOwners, saveQueue } from "../lib/queue-checkpoints";
-import { activeQueue, dispatchTurn, newQueue, observeQueue, pauseQueue, queueRequest, receipt, resumeQueue, retryQueue, steeringRequest, withQueueNote,
+import { checkpoints, forgetQueue, publishQueue, runningPane, saveQueue, watchQueues } from "../lib/queue-checkpoints";
+import { activeQueue, dispatchTurn, missingQueueReply, newQueue, observeQueue, pauseQueue, queueRequest, receipt, requiresConversationChoice, resumeQueue, retryQueue, steeringRequest, withQueueNote,
   type PromptQueue, type QueueOptions } from "../lib/prompt-queue";
 import { canSteer, deliver, failureBanner, idleQueueEditor, liveQueueReply, recoverFailure, steer, workingReceipt,
   type Frame, type QueueWriter } from "../lib/queue-transport";
 import { useQueueAwake } from "./useQueueAwake";
+import { addPaneNotification } from "../lib/pane-notifications";
+import { blockerAlert, chooseRoutine, queueAlert, type QueueAlert } from "../lib/queue-events";
 
 interface Target extends Pick<ComposerTarget, "terminalType" | "terminalId" | "state" | "sessionId" | "backend"> {
   scope: string;
+  workingDir: string;
   read: () => Promise<Frame>;
   write: QueueWriter;
   busy: () => boolean;
@@ -23,13 +27,22 @@ interface Target extends Pick<ComposerTarget, "terminalType" | "terminalId" | "s
 
 function previous(target: Target) {
   try {
-    return checkpoints(target.scope).find(({ pane, run }) =>
-      run.sessionId && target.sessionId ? run.sessionId === target.sessionId : pane === target.terminalId)?.run ?? null;
+    return checkpoints(target.scope).find(({ pane, run, runningIn }) => !runningIn &&
+      (run.sessionId && target.sessionId ? run.sessionId === target.sessionId : pane === target.terminalId))?.run ?? null;
   } catch { return null; }
 }
 
 const deliveryDelay = 90_000;
 const unconfirmed = "Delivery unconfirmed. Check the terminal before retrying. No other prompts were sent.";
+
+function notify(target: Target, event?: QueueAlert) {
+  if (!event) return;
+  const { terminalId, terminalType, workingDir, backend } = target;
+  void addPaneNotification({
+    terminalId, terminalType, workingDir, backend, title: "Prompt list",
+    body: event.body, queueEvent: event.kind,
+  }).catch(() => { /* Notification availability never gates the run. */ });
+}
 
 export function usePromptQueue(target: Target) {
   const { terminalId, scope, sessionId, state } = target;
@@ -54,13 +67,21 @@ export function usePromptQueue(target: Target) {
     setRun(saved);
     setError("");
     setNotice("");
+    const unsubscribe = watchQueues((id, pane) => {
+      // Another pane resumed or deleted a checkpoint currently on display.
+      // A stale local copy must never overwrite that pane's newer results.
+      if (pane === terminalId || id !== current.current?.id || activeQueue(current.current)) return;
+      current.current = null;
+      setRun(null);
+    });
     return () => {
       alive.current = false;
-      queueOwners.delete(terminalId);
+      unsubscribe();
+      publishQueue(terminalId);
     };
   }, [scope, terminalId]);
 
-  const commit = useCallback((value: PromptQueue | null) => {
+  const commit = useCallback((value: PromptQueue | null, manual = false) => {
     if (!alive.current) return false;
     let next = value;
     if (next) {
@@ -73,8 +94,8 @@ export function usePromptQueue(target: Target) {
         next = pauseQueue(next, warning);
       }
     }
-    if (activeQueue(next)) queueOwners.set(terminalId, next.id);
-    else queueOwners.delete(terminalId);
+    if (!manual) notify(latest.current, queueAlert(current.current, next));
+    publishQueue(terminalId, next ?? undefined);
     current.current = next;
     setRun(next);
     setNotice("");
@@ -127,6 +148,7 @@ export function usePromptQueue(target: Target) {
     let timer: number;
     let idleSince = Date.now();
     let waitingForReply = 0;
+    const waitingAlert = blockerAlert();
     let preference: { note: string; mode: ModelDefaults["queuedMessages"] } | undefined;
     const valid = () => !stopped && alive.current && activeQueue(current.current)
       && current.current.id === activeId && binding.current()
@@ -152,14 +174,31 @@ export function usePromptQueue(target: Target) {
         commit(pauseQueue(value, "Permissions changed. Switch to Auto or Full access to resume."));
         return;
       }
+      const dialog = inspectDialog(frame.lines, cli);
+      if (dialog.kind !== "none" || loginPrompt(cli, frame.lines, true)) {
+        idleSince = now;
+        waitingForReply = 0;
+        const same = () => valid() && current.current === value && !io.busy() && !io.state.isPasting();
+        if (dialog.kind === "question" && value.sent && value.received &&
+            !value.choices?.some(c => c.item === value.results.length && c.question === dialog.question)) {
+          const choice = await chooseRoutine(cli, frame, value.results.length,
+            { current: same, read: io.read, write: io.write });
+          if (!same()) return;
+          if (choice) {
+            waitingAlert(false, now);
+            commit({ ...value, choices: [...(value.choices ?? []), choice] });
+            return;
+          }
+        }
+        notify(io, waitingAlert(true, now));
+        setNotice("Waiting for your response in the terminal");
+        return;
+      }
+      waitingAlert(false, now);
       if (value.sent) {
         idleSince = now;
         const idle = idleQueueEditor(cli, frame);
         if (!idle) waitingForReply = 0;
-        if (inspectDialog(frame.lines, cli).kind !== "none") {
-          setNotice("Waiting for your response in the terminal");
-          return;
-        }
         if (!value.received && workingReceipt(value, frame)) {
           commit({ ...value, received: true });
           return;
@@ -206,16 +245,14 @@ export function usePromptQueue(target: Target) {
         // A missing log entry never counts as success. Ask for the report
         // only after delivery was acknowledged and the editor stayed idle.
         if (idle && value.received && now - waitingForReply >= deliveryDelay) {
-          commit(retryQueue(value, "Missing final reply", now + 1500, true));
+          commit(missingQueueReply(value, now));
           return;
         }
         setNotice("");
         return;
       }
       if (io.busy() || io.state.isPasting() || !idleQueueEditor(cli, frame)) {
-        const blocked = inspectDialog(frame.lines, cli).kind !== "none";
-        if (blocked) setNotice("Waiting for your response in the terminal");
-        else if (now - idleSince > 90_000) commit(pauseQueue(value, "Could not verify an empty agent input. Check the terminal."));
+        if (now - idleSince > 90_000) commit(pauseQueue(value, "Could not verify an empty agent input. Check the terminal."));
         else setNotice("Waiting for an empty agent input…");
         return;
       }
@@ -254,7 +291,7 @@ export function usePromptQueue(target: Target) {
 
   function arm(next: PromptQueue) {
     if (activeQueue(current.current) || !state.isCurrent() || state.permissionBusy || !allowsPromptList(state.permission)) return false;
-    if ([...queueOwners.values()].includes(next.id)) {
+    if (runningPane(next.id)) {
       setError("This list is already running in another pane.");
       return false;
     }
@@ -262,6 +299,7 @@ export function usePromptQueue(target: Target) {
     return commit(next);
   }
 
+  const savedRuns = useCallback(() => checkpoints(scope), [scope]);
   return {
     run, active, power, notice, error, observe,
     addNote: (text: string) => {
@@ -275,22 +313,35 @@ export function usePromptQueue(target: Target) {
     start: (prompts: string[], options: QueueOptions) => arm(newQueue(prompts, options, sessionId)),
     pause: () => {
       if (activeQueue(current.current))
-        commit(pauseQueue(current.current, "Paused. The current agent turn can still finish."));
+        commit(pauseQueue(current.current, "Paused. The current agent turn can still finish."), true);
     },
-    resume: () => {
+    differentConversation: !!run && requiresConversationChoice(run, sessionId),
+    resume: (confirmed = false) => {
       const saved = current.current;
-      return !!saved && !saved.ended && arm(resumeQueue(saved, sessionId));
+      if (!saved || saved.ended || saved !== run || latest.current.sessionId !== sessionId || !state.isCurrent()) return false;
+      if (requiresConversationChoice(saved, sessionId) && !confirmed) return false;
+      return arm(resumeQueue(saved, sessionId, Date.now(), confirmed));
     },
-    saved: () => checkpoints(scope).map(row => row.run),
-    select: (saved: PromptQueue | null) => {
+    saved: savedRuns,
+    select: (snapshot: PromptQueue | null) => {
       if (activeQueue(current.current)) return;
+      // The pane may have finished, moved or closed since this row rendered.
+      // Never arm the driver by mounting a stale active snapshot.
+      let saved: PromptQueue | null = null;
+      if (snapshot) {
+        try {
+          const entry = savedRuns().find(row => row.run.id === snapshot.id);
+          if (!entry || entry.runningIn || activeQueue(entry.run)) return;
+          saved = entry.run;
+        } catch { setError("Could not read the saved run."); return; }
+      }
       current.current = saved;
       setRun(saved);
       setError("");
       setNotice("");
     },
     forget: (id: string) => {
-      if ([...queueOwners.values()].includes(id)) return;
+      if (runningPane(id)) return;
       forgetQueue(scope, id);
       if (current.current?.id === id) { current.current = null; setRun(null); }
     },

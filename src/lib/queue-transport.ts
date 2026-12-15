@@ -42,7 +42,7 @@ function input(cli: TerminalType, frame: Frame, steering = false) {
       // Only the last editor can receive input. A blank first line may
       // still have a multiline draft or text after a pasted chip.
       const footer = lines.findIndex((line, n) => n > i && (codexFooterRow.test(line) ||
-        (steering && /^(?:tab to queue|enter to steer)\b/i.test(line))));
+        (steering && /^(?:esc to interrupt\s+·\s+)?(?:tab to queue|enter to steer)\b/i.test(line))));
       if (footer < 0) return;
       const body = lines.slice(i + 1, footer).filter(Boolean);
       if (/^[─━═]{3,}$/u.test(body[body.length - 1] ?? "")) body.pop();
