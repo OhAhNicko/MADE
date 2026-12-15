@@ -2,6 +2,7 @@ import { useState, useMemo, useEffect, useRef } from "react";
 import LoadingDots from "./LoadingDots";
 import { useModal } from "../store/modalCoordinationSlice";
 import { MODAL_BACKDROP, MODAL_MAX_HEIGHT } from "../lib/modal-layout";
+import { library } from "../lib/prompt-library";
 
 const PERSIST_KEY = "made-storage";
 
@@ -94,8 +95,14 @@ const CATEGORIES: Category[] = [
   {
     id: "history",
     label: "Prompt & command history",
-    description: "Composer prompt history (per-pane and global) and terminal command history.",
+    description: "Sent prompts, composer history and terminal command history.",
     stateKeys: ["panePromptHistory", "globalPromptHistory", "commandHistory"],
+  },
+  {
+    id: "prompts",
+    label: "Saved prompts and lists",
+    description: "Reusable prompts and lists in every project and Global. Saved runs stay intact.",
+    stateKeys: [],
   },
   {
     id: "aitime",
@@ -177,6 +184,7 @@ export default function ClearDataModal({ onClose }: ClearDataModalProps) {
   useModal("clear-data");
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [wiping, setWiping] = useState(false);
+  const [wipeError, setWipeError] = useState("");
   const bodyRef = useRef<HTMLDivElement>(null);
 
   const allSelected = selected.size === CATEGORIES.length;
@@ -216,14 +224,19 @@ export default function ClearDataModal({ onClose }: ClearDataModalProps) {
     setSelected((prev) => (prev.size === CATEGORIES.length ? new Set() : new Set(CATEGORIES.map((c) => c.id))));
   };
 
-  const confirm = () => {
+  const confirm = async () => {
     if (nothing || wiping) return;
     setWiping(true);
+    setWipeError("");
     try {
+      if (selected.has("history")) await library.clearSent();
+      if (selected.has("prompts")) await library.clearItems();
       wipeSelected(selected);
-    } finally {
       // Reload so the Zustand store rehydrates from the trimmed blob with defaults.
       window.location.reload();
+    } catch (error) {
+      setWiping(false);
+      setWipeError(error instanceof Error ? error.message : "Could not clear selected data.");
     }
   };
 
@@ -390,7 +403,7 @@ export default function ClearDataModal({ onClose }: ClearDataModalProps) {
             flexShrink: 0,
           }}
         >
-          <span style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "var(--ezy-text-muted)" }}>{summary}</span>
+          <span role={wipeError ? "alert" : undefined} style={{ fontSize: "calc(var(--ezy-font-scale, 1) * 11px)", color: "var(--ezy-text-muted)" }}>{wipeError || summary}</span>
           <div style={{ display: "flex", gap: 8 }}>
             <button
               onClick={() => { if (!wiping) onClose(); }}

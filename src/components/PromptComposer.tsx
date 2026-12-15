@@ -42,7 +42,7 @@ import { nativeTermFocusKeyboard } from "../lib/native-term-bridge";
 import { useComposerFocus, useComposerScreen } from "../hooks/useComposerScreen";
 import { inspectDialog } from "../lib/composer-dialog";
 import type { ChatImage } from "../lib/composer-turns";
-import { recalledImages, rememberImages } from "../lib/composer-images";
+import { displayMessage, recalledImages, rememberImages } from "../lib/composer-images";
 import ComposerChat, { type Sent } from "./ComposerChat";
 import ComposerPicker, { type ComposerTarget } from "./ComposerPicker";
 import ComposerPermissions from "./ComposerPermissions";
@@ -50,7 +50,10 @@ import { codexPermissionMenu, sessionPermission } from "../lib/session-permissio
 import PromptList from "./PromptList";
 import { usePromptQueue } from "../hooks/usePromptQueue";
 import { prepareReview, type ReviewDraft } from "../lib/queue-report";
-import type { QueueWriter } from "../lib/queue-transport";
+import { deliver, type QueueWriter } from "../lib/queue-transport";
+import { library, type PromptRef } from "../lib/prompt-library";
+import { recordPrompt } from "../lib/prompt-activity";
+import { queueOwners } from "../lib/queue-checkpoints";
 import "./composer.css";
 import ImagePreviewModal from "./ImagePreviewModal";
 
@@ -438,7 +441,7 @@ export default function PromptComposer({
    */
   const submitInFlightRef = useRef(false);
   const queue = usePromptQueue({
-    scope: listKey, terminalId, terminalType, workingDir, backend, sessionId, state, read, write, onSubmit,
+    scope: listKey, terminalId, terminalType, workingDir, serverId, backend, sessionId, state, read, write, onSubmit,
     busy: () => submitInFlightRef.current || modelBusy || state.permissionBusy || signingIn,
   });
   const permissionTarget = {
@@ -449,6 +452,13 @@ export default function PromptComposer({
   const submittedLineIdxRef = useRef(-1); // line to skip after submit (old echoed >)
   const valueRef = useRef(value);
   valueRef.current = value;
+  const inserted = useRef<{text: string; ref?: PromptRef} | undefined>(undefined);
+  useEffect(() => {
+    if (inserted.current && value.trim() !== inserted.current.text) {
+      inserted.current = undefined;
+      setAttachmentError(old => old === "Inserted for review. Send from the composer when ready." ? "" : old);
+    }
+  }, [value]);
   const preparedChange = useRef<ReviewDraft | null>(null);
   function prepareChange(key: string, text: string) {
     const change = prepareReview(preparedChange.current, valueRef.current, queue.run?.id + key, text);
@@ -570,8 +580,8 @@ export default function PromptComposer({
     const handler = (e: Event) => {
       if (!isActiveRef.current || !composerRef.current?.getClientRects().length) return;
       const text = (e as CustomEvent<string>).detail;
-      if (text) {
-        setValue(text);
+      if (text && !queueOwners.has(terminalId)) {
+        setValue(previous => previous ? previous + "\n\n" + text : text);
         setHistoryIdx(-1);
         draftRef.current = "";
         setTimeout(() => textareaRef.current?.focus(), 30);
@@ -579,7 +589,7 @@ export default function PromptComposer({
     };
     window.addEventListener("made:insert-prompt", handler);
     return () => window.removeEventListener("made:insert-prompt", handler);
-  }, []);
+  }, [terminalId]);
 
   // Listen for undo-clear-composer events (from UndoClearToast Ctrl+Z / Undo button)
   useEffect(() => {
@@ -1760,10 +1770,52 @@ export default function PromptComposer({
     return state.paste(outgoing, write, read);
   }
 
-  async function submit() {
+  const libraryTarget = useRef({ sessionId, waiting, chat, localImages, consoleSnippet });
+  libraryTarget.current = { sessionId, waiting, chat, localImages, consoleSnippet };
+
+  async function applyLibraryPrompt(text: string, send: boolean, ref?: PromptRef) {
+    const field = textareaRef.current;
+    if (!field || !state.isCurrent() || !isActiveRef.current || !chat || submitInFlightRef.current)
+      throw new Error("Return to the active chat to use this prompt.");
+    if (queue.active || queueOwners.has(terminalId))
+      throw new Error("This pane is running a list. Save the prompt for later.");
+    const draft = field.value;
+    if (send && !draft && !localImages.length && !consoleSnippet && !/^\s*\//.test(text)) {
+      if (!await submit({ text, ref })) throw new Error("Wait for an idle agent or insert the prompt to review it.");
+      requestAnimationFrame(() => {
+        if (isActiveRef.current && state.isCurrent() && sessionId === libraryTarget.current.sessionId
+            && field.isConnected && !fullscreenModalOpen()) field.focus({preventScroll:true});
+      });
+      return;
+    }
+    const combined = draft ? draft + "\n\n" + text : text;
+    inserted.current = {text:combined.trim(), ref: draft ? undefined : ref};
+    setValue(combined);
+    setHistoryIdx(-1);
+    setGhostText("");
+    setSlashMatches([]);
+    setAtMatches([]);
+    draftRef.current = "";
+    if (send) setAttachmentError("Inserted for review. Send from the composer when ready.");
+    requestAnimationFrame(() => {
+      if (!field.isConnected || field.value !== combined) return;
+      field.focus();
+      field.setSelectionRange(combined.length, combined.length);
+      field.scrollTop = field.scrollHeight;
+    });
+  }
+
+  async function submit(direct?: { text: string; ref?: PromptRef }) {
     const ta = textareaRef.current;
     if (!ta) return;
-    let text = ta.value.trim();
+    const original = ta.value;
+    let text = (direct?.text ?? original).trim();
+    const staged = inserted.current?.text === text ? inserted.current : undefined;
+    const source = direct ? direct.ref : staged?.ref;
+    if (queue.active && (direct || staged)) {
+      setAttachmentError("A prompt list is running. This saved prompt was kept out of its notes.");
+      return;
+    }
     if (submitInFlightRef.current || (!queue.active && runHistoryCommand(text))) return;
     if ((!text && (!docked || !localImages.length)) || !state.ready || (waiting && !queue.active)) return;
     // One submit at a time. Everything below can suspend — image upload,
@@ -1882,6 +1934,18 @@ export default function PromptComposer({
           setAttachmentError(e instanceof Error ? e.message : "Could not save your note.");
           return;
         }
+      } else if (direct) {
+        const current = () => {
+          const live = libraryTarget.current;
+          return state.isCurrent() && sessionId === live.sessionId && isActiveRef.current
+            && live.chat && !live.waiting && !live.localImages.length && !live.consoleSnippet
+            && !queueOwners.has(terminalId) && ta.isConnected && !ta.value && !state.isPasting();
+        };
+        const delivery = await deliver(terminalType, outgoing, {current, write, read});
+        if (delivery !== "sent") {
+          throw new Error(delivery === "busy" ? "The agent input is busy. Insert the prompt to review it."
+            : "Could not confirm submission. Check Terminal before trying again.");
+        }
       } else if (!await pastePrompt(outgoing)) return;
       if (docked && !queue.active) {
         compactRequest.current = terminalType === "agy" && /^\/compact(?:\s|$)/i.test(text)
@@ -1896,8 +1960,17 @@ export default function PromptComposer({
           setSentImages(old => [...new Map([...old, ...paths].map(image => [image.path, image])).values()]);
         }
       }
-      addPromptHistory(terminalId, text);
-      if (!queue.active) onSubmit(text);
+      // Reusing a prompt must never silently reattach a temporary file or
+      // send a local image path to a different project.
+      const authored = attachments.length ? displayMessage({ role: "user", text }, attachments).text : text;
+      if (authored) addPromptHistory(terminalId, authored);
+      if (!queue.active) {
+        if (isAgentPane && authored)
+          recordPrompt(library, { terminalId, terminalType, sessionId, workingDir, serverId }, authored, source);
+        onSubmit(text);
+      }
+      inserted.current = undefined;
+      if (staged || direct) setAttachmentError("");
       // The prompt is out. NOW the ledger can honestly say what went with it —
       // the revisions from the package that was actually appended, not a fresh
       // resolution of whatever the graph holds a moment later.
@@ -1911,6 +1984,7 @@ export default function PromptComposer({
           })
           .catch(() => {});
       }
+      if (direct || ta.value !== original) return true;
       setLocalImages([]);
       setValue("");
       setHistoryIdx(-1);
@@ -1925,6 +1999,7 @@ export default function PromptComposer({
       } else {
         onClose();
       }
+      return true;
     } finally {
       submitInFlightRef.current = false;
     }
@@ -3134,7 +3209,9 @@ export default function PromptComposer({
         <button aria-label="Attach files" data-tooltip="Attach files" onClick={attachFiles}><LuPlus size={16}/></button>
         <ComposerPermissions {...permissionTarget}/>
         {isAgentPane && <PromptList key={listKey} queue={queue}
-          target={permissionTarget}
+          target={permissionTarget} project={{ path: workingDir, serverId }} draft={value}
+          current={isActive && isTabActive && chat} usePrompt={applyLibraryPrompt}
+          hasAttachments={!!localImages.length || !!consoleSnippet}
           ready={state.ready && !waiting} remote={backend === "ssh"}/>}
       </>}
       <button type="button" className="mc-promptifier" aria-label="Promptifier"
@@ -3164,7 +3241,7 @@ export default function PromptComposer({
           <button className="mc-voice" aria-label="Voice typing" data-tooltip="Use Windows voice typing (Win+H)" onClick={() => {
             textareaRef.current?.focus(); setAttachmentError("Press Win+H to dictate into the message field.");
           }}><LuMic size={15}/></button>
-          <button className="mc-send" aria-label={queue.active ? "Send note" : "Send"} onClick={submit}
+          <button className="mc-send" aria-label={queue.active ? "Send note" : "Send"} onClick={() => void submit()}
             data-tooltip={queue.active ? "Clarify the current task and remaining prompts" : undefined}
             disabled={queue.active ? !state.ready || (!value.trim() && !localImages.length)
               : !isHistoryCommand(value, chat, ticketPane) && (!state.ready || waiting || (!value.trim() && !localImages.length))}>
@@ -3173,7 +3250,7 @@ export default function PromptComposer({
         </div>
       </> : <div
         tabIndex={0}
-        onClick={submit}
+        onClick={() => void submit()}
         style={{
           flexShrink: 0,
           marginTop: 0,

@@ -1054,9 +1054,13 @@ export default function App() {
     return () => window.removeEventListener("made:open-palette", handler);
   }, []);
 
-  // Listen for prompt search open events from GlobalContextMenu
+  // Give the active agent pane first refusal. Shell and legacy panes keep
+  // the existing global search dialog.
   useEffect(() => {
-    const handler = () => setShowPromptSearch(true);
+    const handler = () => {
+      if (window.dispatchEvent(new Event("made:open-sent-prompts", { cancelable: true })))
+        setShowPromptSearch(true);
+    };
     window.addEventListener("made:open-prompt-search", handler);
     return () => window.removeEventListener("made:open-prompt-search", handler);
   }, []);
@@ -1175,7 +1179,7 @@ export default function App() {
             target.tagName === "TEXTAREA" ||
             target.isContentEditable
           );
-          if (!isEditable) {
+          if (!isEditable && !target?.closest("[data-mc-popup]")) {
             consume();
             store.minimizePane(topmost);
             return;
@@ -1237,9 +1241,11 @@ export default function App() {
             useAppStore.getState().toggleSettingsPanel();
             return;
           case "r":
+          case "R":
             // Ctrl+R → Search prompt history
             consume();
-            setShowPromptSearch((v) => !v);
+            if (window.dispatchEvent(new Event("made:open-sent-prompts", { cancelable: true })))
+              setShowPromptSearch(v => !v);
             return;
           case "1":
             // Ctrl+1 → new Claude pane (vertical / grid)

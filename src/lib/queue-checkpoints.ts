@@ -1,4 +1,4 @@
-import type { PromptQueue } from "./prompt-queue.ts";
+import { queueProgress, type PromptQueue } from "./prompt-queue.ts";
 import { listError } from "./prompt-list.ts";
 import { verifiedSuite } from "./queue-evidence.ts";
 
@@ -26,6 +26,10 @@ export function publishQueue(pane: string, run?: PromptQueue) {
   if (id) for (const listener of listeners) listener(id, pane);
 }
 
+function validRef(ref: { id: string; version: number }) {
+  return typeof ref?.id === "string" && !!ref.id && Number.isSafeInteger(ref.version) && ref.version > 0;
+}
+
 function valid({ run, pane }: Checkpoint) {
   return typeof pane === "string" && run && /^[a-f0-9-]{36}$/.test(run.id)
     && (run.sessionId === undefined || typeof run.sessionId === "string")
@@ -35,17 +39,27 @@ function valid({ run, pane }: Checkpoint) {
       && Array.isArray(c.alternatives) && c.alternatives.every(option => typeof option === "string")
       && !listError([c.question, c.selected, ...c.alternatives].join("\n")))))
     && Array.isArray(run.prompts) && run.prompts.length > 0
+    && (run.listRef === undefined || validRef(run.listRef))
+    && (run.deliveries === undefined || (Array.isArray(run.deliveries) && run.deliveries.length <= run.prompts.length
+      && run.deliveries.every(at => at === null || (Number.isSafeInteger(at) && at > 0))))
+    && (run.promptRefs === undefined || (Array.isArray(run.promptRefs) && run.promptRefs.length === run.prompts.length
+      && run.promptRefs.every(ref => ref === null || validRef(ref))))
     && run.prompts.every(text => typeof text === "string" && text.trim())
     && !listError(run.prompts.join("\n\n"))
     && (run.notes === undefined || (Array.isArray(run.notes)
       && run.notes.every(note => typeof note?.text === "string" && note.text.trim()
-        && Number.isInteger(note.item) && note.item >= 0 && note.item <= run.prompts.length)
+        && Number.isInteger(note.item) && note.item >= 0 && note.item <= run.prompts.length
+        && (note.scope === undefined || (note.scope === "prompt" && note.item < run.prompts.length)))
       && !listError(run.notes.map(note => note.text).join("\n"))))
     && (run.sentNotes === undefined || (Number.isInteger(run.sentNotes)
       && run.sentNotes >= 0 && run.sentNotes <= (run.notes?.length ?? 0)))
     && Array.isArray(run.results) && run.results.length <= run.prompts.length
     && run.results.every(row => ["done", "blocked"].includes(row?.status)
+      && (row.notesThrough === undefined || (Number.isInteger(row.notesThrough)
+        && row.notesThrough >= 0 && row.notesThrough <= (run.notes?.length ?? 0)))
       && typeof row.body === "string" && !listError(row.body))
+    && (run.revisit === undefined || (!run.ended && queueProgress(run).updates.has(run.revisit)))
+    && (!run.ended || !queueProgress(run).updates.size)
     && (!run.suite || (run.results.length === run.prompts.length
       && ["pass", "fail", "blocked"].includes(run.suite.status) && typeof run.suite.body === "string"
       && (run.suite.issue === undefined || typeof run.suite.issue === "string")))

@@ -89,6 +89,7 @@ import type { JiraFieldMeta } from "../store/recentProjectsSlice";
 import { FaCheck } from "react-icons/fa";
 import { STATUSLINE_FEATURES, getStatuslineDefault } from "./TerminalHeader";
 import ClearDataModal from "./ClearDataModal";
+import PromptHistorySettings from "./PromptHistorySettings";
 import DebugResetModal from "./DebugResetModal";
 import type { TerminalType, TerminalBackend, ComposerExpansion } from "../types";
 import type { VoiceLanguage, VoiceWhisperFormat, VoiceActivationMode } from "../store/voiceSlice";
@@ -1242,9 +1243,13 @@ function Dropdown<T extends string>({
   options,
   width = 260,
   placeholder,
+  ariaLabel,
+  disabled,
 }: {
   value: T;
   onChange: (v: T) => void;
+  ariaLabel?: string;
+  disabled?: boolean;
   /** `fontFamily` renders that row — and the closed button, when selected — in
    *  its own face. Used by the UI-font picker, where the list is a set of
    *  specimens and a font name set in some other font tells you nothing. */
@@ -1253,7 +1258,7 @@ function Dropdown<T extends string>({
   placeholder?: string;
 }) {
   const [open, setOpen] = useState(false);
-  const [rect, setRect] = useState<{ left: number; top: number; width: number } | null>(null);
+  const [rect, setRect] = useState<{ left: number; top?: number; bottom?: number; width: number; maxHeight: number } | null>(null);
   const btnRef = useRef<HTMLButtonElement | null>(null);
   const popRef = useRef<HTMLDivElement | null>(null);
 
@@ -1261,7 +1266,16 @@ function Dropdown<T extends string>({
     const el = btnRef.current;
     if (!el) return;
     const b = el.getBoundingClientRect();
-    setRect({ left: b.left, top: b.bottom + 4, width: b.width });
+    // The full list can be taller than a short window. Keep the end of
+    // the scroll area reachable, including the last project in history.
+    const below = window.innerHeight - b.bottom - 12;
+    const above = b.top - 12;
+    const upward = below < 160 && above > below;
+    setRect({
+      left: b.left, width: b.width,
+      ...(upward ? { bottom: window.innerHeight - b.top + 4 } : { top: b.bottom + 4 }),
+      maxHeight: Math.max(32, Math.min(280, upward ? above : below)),
+    });
   }, []);
 
   useEffect(() => {
@@ -1312,6 +1326,9 @@ function Dropdown<T extends string>({
       <button
         ref={btnRef}
         type="button"
+        aria-label={ariaLabel}
+        aria-expanded={open}
+        disabled={disabled}
         onPointerDown={(e) => {
           // Keep the press off any ancestor drag/press handlers. The dismiss
           // listener above ignores this button by ref, not by propagation.
@@ -1334,7 +1351,7 @@ function Dropdown<T extends string>({
           border: "1px solid var(--ezy-border)",
           borderRadius: "calc(var(--ezy-radius-scale, 1) * 5px)",
           outline: "none",
-          cursor: "pointer",
+          cursor: disabled ? "default" : "pointer",
           display: "flex",
           alignItems: "center",
           // The chevron sits directly after the label rather than pinned to the
@@ -1375,10 +1392,7 @@ function Dropdown<T extends string>({
           className="ezy-popup-scroll"
           style={{
             position: "fixed",
-            left: rect.left,
-            top: rect.top,
-            width: rect.width,
-            maxHeight: 280,
+            ...rect,
             overflowY: "auto",
             zIndex: 1000,
             padding: "4px 0",
@@ -1393,6 +1407,7 @@ function Dropdown<T extends string>({
             return (
               <div
                 key={o.value}
+                title={ariaLabel ? o.label : undefined}
                 onClick={() => {
                   onChange(o.value);
                   setOpen(false);
@@ -2472,6 +2487,7 @@ const NAV_SECTIONS = [
   { id: "appearance", label: "Appearance" },
   { id: "terminal", label: "Terminal" },
   { id: "cli", label: "CLI" },
+  { id: "prompts", label: "Prompts" },
   { id: "browser", label: "Browser" },
   { id: "projects", label: "Projects" },
   { id: "editor", label: "Editor" },
@@ -4096,6 +4112,13 @@ export default function SettingsPane() {
               </SettingsRow>
             </SettingsSection>
           </>
+        );
+
+      case "prompts":
+        return (
+          <SettingsSection id="prompts" title="Sent prompt history" description="Saved prompts, reusable lists and run reports stay intact.">
+            <PromptHistorySettings Row={SettingsRow} Dropdown={Dropdown} />
+          </SettingsSection>
         );
 
       case "browser":

@@ -15,6 +15,7 @@
  * of rendering an action that silently does nothing.
  */
 export type SurfaceRole =
+  | `prompts:${"library" | "builder"}:${string}`
   | "pane-batch"
   | "kanban-card"
   | "kanban-col"

@@ -17,7 +17,8 @@ import type { ComposerLinkTarget } from "../lib/composer-links";
 import { liveExchange, observeReply, queueTurn, reconcileTurns, visibleLiveRows, type LiveTurn, type Sent } from "../lib/composer-live";
 import { invoke } from "@tauri-apps/api/core";
 import { useAppStore } from "../store";
-import { LuBot, LuChevronDown, LuMessageCircleQuestion, LuMinimize2, LuPencil, LuSquareTerminal, LuX } from "react-icons/lu";
+import { LuBookmarkPlus, LuBot, LuChevronDown, LuMessageCircleQuestion, LuMinimize2, LuPencil, LuSquareTerminal, LuX } from "react-icons/lu";
+import { chatPromptText, promptAction, useChatSaveStatus } from "../lib/menu/prompt-actions";
 import { refreshPaneSession } from "../lib/session-probe";
 import { getCachedDistro } from "../lib/wsl-cache";
 import { toWslPath } from "../lib/terminal-config";
@@ -37,19 +38,23 @@ import { ChatImageProvider, ChatThumbnails } from "./ComposerChatImages";
 interface Batch { status?: "missing" | "empty" | "available"; cursor: string | null; reset: boolean; truncated?: boolean; backgroundRunning?: boolean; messages: Message[]; activity?: ActivityUpdate[] }
 export type { Sent };
 
-function SentMessage({ row }: { row: Message }) {
+interface SaveTarget { terminalId: string; disabledReason: string }
+
+function SentMessage({ row, save }: { row: Message; save?: SaveTarget }) {
   const format = useAppStore(s => s.composerTimeFormat);
   const [full, setFull] = useState(false);
   const [today, setToday] = useState(() => new Date());
   const ms = messageTime(row);
   const date = ms ? new Date(ms) : undefined;
   const long = row.text.length > 420 || row.text.split("\n").length > 8;
+  const prompt = chatPromptText(row.text);
   // Refresh relative dates when revealed, even if a pane stayed open overnight.
   function refreshDate() {
     const now = new Date();
     if (now.toDateString() !== today.toDateString()) setToday(now);
   }
   return <article className="mc-sent" data-ctx-surface="composer-chat" data-ctx-label={row.text}
+    data-ctx-terminal-id={prompt ? save?.terminalId : undefined}
     onPointerEnter={refreshDate} onFocus={refreshDate}>
     <div className="mc-user">
       {row.question && <div className="mc-quoted-question">{row.question}</div>}
@@ -58,14 +63,19 @@ function SentMessage({ row }: { row: Message }) {
       {long && <button aria-expanded={full} onClick={() => setFull(!full)}>{full ? "Show less" : "Show full message"}</button>}
     </div>
     {(date || row.text) && <div className="mc-sent-meta">
+      {save && prompt && <button type="button" aria-label="Save prompt" disabled={!!save.disabledReason}
+        data-tooltip={save.disabledReason || (row.images?.length ? "Save prompt text only" : "Save prompt")}
+        onClick={() => promptAction(save.terminalId, "library", "saveChat")?.(prompt)}>
+        <LuBookmarkPlus size={14}/>
+      </button>}
       {row.text && <CopyMessage text={row.text} label="Copy message"/>}
       {date && <time dateTime={date.toISOString()} data-tooltip={date.toLocaleString(format === "12h" ? "en-US" : "en-GB")}>{sentTime(date, format, today)}</time>}
     </div>}
   </article>;
 }
 
-const Turn = memo(function Turn({ row, links }: { row: Message; links: ComposerLinkTarget }) {
-  if (row.role === "user") return <SentMessage row={row}/>;
+const Turn = memo(function Turn({ row, links, save }: { row: Message; links: ComposerLinkTarget; save?: SaveTarget }) {
+  if (row.role === "user") return <SentMessage row={row} save={save}/>;
   if (row.role === "event") {
     const compacted = row.text === "Context compacted";
     const counts = compacted && compactionCounts(row.tokensBefore, row.tokensAfter);
@@ -125,6 +135,9 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
   setSent, visible, openTerminal, state, queue, prepareChange, expectTranscript = false,
   hasHistory = false, openHistory, notifyChat }: ChatProps) {
   const expectHistory = expectTranscript || hasHistory;
+  const saveStatus = useChatSaveStatus(terminalId);
+  const save = useMemo(() => saveStatus === undefined ? undefined : { terminalId, disabledReason: saveStatus },
+    [terminalId, saveStatus]);
   const { active: queueActive, observe: observeQueue } = queue;
   const [rows, setRows] = useState<Message[]>([]);
   const [archive, setArchive] = useState<Message[]>([]);
@@ -469,7 +482,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
             }
             const latest = row === progress.prompt;
             return <Fragment key={row.id ?? i}>
-              <Turn links={links} row={row}/>
+              <Turn links={links} row={row} save={row.role === "user" ? save : undefined}/>
               {row.role === "user" && !row.question && <TurnTime
                 start={latest ? activity.startedAt ?? messageTime(row) : messageTime(row)}
                 duration={progress.durations.get(row)} running={latest && running && !queueActive}

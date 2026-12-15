@@ -128,6 +128,7 @@ export type SurfaceRoleName =
   | "server"
   | "devserver"
   | "composer-chat"
+  | "prompts"
   | "editor-tab"
   | "browser"
   | "sidebar"
@@ -286,7 +287,7 @@ const resolveByCtxAttr: Resolver = (el, point) => {
       const ROLES = [
         "pane-batch",
         "kanban-card", "kanban-col", "review-file", "server",
-        "devserver", "composer-chat", "editor-tab", "browser", "sidebar", "jira-ticket",
+        "devserver", "composer-chat", "prompts", "editor-tab", "browser", "sidebar", "jira-ticket",
         "jira-assigned", "jira-unassigned", "jira-rail",
         "game-sidebar", "knowledge", "knowledge-note",
       ] as const;
@@ -377,6 +378,9 @@ export function resolveMenuContext(ev: MouseEvent): MenuContext[] {
       }
       if (ctx && !out.some((c) => c.kind === ctx!.kind)) out.push(ctx);
     }
+    // The prompts panel lives inside a terminal. Its own controls should
+    // never expose a terminal Paste / Close command over a library row.
+    if (el.dataset?.ctxSurface === "prompts") break;
     el = el.parentElement;
   }
 

@@ -29,6 +29,7 @@ import { MEMORY_DIR_NAME } from "../../knowledge/keys";
 import type { TaskCard } from "../../../types";
 import type { RowCtx } from "../context";
 import type { MenuGroup, MenuItemSpec, MenuProvider } from "../types";
+import { promptMenu } from "./prompts";
 
 const copy = (t: string) => navigator.clipboard.writeText(t).catch(() => {});
 
@@ -1367,7 +1368,7 @@ const rowProvider: MenuProvider<"row"> = {
   id: "row",
   surface: "row",
   order: 10,
-  build({ ctx }): MenuGroup[] {
+  build({ ctx, stack }): MenuGroup[] {
     switch (ctx.role) {
       case "pane-batch": {
         const items: MenuItemSpec[] = [];
@@ -1396,13 +1397,15 @@ const rowProvider: MenuProvider<"row"> = {
         return serverRow(ctx);
       case "devserver":
         return devServerRow(ctx);
+      case "prompts":
+        return stack.some(c => c.kind === "input") ? [] : promptMenu(ctx);
       case "composer-chat": {
         const selection = window.getSelection()?.toString();
         return [{ id: "edit", items: [{
           id: "row.composer-chat.copy", iconId: "copy", label: selection ? "Copy selection" : "Copy message",
           unavailable: selection || ctx.label ? undefined : { reason: "Select text to copy" },
           run: () => { void copy(selection || ctx.label); },
-        }] }];
+        }] }, ...promptMenu(ctx)];
       }
       case "editor-tab":
         return editorTab(ctx);

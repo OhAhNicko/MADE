@@ -51,6 +51,26 @@
 .mq-notes { max-height: 22cqh; overflow: auto; scrollbar-gutter: stable; border-top: 1px solid var(--mc-line); }
 .mq-notes > div { padding: 7px 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .mq-notes > div + div { border-top: 1px solid var(--mc-line); }
+.mq .mq-note-count { display: inline-flex; gap: 4px; align-items: center; }
+.mc-chat .mq details[open] > summary .mq-note-count svg { transform: none; }
+.mq .mq-note-count svg { width: 13px; height: 13px; }
+.mq-clarification { padding: 0 12px 12px 37px; }
+.mq-clarification .mq-notes { margin-bottom: 6px; max-height: none; overflow: visible; }
+.mq-clarification .mq-notes > div { padding: 7px 0; }
+.mq-note-field {
+  display: flex; align-items: flex-end; gap: 5px; padding: 4px 5px 4px 10px;
+  border: 1px solid var(--mc-line); border-radius: 10px; background: var(--mc-field);
+}
+.mq-note-field:focus-within { border-color: #727272; }
+.mq-note-field textarea {
+  flex: 1; min-width: 0; field-sizing: content; max-height: 9em; resize: none; padding: 4px 0;
+  font: inherit; line-height: 1.5; color: var(--mc-ink); background: transparent; outline: none;
+}
+.mq-note-field textarea::placeholder { color: var(--mc-dim); }
+.mc-surface .mc-chat .mq .mq-note-field button { flex: none; gap: 3px; border-radius: 6px; }
+.mc-surface .mc-chat .mq .mq-note-field button:not(:disabled) { background: #e5e5e5; color: #191919; }
+.mc-surface .mc-chat .mq .mq-note-field button:hover:not(:disabled) { background: white; }
+.mq-clarification [role=alert] { margin-top: 4px; font-size: calc(12px * var(--mc-scale)); }
 .mq footer { gap: 3px; justify-content: flex-end; border-top: 1px solid var(--mc-line); padding: 6px; }
 .mq footer small { margin: 0 auto 0 6px; }
 .mc-surface .mc-chat .mq button { padding: 5px 7px; color: #ccc; font-size: calc(12px * var(--mc-scale)); }
@@ -81,5 +101,5 @@
 .mq-verdict { margin-top: 14px; }
 @container (max-width: 380px) {
   .mq summary, .mq header { gap: 6px; padding: 8px; }
-  .mq .mq-detail { padding-left: 12px; }
+  .mq .mq-detail, .mq-clarification { padding-left: 12px; }
 }

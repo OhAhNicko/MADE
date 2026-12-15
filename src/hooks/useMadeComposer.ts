@@ -6,6 +6,7 @@ import type { TerminalType } from "../types";
 import type { PermissionMode } from "../lib/composer-permissions";
 import { inspectDialog } from "../lib/composer-dialog";
 import type { Screen } from "./useComposerScreen";
+import type { QueueWriter } from "../lib/queue-transport";
 import { nativeTermSetComposerEnabled, type NativeTermId } from "../lib/native-term-bridge";
 
 /** Pane-local overrides last until the user changes mode or disables the feature.
@@ -81,17 +82,16 @@ export function useMadeComposer(type: TerminalType, available: boolean, nativeId
   }, [nativeId, supported, available]);
   // Bracketed paste keeps multiline prompts atomic. Claude ingests long
   // pastes asynchronously and needs up to two seconds before Enter.
-  function paste(text: string, write: (keys: string) => void, read: () => Promise<Screen>) {
+  async function paste(text: string, write: QueueWriter, read: () => Promise<Screen>) {
     if (!isCurrent() || pasting.current === pty) return false;
     pasting.current = pty;
-    const content = text;
-    const delay = type === "claude" ? 150 + Math.min(Math.max(0, content.length - 200), 1850) : 80;
-    write("\x1b[200~" + content + "\x1b[201~");
-    const finish = async () => {
+    try {
+      if (!await write("\x1b[200~" + text + "\x1b[201~")) return false;
+      const delay = type === "claude" ? 150 + Math.min(Math.max(0, text.length - 200), 1850) : 80;
+      await new Promise<void>(resolve => setTimeout(resolve, delay));
       if (!isCurrent()) return false;
       const live = await read().catch(() => null);
       if (!isCurrent()) return false;
-      pasting.current = null;
       // An approval can arrive between paste and Enter. Keep the draft
       // in v2 when Antigravity needs an explicit decision instead.
       const dialog = live && inspectDialog(live.lines, type);
@@ -100,15 +100,14 @@ export function useMadeComposer(type: TerminalType, available: boolean, nativeId
         return false;
       }
       const clear = /^\/clear$/i.test(text.trim()) || (type === "claude" && text.trim() === "/reset");
+      if (!await write("\r")) return false;
       clearUntil.current = docked && clear ? Date.now() + 15000 : 0;
-      write("\r");
       return true;
-    };
-    if ((type === "agy" || type === "codex") && docked) {
-      return new Promise<void>(resolve => setTimeout(resolve, delay)).then(finish);
+    } catch {
+      return false;
+    } finally {
+      if (pasting.current === pty) pasting.current = null;
     }
-    window.setTimeout(finish, delay);
-    return true;
   }
   return { clearVersion, consumeClear, isPasting: () => !!pty && pasting.current === pty,
     permission: observedPermission ?? launchedPermission, reportPermission, permissionBusy, setPermissionBusy,

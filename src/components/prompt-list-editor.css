@@ -1,0 +1,47 @@
+.ple {
+  display: flex; flex-direction: column; min-width: 0; min-height: 0; flex: 1;
+  overflow: auto; overscroll-behavior: contain; line-height: 1.45;
+}
+.mc-list .ple > header { padding-bottom: 8px; }
+.mc-list .ple > header strong { font-size: 13px; font-weight: 600; }
+.mc-list .ple > footer { border-top: 1px solid var(--mc-line); padding-top: 8px; }
+.ple-scroll {
+  overflow: auto; overscroll-behavior: contain; min-height: 66px;
+  padding-inline: 2px; padding-block: 2px 6px; flex: 1;
+}
+.ple-tools, .ple-line { display: flex; align-items: center; gap: 5px; }
+.ple-tools { flex-wrap: wrap; }
+.ple-pages { margin-top: 8px; justify-content: space-between; }
+.mc-list .ple-scroll textarea { min-height: 64px; height: clamp(72px, 16cqh, 154px); }
+.mc-list .ple-scroll .ple-row textarea { height: clamp(84px, 19cqh, 185px); margin: 0 0 6px; }
+.mc-list .ple-scroll p { margin: 6px 0 9px; }
+.mc-list .ple > [role=alert] { margin: 6px 0 0; }
+.ple-order { margin: 10px 0; border-top: 1px solid var(--mc-line); }
+.ple-row { border-bottom: 1px solid var(--mc-line); }
+.ple-row[data-drop=above] { box-shadow: inset 0 2px #cfcfcf; }
+.ple-row[data-drop=below] { box-shadow: inset 0 -2px #cfcfcf; }
+.ple-line { min-height: 36px; gap: 2px; }
+.ple-line small { min-width: 1.4em; text-align: center; font-variant-numeric: tabular-nums; }
+.ple-grip {
+  display: flex; align-items: center; justify-content: center; width: 18px; height: 30px;
+  color: #888; cursor: grab; touch-action: none; user-select: none;
+}
+.ple-grip:active { color: #fff; cursor: grabbing; }
+.mc-surface .mc-list .ple-line button {
+  min-height: 26px; padding-inline: 5px; background: transparent; color: #bfbfbf;
+}
+.mc-surface .mc-list .ple-line button:disabled { opacity: .35; }
+.mc-surface .mc-list .ple-line button:hover:not(:disabled) { background: #343434; color: #fff; }
+.mc-surface .mc-list .ple-line button.ple-title {
+  flex: 1; min-width: 0; justify-content: start; color: var(--mc-ink); font-size: 13px;
+}
+.ple-title span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ple-title svg { margin-left: auto; flex: none; }
+.ple .mq-history-row { padding-inline: 1px; }
+.ple .mq-history-row strong { text-align: start; overflow-wrap: anywhere; max-width: 100%; }
+@container (max-width: 380px) {
+  .mc-surface .mc-list .ple button { padding-inline: 6px; }
+  .mc-surface .mc-list .ple-line button { padding-inline: 4px; }
+  .mc-list .ple > footer small { flex: 1; min-width: 88px; }
+  .ple-grip { width: 15px; }
+}

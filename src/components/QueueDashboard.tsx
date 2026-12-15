@@ -1,15 +1,16 @@
 import { memo, useEffect, useMemo, useState } from "react";
-import { LuCheck, LuChevronDown, LuCircle, LuCircleAlert, LuCircleCheck, LuDownload, LuCopy, LuLoaderCircle, LuPause, LuPlay, LuX } from "react-icons/lu";
+import { LuCheck, LuChevronDown, LuCircle, LuCircleAlert, LuCircleCheck, LuDownload, LuCopy, LuLoaderCircle, LuMessageSquare, LuPause, LuPlay, LuX } from "react-icons/lu";
 import type { Checklist } from "../lib/agy-steps";
 import type { QueueController } from "../hooks/usePromptQueue";
 import type { ComposerState } from "../hooks/useMadeComposer";
 import { elapsedLabel } from "../lib/composer-activity";
 import { allowsPromptList } from "../lib/composer-permissions";
-import { heading, inReview, queueReport, type ItemResult } from "../lib/prompt-queue";
+import { heading, inReview, queueItem, queueProgress, queueReport, type ItemResult } from "../lib/prompt-queue";
 import { describeSuite, describeTask } from "../lib/queue-report";
 import type { ComposerLinkTarget } from "../lib/composer-links";
 import ComposerReply, { CopyMessage } from "./ComposerReply";
 import QueueFinalAnswer, { type PrepareChange } from "./QueueFinalAnswer";
+import { groupNotes, PromptClarification, QueueNotes } from "./QueueNotes";
 import { saveMarkdown } from "../lib/queue-markdown";
 import { confirmAction } from "../lib/prompt-modal";
 import "./queue.css";
@@ -30,6 +31,7 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
   const [now, setNow] = useState(Date.now);
   const [message, setMessage] = useState("");
   const report = useMemo(() => run ? queueReport(run) : "", [run]);
+  const { rows, general } = useMemo(() => groupNotes(run), [run]);
   const suite = useMemo(() => run?.suite && describeSuite(run.suite), [run?.suite]);
   useEffect(() => {
     setMessage("");
@@ -41,11 +43,10 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
   if (!run) return null;
   const review = inReview(run);
   const waiting = !!run.retryAt && run.retryAt > now;
-  const done = run.results.filter(result => result.status === "done").length;
-  const blocked = run.results.length - done;
+  const { updates, done, blocked } = queueProgress(run);
   const permitted = state.ready && allowsPromptList(state.permission);
   const stage = waiting ? "Waiting" : !run.sent ? "Queued" : !run.received ? "Sending…"
-    : run.mode === "report" ? "Reporting" : run.followUp ? "Applying notes" : steps ? `${steps.done}/${steps.total} steps`
+    : run.mode === "report" ? "Reporting" : run.followUp || run.revisit !== undefined ? "Applying notes" : steps ? `${steps.done}/${steps.total} steps`
     : run.estimate != null ? `~${run.estimate}%` : "Working";
   const activity = active && run.received && !notice && !waiting && (steps?.action || (action !== "Working…" && action));
   const runName = "prompt-report-" + run.id.slice(0, 8) + ".md";
@@ -92,8 +93,10 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
     </header>
     <div className="mq-items">
       {run.prompts.map((text, i) => {
-        const result = run.results[i];
-        const current = i === run.results.length;
+        const updating = updates.has(i);
+        const result = updating ? undefined : run.results[i];
+        const current = i === queueItem(run);
+        const notes = rows.get(i);
         const working = current && active && !waiting && !!run.sent;
         return <details key={i} className={current ? "mq-current" : ""} data-ctx-surface="composer-chat" data-ctx-label={text}>
           <summary>
@@ -101,11 +104,15 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
               result ? <LuCircleAlert className="mq-problem" aria-label="Blocked"/> :
               working ? <LuLoaderCircle className="mq-spin" aria-hidden/> : <LuCircle aria-label="Pending"/>}
             <span title={text}>{heading(text)}</span>
+            {notes && <small className="mq-note-count" aria-label={notes.length + (notes.length === 1 ? " note" : " notes")}>
+              <LuMessageSquare aria-hidden/>{notes.length}
+            </small>}
             <small>{result ? (result.status === "blocked" ? "Blocked" : result.duration < 1000 ? "<1s" : elapsedLabel(0, result.duration))
-              : current ? (active ? stage : "Paused") : ""}</small>
+              : current ? (active ? stage : "Paused") : updating ? "Update queued" : ""}</small>
             <LuChevronDown className="mq-chevron"/>
           </summary>
-          <PromptDetail text={text} result={result} links={links}/>
+          <PromptDetail text={text} result={run.results[i]} links={links}/>
+          <PromptClarification item={i} run={run} notes={notes} addNote={queue.addNote}/>
         </details>;
       })}
     </div>
@@ -125,15 +132,7 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
         </details>
       </> : "Checking the combined changes across affected files and features."}</div>
     </details>}
-    {!!run.notes?.length && <div className="mq-notes" aria-live="polite">
-      {run.notes.map((note, i) => <div key={i} data-ctx-surface="composer-chat" data-ctx-label={note.text}>
-        <small>Note · {note.item < run.results.length || run.ended ? "Included"
-          : run.steering === i ? "Sending…"
-          : i >= (run.sentNotes ?? 0) ? (run.sent ? "Queued for this task" : "Queued")
-          : run.received ? "Received" : "Sending…"}</small>
-        <div>{note.text}</div>
-      </div>)}
-    </div>}
+    <QueueNotes notes={general}/>
     <div role="status" aria-live="polite">
       {activity && <p>{activity}</p>}
       {(run.paused || notice || error) && <p>{error || run.paused || notice}</p>}

@@ -8,17 +8,21 @@ import { sessionPermission } from "../lib/session-permissions";
 import { readDefaults } from "../lib/composer-launch";
 import type { ModelDefaults } from "../lib/composer-models";
 import { checkpoints, forgetQueue, publishQueue, runningPane, saveQueue, watchQueues } from "../lib/queue-checkpoints";
-import { activeQueue, dispatchTurn, missingQueueReply, newQueue, observeQueue, pauseQueue, queueRequest, queueReplay, receipt, requiresConversationChoice, resumeQueue, retryQueue, steeringRequest, withQueueNote,
+import { acknowledgeQueue, activeQueue, attachNotes, dispatchTurn, missingQueueReply, newQueue, nextNoteIndex, observeQueue, pauseQueue, queueItem,
+  queueRequest, queueReplay, receipt, requiresConversationChoice, resumeQueue, retryQueue, steeringRequest, withQueueNote,
   type PromptQueue, type QueueOptions } from "../lib/prompt-queue";
 import { canSteer, deliver, failureBanner, idleQueueEditor, liveQueueReply, recoverFailure, steer, workingReceipt,
   type Frame, type QueueWriter } from "../lib/queue-transport";
 import { useQueueAwake } from "./useQueueAwake";
 import { addPaneNotification } from "../lib/pane-notifications";
 import { blockerAlert, chooseRoutine, queueAlert, type QueueAlert } from "../lib/queue-events";
+import { library } from "../lib/prompt-library";
+import { trackPromptRun } from "../lib/prompt-activity";
 
 interface Target extends Pick<ComposerTarget, "terminalType" | "terminalId" | "state" | "sessionId" | "backend"> {
   scope: string;
   workingDir: string;
+  serverId?: string;
   read: () => Promise<Frame>;
   write: QueueWriter;
   busy: () => boolean;
@@ -94,6 +98,7 @@ export function usePromptQueue(target: Target) {
         next = pauseQueue(next, warning);
       }
     }
+    trackPromptRun(library, latest.current, current.current, next);
     if (!manual) notify(latest.current, queueAlert(current.current, next));
     publishQueue(terminalId, next ?? undefined);
     current.current = next;
@@ -177,8 +182,8 @@ export function usePromptQueue(target: Target) {
         waitingForReply = 0;
         const same = () => valid() && current.current === value && !io.busy() && !io.state.isPasting();
         if (dialog.kind === "question" && value.sent && value.received &&
-            !value.choices?.some(c => c.item === value.results.length && c.question === dialog.question)) {
-          const choice = await chooseRoutine(cli, frame, value.results.length,
+            !value.choices?.some(c => c.item === queueItem(value) && c.question === dialog.question)) {
+          const choice = await chooseRoutine(cli, frame, queueItem(value),
             { current: same, read: io.read, write: io.write });
           if (!same()) return;
           if (choice) {
@@ -197,7 +202,7 @@ export function usePromptQueue(target: Target) {
         const idle = idleQueueEditor(cli, frame);
         if (!idle) waitingForReply = 0;
         if (!value.received && workingReceipt(value, frame)) {
-          commit({ ...value, received: true });
+          commit(acknowledgeQueue(value));
           return;
         }
         if (problem && problem !== banner.current && idle) {
@@ -212,7 +217,7 @@ export function usePromptQueue(target: Target) {
           preference = { note, mode: defaults?.queuedMessages };
         }
         if (note && io.sessionId && io.backend !== "ssh" && !io.busy() && !io.state.isPasting() && canSteer(cli, frame, preference?.mode)) {
-          const steering = value.sentNotes ?? 0;
+          const steering = nextNoteIndex(value);
           if (!commit({ ...value, steering })) return;
           const same = () => valid() && current.current?.steering === steering && receipt(current.current) === receipt(value);
           const delivered = await steer(cli, note, { current: same, read: io.read, write: io.write }, preference?.mode);
@@ -266,9 +271,9 @@ export function usePromptQueue(target: Target) {
       // every exit, including a failed transport or a late approval.
       const updated = current.current!;
       if (result === "sent") {
-        io.onSubmit(value.prompts[value.results.length] ?? "Prompt list · Final verification");
+        io.onSubmit(value.prompts[queueItem(value)] ?? "Prompt list · Final verification");
       } else if (result === "busy") {
-        commit({ ...value, notes: updated.notes });
+        commit(attachNotes(value, updated.notes));
       } else if (result === "failed") {
         commit(retryQueue(updated, "Terminal write failed", Date.now() + 5000));
       } else {
@@ -287,7 +292,8 @@ export function usePromptQueue(target: Target) {
   }, [activeId, commit]);
 
   function arm(next: PromptQueue) {
-    if (activeQueue(current.current) || !state.isCurrent() || state.permissionBusy || !allowsPromptList(state.permission)) return false;
+    if (activeQueue(current.current) || latest.current.busy() || !state.isCurrent() || state.isPasting()
+      || state.permissionBusy || !allowsPromptList(state.permission)) return false;
     if (runningPane(next.id)) {
       setError("This list is already running in another pane.");
       return false;
@@ -299,13 +305,13 @@ export function usePromptQueue(target: Target) {
   const savedRuns = useCallback(() => checkpoints(scope), [scope]);
   return {
     run, active, power, notice, error, observe,
-    addNote: (text: string) => {
+    addNote: (text: string, item?: number) => {
       const saved = current.current;
       if (!activeQueue(saved) || saved.id !== run?.id || !binding.current()
           || (saved.sessionId && saved.sessionId !== latest.current.sessionId)) {
-        throw new Error("The run changed. Your message is still in the composer.");
+        throw new Error("The run changed. Your note is still in the text field.");
       }
-      return commit(withQueueNote(saved, text));
+      return commit(withQueueNote(saved, text, item));
     },
     start: (prompts: string[], options: QueueOptions) => arm(newQueue(prompts, options, sessionId)),
     pause: () => {
