@@ -117,7 +117,8 @@ test("recovery keeps scoped notes, attachments and pause handoffs, and a request
   assert.equal(queueItem(retry),0);
   assert.deepEqual(turnImages(retry),[image]);
   const stopping = requestPause(start(retry));
-  const paused = savedPause(observeQueue(stopping,[reply(stopping,"PAUSED","Handoff: UI is ready to test.")],600));
+  const handoff = "Handoff: UI is ready to test.\nRestart: none\n" + receipt(stopping) + " STOPPED";
+  const paused = savedPause(observeQueue(stopping,[reply(stopping,"PAUSED",handoff)],600));
   const next = resumeQueue(paused,"session",700);
   const request = queueRequest(next,["/tmp/a.png"]);
   assert.match(request,/Desktop first/);
