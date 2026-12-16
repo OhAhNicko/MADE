@@ -2,6 +2,7 @@ import { useEffect, useRef, useCallback } from "react";
 import { invoke, Channel } from "@tauri-apps/api/core";
 import type { TerminalType, TerminalBackend } from "../types";
 import { prepareModelLaunch } from "../lib/composer-launch";
+import { finishPromptSpawn, promptSpawn } from "../lib/prompt-run-spawn";
 import type { AgyReading } from "../lib/agy-meter";
 import type { ModelChoice } from "../lib/composer-models";
 import type { PaneSessionUpdate, PendingSession } from "../types";
@@ -148,6 +149,7 @@ export function usePtyNative({
 
       const isStale = () => cancelled || spawnIdRef.current !== thisSpawnId;
       const backend = backendRef.current;
+      const run = !currentServerId ? promptSpawn(termId, currentWorkingDir, terminalType, backend) : undefined;
 
       if (backend === "native") {
         await nativeReady;
@@ -155,7 +157,7 @@ export function usePtyNative({
       } else if (backend === "windows") {
         await windowsReady;
         if (isStale()) return;
-      } else if (isWslTerminal(terminalType, backend) && (sessionResumeIdRef.current || sessionPending)) {
+      } else if (isWslTerminal(terminalType, backend) && (sessionResumeIdRef.current || sessionPending || run)) {
         await wslReady;
         if (isStale()) return;
       }
@@ -201,7 +203,7 @@ export function usePtyNative({
           ? peekTicketForTerminal(termId)
           : undefined;
       const permission = launchPermission(terminalType, {
-        override: composerPermission,
+        override: run?.permission ?? composerPermission,
         globalYolo: !!useAppStore.getState().cliYolo[terminalType],
         remote: !!currentServerId,
         ticket: !!parkedTicket,
@@ -374,7 +376,7 @@ export function usePtyNative({
         // as the "resume" id suppresses minting a second one.
         const assigned = claudeSessionIdArgs(
           terminalType,
-          resumeId ?? parkedTicket?.fork?.newSessionId,
+          resumeId ?? parkedTicket?.fork?.newSessionId ?? run?.assignedId,
         );
         if (assigned.sessionId) {
           extraArgs.push(...assigned.args);
@@ -383,14 +385,18 @@ export function usePtyNative({
         // First prompt for a Jira ticket pane — see the twin in usePty.ts. Must
         // stay LAST in extraArgs: getTerminalConfig emits `<extraArgs> <resume>`,
         // so a positional placed earlier would swallow `--session-id`'s uuid.
-        const launch = await prepareModelLaunch(terminalType, backend, composerArgs,
+        const launch = await prepareModelLaunch(terminalType, backend, run?.modelArgs ?? composerArgs,
           !!resumeId || !!parkedTicket?.fork, parkedTicket?.model);
         if (isStale()) return;
         launchedModel = launch.display;
         extraArgs.push(...launch.args);
+        if (run?.assignedId && !resumeId) assignedId = run.assignedId;
         tracker = track(extraArgs, resumeId);
+        // Put Codex's fork subcommand after all shared CLI options. Only
+        // the child session is eligible for binding to the new pane.
+        if (run && !resumeId) extraArgs.push(...run.forkArgs);
         const pendingPrompt = takePendingPrompt(termId);
-        if (pendingPrompt) extraArgs.push(...firstPromptArgs(terminalType, pendingPrompt));
+        if (!run && pendingPrompt) extraArgs.push(...firstPromptArgs(terminalType, pendingPrompt));
         cwd = currentWorkingDir || undefined;
 
         if (backend === "native") {
@@ -422,7 +428,7 @@ export function usePtyNative({
           }
           const cwdForConfig = terminalType === "shell"
             ? (currentWorkingDir || undefined)
-            : (resumeId ? wslCwd : undefined);
+            : (resumeId || run ? wslCwd : undefined);
           // Shell panes: per-project WSL/WIN badge override, else the pane's
           // backend — wsl-backed projects preload WSL bash inside PowerShell.
           const psMode = terminalType === "shell"
@@ -431,7 +437,7 @@ export function usePtyNative({
           const config = getTerminalConfig(terminalType, resumeId, extraArgs, cwdForConfig, undefined, termProgram, termProgramVersion, psMode, termId, probe);
           command = config.command;
           args = [...config.args];
-          if (isWslTerminal(terminalType, backend) && wslCwd && !resumeId) {
+          if (isWslTerminal(terminalType, backend) && wslCwd && !resumeId && !run) {
             args = ["--cd", wslCwd, ...args];
           }
           cwd = undefined;
@@ -461,7 +467,9 @@ export function usePtyNative({
         let id: number | undefined;
         const tSpawn = performance.now();
 
-        if (!currentServerId && backend !== "windows" && isWslTerminal(terminalType, backend) && !sessionResumeIdRef.current) {
+        // Pooled shells can continue after a failed cd. A worktree launch
+        // must always fail closed at the requested directory.
+        if (!run && !currentServerId && backend !== "windows" && isWslTerminal(terminalType, backend) && !sessionResumeIdRef.current) {
           const wslCwd = currentWorkingDir ? toWslPath(currentWorkingDir) : undefined;
           const initCmd = getPooledInitCommand(terminalType, wslCwd, sessionResumeIdRef.current, extraArgs, backend, termId, probe);
           if (initCmd) {
@@ -513,6 +521,7 @@ export function usePtyNative({
 
         console.log(`[PTY] ${terminalType} spawned in ${(performance.now() - tSpawn).toFixed(0)}ms`);
         ptyIdRef.current = id;
+        if (run) finishPromptSpawn(termId);
         if (assignedId) onSessionIdAssignedRef.current?.(assignedId);
 
         // Attach to native term if requested. Attempts once per spawn;

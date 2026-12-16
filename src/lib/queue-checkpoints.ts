@@ -1,15 +1,29 @@
 import { inReview, interruptedWork, queueProgress, type PromptQueue } from "./prompt-queue.ts";
 import { listError } from "./prompt-list.ts";
 import { verifiedSuite } from "./queue-evidence.ts";
+import { validWorkspace, sameProjectFolder } from "./prompt-git.ts";
 
 // A run can outlive a session or pane id. Partition by workspace, agent and
 // backend, then use pane/session identity to select the initial dashboard.
 const prefix = (scope: string) => "made.queue.v1:" + scope + ":";
+const alias = (scope: string) => "made.queue.checkout:" + scope;
+
+// Keep one checkpoint under the original project. An isolated pane only
+// sees its own run, including after a restart. CLI and backend stay fixed.
+function withPath(scope: string, path: string) {
+  const [_, backend, server, cli] = JSON.parse(scope);
+  return JSON.stringify([path, backend, server, cli]);
+}
 export interface Checkpoint { pane: string; run: PromptQueue; runningIn?: string }
 
 // All workspace panes share the main webview. A live owner, never the
 // last persisted pane id, distinguishes running work from a crash recovery.
 export const queueOwners = new Map<string, string>();
+const activeFolders = new Map<string,string>();
+export function folderInUse(path: string) {
+  for (const folder of activeFolders.values()) if (sameProjectFolder(folder,path)) return true;
+  return false;
+}
 const listeners = new Set<(id: string, pane?: string) => void>();
 export function watchQueues(listener: (id: string, pane?: string) => void) {
   listeners.add(listener);
@@ -22,6 +36,8 @@ export function publishQueue(pane: string, run?: PromptQueue) {
   const previous = queueOwners.get(pane);
   if (run && !run.ended && !run.paused) queueOwners.set(pane, run.id);
   else queueOwners.delete(pane);
+  if (run?.workspace && !run.ended && !run.paused) activeFolders.set(pane,run.workspace.path);
+  else activeFolders.delete(pane);
   const id = run?.id ?? previous;
   if (id) for (const listener of listeners) listener(id, pane);
 }
@@ -33,6 +49,7 @@ function validRef(ref: { id: string; version: number }) {
 function valid({ run, pane }: Checkpoint) {
   return typeof pane === "string" && run && /^[a-f0-9-]{36}$/.test(run.id)
     && (run.sessionId === undefined || typeof run.sessionId === "string")
+    && (run.sourceSessionId === undefined || typeof run.sourceSessionId === "string")
     && (run.pauseRequested === undefined || typeof run.pauseRequested === "boolean")
     && (run.pauseReceipt === undefined || (typeof run.pauseReceipt === "string" && /^MQ-[a-f0-9]{8}-\d+-\d+$/.test(run.pauseReceipt)))
     && (run.handoff === undefined || (typeof run.handoff === "string" && run.handoff.length <= 4000 && !listError(run.handoff)))
@@ -42,6 +59,13 @@ function valid({ run, pane }: Checkpoint) {
       && Array.isArray(c.alternatives) && c.alternatives.every(option => typeof option === "string")
       && !listError([c.question, c.selected, ...c.alternatives].join("\n")))))
     && Array.isArray(run.prompts) && run.prompts.length > 0
+    && (run.context === undefined || (typeof run.context === "string" && run.context.length <= 640 && !listError(run.context)))
+    && (run.workspace === undefined ? !run.isolated && !run.checkpoint :
+      validWorkspace(run.workspace, run.prompts.length) && run.workspace.isolated === !!run.isolated)
+    && (run.checkpoint === undefined || (!!run.checkpoint && run.workspace?.activeItem === run.checkpoint.item
+      && !run.sent && !run.ended && Number.isSafeInteger(run.checkpoint.notes)
+      && (!run.checkpoint.ended || (!!run.checkpoint.suite && typeof run.checkpoint.suite.body === "string"
+        && !listError(run.checkpoint.suite.body) && ["pass", "fail", "blocked"].includes(run.checkpoint.suite.status)))))
     && (run.imageIds === undefined || (Array.isArray(run.imageIds) && run.imageIds.length === run.prompts.length
       && run.imageIds.every(row => Array.isArray(row) && row.every(id => typeof id === "string" && /^[a-f0-9]{64}$/.test(id)))))
     && (run.listRef === undefined || validRef(run.listRef))
@@ -80,12 +104,17 @@ function valid({ run, pane }: Checkpoint) {
 
 export function checkpoints(scope: string, storage: Storage = localStorage) {
   const saved: Checkpoint[] = [];
+  const linked = storage.getItem(alias(scope));
   for (let i = 0; i < storage.length; i++) {
     const key = storage.key(i);
-    if (!key?.startsWith(prefix(scope))) continue;
+    if (!key || (!key.startsWith(prefix(scope)) && key !== linked)) continue;
     try {
       const row = JSON.parse(storage.getItem(key) ?? "null") as Checkpoint;
-      if (!row || !valid(row) || key !== prefix(scope) + row.run.id) continue;
+      if (!row || !valid(row)) continue;
+      const ws = row.run.workspace;
+      const home = ws?.isolated ? withPath(scope,ws.root) : scope;
+      if (key !== prefix(home) + row.run.id ||
+          (home !== scope && (!ws?.isolated || withPath(scope,ws.path) !== scope))) continue;
       row.runningIn = runningPane(row.run.id);
       if (row.run.suite) row.run.suite = verifiedSuite(row.run.suite);
       if (!row.runningIn && !row.run.ended && !row.run.paused) {
@@ -103,11 +132,23 @@ export function saveQueue(scope: string, pane: string, run: PromptQueue, storage
   if (owner && owner !== pane) throw new Error("This run belongs to another pane.");
   // localStorage replaces a single record atomically. Fail before any PTY
   // dispatch if storage is unavailable or the checkpoint would exceed quota.
-  storage.setItem(prefix(scope) + run.id, JSON.stringify({ pane, run }));
+  const ws = run.workspace;
+  const home = ws?.isolated ? withPath(scope,ws.root) : scope;
+  const key = prefix(home) + run.id;
+  if (ws?.isolated) {
+    const child = withPath(scope,ws.path);
+    if (scope !== home && scope !== child) throw new Error("This run belongs to another workspace.");
+    if (storage.getItem(alias(child)) !== key) storage.setItem(alias(child), key);
+  }
+  storage.setItem(key, JSON.stringify({ pane, run }));
 }
 
 export function forgetQueue(scope: string, id: string, storage: Storage = localStorage) {
   if (runningPane(id)) return;
-  storage.removeItem(prefix(scope) + id);
+  const ws = checkpoints(scope,storage).find(row => row.run.id === id)?.run.workspace;
+  if (ws?.isolated) {
+    storage.removeItem(alias(withPath(scope,ws.path)));
+    storage.removeItem(prefix(withPath(scope,ws.root)) + id);
+  } else storage.removeItem(prefix(scope) + id);
   for (const listener of listeners) listener(id);
 }

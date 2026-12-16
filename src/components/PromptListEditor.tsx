@@ -19,6 +19,7 @@ import { allowsPromptList } from "../lib/composer-permissions";
 import { heading, queueProgress, type PromptQueue, type QueueOptions } from "../lib/prompt-queue";
 import { runningPane, watchQueues, type Checkpoint } from "../lib/queue-checkpoints";
 import { saveMarkdown } from "../lib/queue-markdown";
+import type { GitProbe } from "../lib/prompt-git";
 import { useAppStore } from "../store";
 import { choosePermission, type PermissionTarget } from "./ComposerPermissions";
 import "./prompt-list-editor.css";
@@ -68,6 +69,8 @@ export default function PromptListEditor({ queue, target, ready, remote, visible
   const [page, setPage] = useState(0);
   const [team, setTeam] = useState(false);
   const [awake, setAwake] = useState(false);
+  const [isolated, setIsolated] = useState(false);
+  const [git, setGit] = useState<GitProbe>();
   const [error, setError] = useState("");
   const panel = useRef<HTMLDivElement>(null);
   const file = useRef<HTMLInputElement>(null);
@@ -76,7 +79,7 @@ export default function PromptListEditor({ queue, target, ready, remote, visible
   const pending = useRef(false);
   const latest = useRef(items);
   const permission = target.state.permission;
-  const permitted = allowsPromptList(permission);
+  const permitted = isolated || allowsPromptList(permission);
   const keys = useMemo(() => items.map(rowId), [items]);
   const pages = Math.ceil(items.length / pageSize);
   const currentPage = Math.min(page, Math.max(0, pages - 1));
@@ -84,11 +87,18 @@ export default function PromptListEditor({ queue, target, ready, remote, visible
   const source = block?.items === items || block?.problem ? block : undefined;
   const showPaste = !items.length || !!source;
   const problem = source?.problem || editorProblem(items);
-  const disabled = busy || !!problem || !items.length;
+  const disabled = busy || !!problem || !items.length || (isolated && !git?.available);
   const updating = run && queueProgress(run).updates;
   const remaining = run?.prompts.flatMap((_, i) => run.results[i]?.status !== "done" || updating?.has(i) ? [i] : []);
 
   useEffect(() => { latest.current = items; }, [items]);
+  useEffect(() => {
+    if (!visible || showingHistory || active) return;
+    let live = true;
+    setGit(undefined);
+    void queue.probe().then(result => { if (live) setGit(result); });
+    return () => { live = false; };
+  }, [visible, showingHistory, active, queue.probe]);
   useEffect(() => {
     if (!visible || active || showingHistory) {
       setMarked("");
@@ -298,8 +308,9 @@ export default function PromptListEditor({ queue, target, ready, remote, visible
     pending.current = true;
     setError("");
     try {
-      if (await onRun(items, { team, awake })) {
+      if (await onRun(items, { team, awake, isolated })) {
         if (latest.current === items) order([]);
+        setIsolated(false);
         close();
       }
     } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
@@ -371,16 +382,35 @@ export default function PromptListEditor({ queue, target, ready, remote, visible
           data-ctx-surface="composer-chat" data-ctx-label={item.prompts[0]}>
           <button type="button" disabled={busy} onClick={() => openRun(item)}>
             <strong>{heading(item.prompts[0])}</strong>
+            {item.workspace?.isolated && <small>{item.workspace.dropped ? "Worktree discarded" :
+              item.workspace.merged ? "Merged · " + item.workspace.sourceBranch : "Isolated · " + item.workspace.branch}</small>}
             <small>{new Date(item.started).toLocaleString()} · {item.results.length}/{item.prompts.length} · {runningIn
               ? (item.pauseRequested ? "Pausing · Go to pane" : "Running · Go to pane") : item.suite
-                ? (item.suite.status === "pass" && item.results.every(r => r.status === "done") ? "Complete" : "Needs review")
+                ? (item.suite.status === "pass" && !item.workspace?.verificationChanged && item.results.every(r => r.status === "done") ? "Complete" : "Needs review")
                 : "Paused"}</small>
           </button>
-          {!runningIn && <button type="button" disabled={busy} aria-label="Delete saved run"
+          {!runningIn && (!item.workspace?.isolated || item.workspace.dropped) && <button type="button" disabled={busy} aria-label="Delete saved run"
             onClick={() => removeRun(item)}><LuTrash2 size={14}/></button>}
         </div>)}
       </div> : <>
         <div className="ple-scroll">
+          <div className="ple-mode" role="group" aria-label="Run location">
+            <button type="button" aria-pressed={!isolated} disabled={busy} onClick={() => setIsolated(false)}>Current session</button>
+            <button type="button" aria-pressed={isolated} disabled={busy || !git?.available}
+              data-tooltip={git?.available ? "New branch and agent tab from the last commit" : git?.reason}
+              onClick={() => setIsolated(true)}>Isolated worktree</button>
+          </div>
+          {isolated ? <>
+            <p>One agent tab from the last commit on <strong>{git?.branch}</strong>. It forks this chat when supported or carries over a short summary.</p>
+            {git?.dirty && <details className="ple-excluded">
+              <summary>{git.excludedCount === 1 ? "1 local change excluded" : (git.excludedCount ?? git.excluded?.length) + " local changes excluded"}</summary>
+              <p>Use Current session if this list needs these edits.</p>
+              {git.excluded?.map(path => <div key={path}>{path}</div>)}
+              {!!git.excludedCount && git.excludedCount > (git.excluded?.length ?? 0) && <div>More files in Git status…</div>}
+            </details>}
+          </> : git && !remote && <p>{git.available
+            ? "Keeps this chat and local edits. Changes made while a task runs share its checkpoint."
+            : git.reason || "Git checkpoints are unavailable in this folder."}</p>}
           <div className="ple-tools">
             {!showPaste && <button type="button" disabled={busy} onClick={() => {
               setEditing("");
@@ -522,12 +552,12 @@ export default function PromptListEditor({ queue, target, ready, remote, visible
           {remote && <p>SSH uses visible terminal receipts. Unconfirmed delivery pauses the queue.</p>}
           {remote && items.some(item => item.images?.length) &&
             <p>Images will be uploaded to this SSH host when their prompt runs.</p>}
-          <p>{permitted ? "Runs one prompt at a time in this conversation, then tests the affected features. Runs are saved locally."
+          <p>{permitted ? "Runs one prompt at a time, then tests the affected features. Runs are saved locally."
             : target.state.permissionBusy ? "Checking permissions…"
             : "Choose Auto or Full access. MADE tries to switch in this conversation and asks before any restart."}</p>
         </div>
         {permitted ? <footer>
-          <small>{!ready ? "Check the terminal" : permission === "auto"
+          <small>{!ready ? "Check the terminal" : isolated ? (permission === "full" ? "Full access" : "Auto") + " · New worktree" : permission === "auto"
             ? "Auto · Some tools may still ask" : "Full access · Only run trusted prompts"}</small>
           <button type="button" className="mc-list-run" disabled={!ready || disabled} onClick={start}>
             Run {items.length} {items.length === 1 ? "prompt" : "prompts"}

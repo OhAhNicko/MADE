@@ -453,7 +453,9 @@ export function getTerminalConfig(type: TerminalType, sessionResumeId?: string, 
   // wsl.exe -e /usr/bin/env passes --resume as separate args which can get
   // mangled by wsl.exe's argument parser. bash -lic wraps everything in a
   // single shell command string, matching manual `claude --resume <uuid>`.
-  if (cachedPath && cliPath && resumeArgs.length === 0 && !hasSpacedArg) {
+  // An explicitly pinned working directory needs the guarded cd below.
+  // wsl.exe --cd can print a warning and still start the command in /.
+  if (cachedPath && cliPath && !wslCwd && resumeArgs.length === 0 && !hasSpacedArg) {
     // Fast path: skip bash entirely, use dash (sh) for env + exec.
     const distroArgs = distro ? ["-d", distro] : [];
     const envArgs = [

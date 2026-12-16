@@ -10,6 +10,7 @@ import ComposerSteps from "./ComposerSteps";
 import { checklist, screenChecklist } from "../lib/agy-steps";
 import { agyDisplayRows, agyEditorState, agyTail } from "../lib/agy-completion";
 import { hasOpenWork, responseRows } from "../lib/codex-completion";
+import { conversationBrief } from "../lib/prompt-run-transfer";
 import type { QueueWriter } from "../lib/queue-transport";
 import CodexQuestions from "./CodexQuestions";
 import { emptyActivity, showActivity, updateActivity, type ActivityUpdate } from "../lib/composer-activity";
@@ -131,12 +132,13 @@ type ChatProps = ComposerTarget & {
   observeModelWork: (working: boolean) => void;
   prepareChange: PrepareChange;
   notifyChat: React.RefObject<((text: string) => void) | null>;
+  captureBrief: React.RefObject<(() => string | undefined) | null>;
 };
 
 export default function ComposerChat({ sessionId, terminalType, backend, workingDir, terminalId, serverId,
   screen, read, write, sent, sentImages, showImages, setShowImages, onImageCount,
   setSent, visible, openTerminal, state, queue, prepareChange, modelPending, observeModelWork, expectTranscript = false,
-  hasHistory = false, openHistory, notifyChat, commandOpen }: ChatProps) {
+  hasHistory = false, openHistory, notifyChat, captureBrief, commandOpen }: ChatProps) {
   const expectHistory = expectTranscript || hasHistory;
   const saveStatus = useChatSaveStatus(terminalId);
   const save = useMemo(() => saveStatus === undefined ? undefined : { terminalId, disabledReason: saveStatus },
@@ -146,6 +148,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
   const [archive, setArchive] = useState<Message[]>([]);
   const [notices, setNotices] = useState<ChatNotice[]>([]);
   const displayed = useRef<Message[]>([]);
+  useImperativeHandle(captureBrief, () => () => conversationBrief(displayed.current), []);
   const lastClear = useRef(state.clearVersion);
   useImperativeHandle(notifyChat, () => text => {
     setNotices(previous => [...previous.slice(-39), { at: rows.length, text }]);

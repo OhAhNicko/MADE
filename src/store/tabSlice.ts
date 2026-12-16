@@ -1,6 +1,6 @@
 import type { StateCreator } from "zustand";
 import type { Tab, PaneLayout, DevServer, TerminalBackend, TerminalType, PendingSession } from "../types";
-import { generatePaneId, generateTerminalId, setSessionResumeIdInLayout, findAllTerminalLeaves, setTerminalTypeInLayout } from "../lib/layout-utils";
+import { generatePaneId, generateTabId, generateTerminalId, setSessionResumeIdInLayout, findAllTerminalLeaves, setTerminalTypeInLayout } from "../lib/layout-utils";
 import { snapshotTab } from "./undoCloseStore";
 import { getPtyWrite } from "./terminalSlice";
 import { detectBackendForPath } from "../lib/platform";
@@ -171,7 +171,7 @@ export const createTabSlice: StateCreator<TabSlice, [], [], TabSlice> = (
   activeTabId: "",  // No default system tab — App.tsx redirect will pick the first project tab
 
   addTab: (name, workingDir, serverId?) => {
-    const tabId = `tab-${Date.now()}`;
+    const tabId = generateTabId(get().tabs);
     const { layout } = createDefaultLayout(workingDir);
     const backend = resolveBackend(workingDir, serverId, get() as unknown as Record<string, unknown>);
     set((state) => ({
@@ -186,7 +186,7 @@ export const createTabSlice: StateCreator<TabSlice, [], [], TabSlice> = (
   },
 
   addTabWithLayout: (name, workingDir, layout, serverId?, options?) => {
-    const tabId = `tab-${Date.now()}`;
+    const tabId = generateTabId(get().tabs);
     const backend = options?.backend ?? resolveBackend(workingDir, serverId, get() as unknown as Record<string, unknown>);
     set((state) => ({
       tabs: [

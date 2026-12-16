@@ -11,6 +11,12 @@
 }
 .ple-tools, .ple-line { display: flex; align-items: center; gap: 5px; }
 .ple-tools { flex-wrap: wrap; }
+.ple-mode { display: flex; padding: 3px; border: 1px solid var(--mc-line); background: #111; border-radius: 9px; gap: 3px; }
+.mc-surface .mc-list .ple-mode button { flex: 1; background: transparent; color: #aaa; padding: 5px 4px; }
+.mc-surface .mc-list .ple-mode button[aria-pressed=true] { color: #fff; background: #333; font-weight: 600; }
+.ple-excluded { margin-bottom: 10px; font-size: 12px; overflow-wrap: anywhere; }
+.ple-excluded summary { cursor: pointer; color: var(--mc-ink); }
+.ple-excluded > div { color: #bdbdbd; }
 .ple-pages { margin-top: 8px; justify-content: space-between; }
 .mc-list .ple-scroll textarea { min-height: 64px; height: clamp(72px, 16cqh, 154px); }
 .mc-list .ple-scroll .ple-row textarea { height: clamp(84px, 19cqh, 185px); margin: 0 0 6px; }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { ComposerTarget } from "../components/ComposerPicker";
 import type { ChatMessage } from "../lib/composer-turns";
 import type { ActivityUpdate } from "../lib/composer-activity";
@@ -9,12 +9,12 @@ import { loginPrompt } from "../lib/cli-login";
 import { allowsPromptList } from "../lib/composer-permissions";
 import { sessionPermission } from "../lib/session-permissions";
 import { readDefaults } from "../lib/composer-launch";
-import type { ModelDefaults } from "../lib/composer-models";
-import { checkpoints, forgetQueue, publishQueue, runningPane, saveQueue, watchQueues } from "../lib/queue-checkpoints";
-import { acknowledgeQueue, activeQueue, attachNotes, blockMissingImages, dispatchTurn, missingQueueReply, newQueue, nextNoteIndex, observeQueue, pauseQueue, queueItem,
+import type { ModelChoice, ModelDefaults } from "../lib/composer-models";
+import { checkpoints, folderInUse, forgetQueue, publishQueue, runningPane, saveQueue, watchQueues } from "../lib/queue-checkpoints";
+import { acknowledgeQueue, activeQueue, attachNotes, blockMissingImages, dispatchTurn, missingQueueReply, nextNoteIndex, observeQueue, pauseQueue, queueItem,
   pauseInstruction, queueRequest, queueReplay, receipt, recoverInterruptedTurn, requestPause, requiresConversationChoice,
   resumeQueue, retryQueue, savedPause, steeringRequest, turnImages, withQueueNote,
-  type PromptQueue, type QueueOptions } from "../lib/prompt-queue";
+  type PromptQueue } from "../lib/prompt-queue";
 import { canSteer, deliver, failureBanner, idleQueueEditor, liveQueueReply, queueWorking, recoverFailure, steer, workingReceipt,
   type Frame, type QueueWriter } from "../lib/queue-transport";
 import { useQueueAwake } from "./useQueueAwake";
@@ -22,12 +22,14 @@ import { addPaneNotification } from "../lib/pane-notifications";
 import { blockerAlert, chooseRoutine, queueAlert, type QueueAlert } from "../lib/queue-events";
 import { library } from "../lib/prompt-library";
 import { trackPromptRun } from "../lib/prompt-activity";
-import { validImages, type PromptImage } from "../lib/prompt-images";
 import { runImages } from "../lib/prompt-library-db";
 import { imagePaths } from "../lib/prompt-image-delivery";
 import type { ModelSwitch } from "./usePendingModel";
+import { checkpointTransition, finishCheckpoint, promptGit, sameProjectFolder } from "../lib/prompt-git";
+import { incomingRun, takeRun, watchTransfers } from "../lib/prompt-run-transfer";
+import { useRunWorkspace } from "./useRunWorkspace";
 
-interface Target extends Pick<ComposerTarget, "terminalType" | "terminalId" | "state" | "sessionId" | "backend"> {
+export interface QueueTarget extends Pick<ComposerTarget, "terminalType" | "terminalId" | "state" | "sessionId" | "backend"> {
   scope: string;
   workingDir: string;
   serverId?: string;
@@ -35,20 +37,23 @@ interface Target extends Pick<ComposerTarget, "terminalType" | "terminalId" | "s
   write: QueueWriter;
   busy: () => boolean;
   changes: ModelSwitch;
+  model?: ModelChoice;
+  brief: () => string | undefined;
   onSubmit: (text: string) => void;
 }
 
-function previous(target: Target) {
+function previous(target: QueueTarget) {
   try {
     return checkpoints(target.scope).find(({ pane, run, runningIn }) => !runningIn &&
-      (run.sessionId && target.sessionId ? run.sessionId === target.sessionId : pane === target.terminalId))?.run ?? null;
+      (run.workspace?.isolated ? !run.workspace.dropped && sameProjectFolder(target.workingDir,run.workspace.path)
+        : run.sessionId && target.sessionId ? run.sessionId === target.sessionId : pane === target.terminalId))?.run ?? null;
   } catch { return null; }
 }
 
 const deliveryDelay = 90_000;
 const unconfirmed = "Delivery unconfirmed. Check the terminal before retrying. No other prompts were sent.";
 
-function notify(target: Target, event?: QueueAlert) {
+function notify(target: QueueTarget, event?: QueueAlert) {
   if (!event) return;
   const { terminalId, terminalType, workingDir, backend } = target;
   void addPaneNotification({
@@ -57,7 +62,7 @@ function notify(target: Target, event?: QueueAlert) {
   }).catch(() => { /* Notification availability never gates the run. */ });
 }
 
-export function usePromptQueue(target: Target) {
+export function usePromptQueue(target: QueueTarget) {
   const { terminalId, scope, sessionId, state } = target;
   const [run, setRun] = useState<PromptQueue | null>(() => previous(target));
   const [notice, setNotice] = useState("");
@@ -66,6 +71,7 @@ export function usePromptQueue(target: Target) {
   const watch = useRef(queueWatch());
   const latest = useRef(target);
   const binding = useRef(state.isCurrent);
+  const startingCheckpoint = useRef<string | undefined>(undefined);
   // Only a dispatch in this process can prove that a saved receipt belongs
   // to the current PTY. Session ids survive an application restart.
   const localTurn = useRef<string | undefined>(undefined);
@@ -103,7 +109,8 @@ export function usePromptQueue(target: Target) {
 
   const commit = useCallback((value: PromptQueue | null, manual = false) => {
     if (!alive.current) return false;
-    let next = value;
+    const intended = value && checkpointTransition(current.current, value);
+    let next = intended;
     if (next) {
       try {
         saveQueue(scope, terminalId, next);
@@ -114,20 +121,22 @@ export function usePromptQueue(target: Target) {
         next = pauseQueue(next, warning);
       }
     }
-    trackPromptRun(library, latest.current, current.current, next);
+    trackPromptRun(library, next?.workspace?.isolated
+      ? { ...latest.current, workingDir: next.workspace.root } : latest.current, current.current, next);
     if (!manual) notify(latest.current, queueAlert(current.current, next));
     publishQueue(terminalId, next ?? undefined);
     current.current = next;
     setRun(next);
     setNotice("");
-    return next === value;
+    return next === intended;
   }, [scope, terminalId]);
 
   useLayoutEffect(() => {
     const value = current.current;
     if (!value) return;
     if (activeQueue(value) && (!binding.current() || !allowsPromptList(state.permission)
-        || (value.sessionId && sessionId !== value.sessionId))) {
+        || (value.sessionId && sessionId !== value.sessionId)
+        || (value.sourceSessionId && value.sourceSessionId === sessionId))) {
       commit(pauseQueue(value, "Agent session changed. Check the pane before resuming."));
     } else if (sessionId && !value.sessionId && activeQueue(value)) {
       commit({ ...value, sessionId });
@@ -137,12 +146,13 @@ export function usePromptQueue(target: Target) {
   const observe = useCallback((rows: readonly ChatMessage[], source: string, reset: boolean,
     activity: readonly ActivityUpdate[] = [], backgroundRunning?: boolean) => {
     const value = current.current;
-    if (!value || (!value.sent && !value.pauseRequested) || value.ended || source !== latest.current.sessionId ||
+    if (!value || (!value.sent && !value.pauseRequested && !value.checkpoint) || value.ended || source !== latest.current.sessionId ||
         (value.sessionId && source !== value.sessionId)) return;
     // A replay starts with older user turns. Match the exact current receipt
     // before inspecting any of them, including after a reconnect.
     if (reset) rows = queueReplay(value, rows, latest.current.terminalType);
-    const sameProcess = (localTurn.current === receipt(value) || (!!value.pauseRequested && !value.sent)) && binding.current();
+    const sameProcess = (localTurn.current === receipt(value) || !!value.checkpoint ||
+      (!!value.pauseRequested && !value.sent)) && binding.current();
     watch.current.observe(value, latest.current.terminalType, rows, reset, activity, backgroundRunning, Date.now(), sameProcess);
     if (!value.sent || !rows.length) return;
     // Providers sometimes record an error as a public final answer instead
@@ -172,10 +182,12 @@ export function usePromptQueue(target: Target) {
     let prepared: { ticket: string; paths: string[] } | undefined;
     let failedImages: string | undefined;
     let pauseStatus = "";
+    let verifiedCheckpoint: string | undefined;
     const waitingAlert = blockerAlert();
     let preference: { note: string; mode: ModelDefaults["queuedMessages"] } | undefined;
     const valid = () => !stopped && alive.current && activeQueue(current.current)
       && current.current.id === activeId && binding.current()
+      && (!current.current.sourceSessionId || current.current.sourceSessionId !== latest.current.sessionId)
       && allowsPromptList(latest.current.state.permission)
       && (!current.current.sessionId || current.current.sessionId === latest.current.sessionId);
 
@@ -185,7 +197,7 @@ export function usePromptQueue(target: Target) {
       const io = latest.current;
       const cli = io.terminalType;
       const now = Date.now();
-      if (!value.pauseRequested && value.retryAt && value.retryAt > now) { idleSince = now; return; }
+      if (!value.checkpoint && !value.pauseRequested && value.retryAt && value.retryAt > now) { idleSince = now; return; }
       const frame = await io.read().catch(() => null);
       if (!valid() || current.current !== value) return;
       if (!frame) {
@@ -222,6 +234,19 @@ export function usePromptQueue(target: Target) {
       }
       waitingAlert(false, now);
       const working = queueWorking(cli, frame) || watch.current.working(value);
+      if (value.checkpoint && value.workspace) {
+        if (working || !frame.bottom) { setNotice("Waiting for the agent to finish…"); return; }
+        idleSince = now;
+        try {
+          setNotice("Saving changes…");
+          const workspace = await promptGit(value.workspace.root,value,"finish",value.checkpoint.item);
+          if (valid() && current.current?.checkpoint === value.checkpoint)
+            commit(finishCheckpoint(current.current,workspace));
+        } catch (e) {
+          if (valid() && current.current) commit(pauseQueue(current.current,"Could not save changes. " + String(e)));
+        }
+        return;
+      }
       if (value.pauseRequested && !value.sent) {
         // A public result or handoff was saved. Don't release ownership
         // while a tool is still running or the editor has not returned.
@@ -330,6 +355,25 @@ export function usePromptQueue(target: Target) {
         idleSince = Date.now();
         return;
       }
+      if (value.workspace && (value.workspace.activeItem == null || verifiedCheckpoint !== value.workspace.revision)) {
+        const item = queueItem(value);
+        try {
+          startingCheckpoint.current = value.id;
+          setNotice("Preparing checkpoint…");
+          const workspace = await promptGit(value.workspace.root,value,"begin",item);
+          if (workspace.activeItem !== item) throw new Error("The new checkpoint did not match this task.");
+          if (valid() && current.current) {
+            verifiedCheckpoint = workspace.revision;
+            commit({ ...current.current, workspace });
+          }
+        } catch (e) {
+          if (valid() && current.current) commit(pauseQueue(current.current,"Could not start checkpoint. " + String(e)));
+        } finally {
+          if (startingCheckpoint.current === value.id) startingCheckpoint.current = undefined;
+        }
+        idleSince = Date.now();
+        return;
+      }
       banner.current = problem;
       watch.current.resetIdle();
       const expected = turnImages(value);
@@ -406,6 +450,13 @@ export function usePromptQueue(target: Target) {
   function arm(next: PromptQueue) {
     if (activeQueue(current.current) || latest.current.busy() || !state.isCurrent() || state.isPasting()
       || state.permissionBusy || !allowsPromptList(state.permission)) return false;
+    if (next.workspace && (next.workspace.dropped || next.workspace.merged ||
+        !sameProjectFolder(next.workspace.path,latest.current.workingDir))) return false;
+    if (next.sourceSessionId && sessionId === next.sourceSessionId) return false;
+    if (next.workspace && folderInUse(next.workspace.path)) {
+      setError("Another list is using this folder. Use an isolated worktree or wait for it to finish.");
+      return false;
+    }
     if (runningPane(next.id)) {
       setError("This list is already running in another pane.");
       return false;
@@ -415,8 +466,31 @@ export function usePromptQueue(target: Target) {
   }
 
   const savedRuns = useCallback(() => checkpoints(scope), [scope]);
+  const workspace = useRunWorkspace(target,run,current,latest,commit,arm);
+  const incoming = useSyncExternalStore(watchTransfers, () => incomingRun(terminalId));
+  useEffect(() => {
+    if (!incoming || (incoming.start && !state.ready)) return;
+    const candidate = takeRun(terminalId, target.workingDir, incoming);
+    if (!candidate || activeQueue(current.current) || runningPane(candidate.id)) return;
+    if (incoming.start) {
+      if (candidate.sourceSessionId && candidate.sourceSessionId === sessionId) {
+        setError("The new pane still belongs to the original conversation. No prompt was sent.");
+        return;
+      }
+      if (candidate.sent) reconnect.current = receipt(candidate);
+      if (!arm({ ...candidate, sessionId })) setError("Check the new pane and its Auto or Full access setting before resuming.");
+    } else {
+      current.current = candidate;
+      setRun(candidate);
+      setError("");
+      setNotice("");
+    }
+  }, [incoming, state.ready, terminalId, sessionId, target.workingDir]);
   return {
     run, active, power, notice, error, observe,
+    probe: workspace.probe, start: workspace.start, review: workspace.review,
+    preview: workspace.preview, requestChanges: workspace.requestChanges, away: workspace.away,
+    projectDirectory: run?.workspace?.isolated ? run.workspace.root : target.workingDir,
     replayTurn: active && run.sent && reconnect.current === receipt(run) ? reconnect.current : undefined,
     addNote: (text: string, item?: number) => {
       const saved = current.current;
@@ -426,27 +500,19 @@ export function usePromptQueue(target: Target) {
       }
       return commit(withQueueNote(saved, text, item));
     },
-    start: async (prompts: string[], options: QueueOptions, images?: PromptImage[][]) => {
-      const next = newQueue(prompts, options, sessionId);
-      if (!images) return arm(next);
-      if (!validImages(images, prompts.length)) throw new Error("Check the prompt images before starting.");
-      next.imageIds = images.map(row => row.map(image => image.id));
-      await runImages.save(next.id, images);
-      if (alive.current && latest.current.scope === scope && latest.current.sessionId === sessionId &&
-          latest.current.terminalId === terminalId && allowsPromptList(latest.current.state.permission) && arm(next)) return true;
-      // When checkpoint storage failed, the paused in-memory run still
-      // owns the attachments and can resume after the user frees space.
-      if (current.current?.id !== next.id) await runImages.remove(next.id);
-      return false;
-    },
     pause: () => {
-      if (activeQueue(current.current) && !current.current.pauseRequested)
-        commit(requestPause(current.current), true);
+      const saved = current.current;
+      if (activeQueue(saved) && !saved.pauseRequested)
+        commit(startingCheckpoint.current === saved.id ? { ...saved, pauseRequested:true } : requestPause(saved), true);
     },
-    differentConversation: !!run && requiresConversationChoice(run, sessionId),
+    differentConversation: !!run && !workspace.away && requiresConversationChoice(run, sessionId),
     resume: (confirmed = false) => {
       const saved = current.current;
       if (!saved || saved.ended || saved !== run || latest.current.sessionId !== sessionId || !state.isCurrent()) return false;
+      if (workspace.away) {
+        void workspace.open().catch(e => setError(String(e)));
+        return false;
+      }
       if (requiresConversationChoice(saved, sessionId) && !confirmed) return false;
       const next = resumeQueue(saved, sessionId, Date.now(), confirmed);
       reconnect.current = next.sent && (localTurn.current !== receipt(next) || !binding.current())
@@ -473,10 +539,12 @@ export function usePromptQueue(target: Target) {
     },
     forget: async (id: string) => {
       if (runningPane(id)) return;
-      const hasImages = savedRuns().some(row => row.run.id === id && row.run.imageIds);
+      const saved = savedRuns().find(row => row.run.id === id)?.run;
+      if (saved?.workspace?.isolated && !saved.workspace.dropped)
+        throw new Error("Discard the isolated worktree before deleting its review history.");
       forgetQueue(scope, id);
       if (current.current?.id === id) { current.current = null; setRun(null); }
-      if (hasImages) await runImages.remove(id);
+      if (saved?.imageIds) await runImages.remove(id);
     },
   };
 }

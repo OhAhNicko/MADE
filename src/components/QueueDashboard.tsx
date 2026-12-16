@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useState } from "react";
-import { LuCheck, LuChevronDown, LuCircle, LuCircleAlert, LuCircleCheck, LuDownload, LuCopy, LuImage, LuLoaderCircle, LuMessageSquare, LuPause, LuPlay, LuX } from "react-icons/lu";
+import { LuCheck, LuChevronDown, LuCircle, LuCircleAlert, LuCircleCheck, LuDownload, LuCopy, LuImage, LuLoaderCircle, LuMessageSquare, LuPause, LuPlay, LuTrash2, LuUndo2, LuX } from "react-icons/lu";
 import type { Checklist } from "../lib/agy-steps";
 import type { QueueController } from "../hooks/usePromptQueue";
 import type { ComposerState } from "../hooks/useMadeComposer";
@@ -13,6 +13,7 @@ import QueueFinalAnswer, { type PrepareChange } from "./QueueFinalAnswer";
 import { groupNotes, PromptClarification, QueueNotes } from "./QueueNotes";
 import { RunImages } from "./PromptImages";
 import { PromptSummary } from "./PromptListTitle";
+import { ItemReview, reviewLabel, RunReview, useQueueReview } from "./QueueReview";
 import { saveMarkdown } from "../lib/queue-markdown";
 import { confirmAction } from "../lib/prompt-modal";
 import "./queue.css";
@@ -36,6 +37,7 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
   const report = useMemo(() => run ? queueReport(run) : "", [run]);
   const { rows, general } = useMemo(() => groupNotes(run), [run]);
   const suite = useMemo(() => run?.suite && describeSuite(run.suite), [run?.suite]);
+  const changes = useQueueReview(queue);
   useEffect(() => {
     setMessage("");
     setNow(Date.now());
@@ -53,10 +55,13 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
     : run.mode === "report" ? "Reporting" : run.results[queueItem(run)]?.recovery === "pending" ? "Resuming"
     : run.followUp || run.revisit !== undefined ? "Applying notes" : steps ? `${steps.done}/${steps.total} steps`
     : run.estimate != null ? `~${run.estimate}%` : "Working";
-  const status = error || run.paused || notice || (pausing && "Progress saved. Wait for the agent to stop before closing MADE.");
+  const status = error || (!changes.space?.dropped && run.paused) || notice || (pausing && "Progress saved. Wait for the agent to stop before closing MADE.");
   const activity = active && run.received && !status && !waiting && (steps?.action || (action !== "Working…" && action));
   const runName = "prompt-report-" + run.id.slice(0, 8) + ".md";
-  const title = run.ended ? (blocked || run.suite?.status !== "pass" ? "Needs review" : "Complete")
+  const stale = !!run.suite && (changes.space?.verificationChanged || changes.partial);
+  const resumable = run.paused && !run.ended && !changes.space?.dropped;
+  const title = changes.space?.dropped && !changes.space.merged ? "Discarded"
+    : run.ended ? (blocked || stale || run.suite?.status !== "pass" ? "Needs review" : "Complete")
     : pausing ? "Pausing" : run.paused ? "Paused" : review ? "Final tests" : "Prompt list";
   async function exportReport(copy: boolean) {
     setMessage("");
@@ -70,6 +75,10 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
     } catch (e) { setMessage("Could not export the report. " + String(e)); }
   }
   async function resume() {
+    if (queue.away) {
+      queue.resume();
+      return;
+    }
     if (queue.differentConversation) {
       const verified = run?.sessionId;
       if (!await confirmAction({
@@ -98,7 +107,7 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
       <time>{elapsedLabel(run.started, run.ended ?? now)}</time>
       {active ? <button aria-label="Pause queue" disabled={pausing}
         data-tooltip={pausing ? "Waiting for the agent to stop" : "Pause at the next safe point"} onClick={queue.pause}><LuPause/></button>
-        : <button aria-label="Dismiss checklist" data-tooltip="Keep in saved runs" onClick={() => queue.select(null)}><LuX/></button>}
+        : <button aria-label="Dismiss checklist" data-tooltip="Keep in saved runs" disabled={changes.busy} onClick={() => queue.select(null)}><LuX/></button>}
     </header>
     <div className="mq-items">
       {run.prompts.map((text, i) => {
@@ -108,6 +117,7 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
         const notes = rows.get(i);
         const imageIds = run.imageIds?.[i];
         const working = current && active && !waiting && !!run.sent;
+        const label = reviewLabel(changes, i);
         return <details key={i} className={current ? "mq-current" : ""} data-ctx-surface="composer-chat" data-ctx-label={text}
           onToggle={imageIds?.length ? e => {
             const open = e.currentTarget.open;
@@ -118,7 +128,9 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
             });
           } : undefined}>
           <PromptSummary text={text} number={i + 1}>
-            {result?.status === "done" ? <LuCircleCheck className="mq-done" aria-label="Done"/> :
+            {label === "Discarded" ? <LuTrash2 aria-hidden/> : label === "Reverted" ? <LuUndo2 aria-hidden/> :
+              label === "Excluded" ? <LuCircle aria-hidden/> :
+              result?.status === "done" ? <LuCircleCheck className="mq-done" aria-label="Done"/> :
               result ? <LuCircleAlert className="mq-problem" aria-label="Blocked"/> :
               working ? <LuLoaderCircle className="mq-spin" aria-hidden/> : <LuCircle aria-label="Pending"/>}
             <span>{heading(text)}</span>
@@ -128,25 +140,26 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
             {notes && <small className="mq-note-count" aria-label={notes.length + (notes.length === 1 ? " note" : " notes")}>
               <LuMessageSquare aria-hidden/>{notes.length}
             </small>}
-            <small>{result ? (result.status === "blocked" ? "Blocked" : result.duration < 1000 ? "<1s" : elapsedLabel(0, result.duration))
+            <small>{label ?? (result ? (result.status === "blocked" ? "Blocked" : result.duration < 1000 ? "<1s" : elapsedLabel(0, result.duration))
               : current ? (active ? stage : "Paused") : run.results[i]?.recovery === "pending" ? "Retry queued"
-              : updating ? "Update queued" : ""}</small>
+              : updating ? "Update queued" : "")}</small>
             <LuChevronDown className="mq-chevron"/>
           </PromptSummary>
           <PromptDetail text={text} result={run.results[i]} links={links} runId={run.id} item={i}
             imageIds={expanded.has(i) ? imageIds : undefined}/>
           <PromptClarification item={i} run={run} notes={notes} addNote={queue.addNote}/>
+          {changes.items.has(i) && <ItemReview review={changes} item={i}/>}
         </details>;
       })}
     </div>
     {review && <details className="mq-review">
       <summary>
-        {run.suite ? (run.suite.status === "pass" ? <LuCheck className="mq-done"/> : <LuCircleAlert className="mq-problem"/>)
+        {run.suite ? (run.suite.status === "pass" && !stale ? <LuCheck className="mq-done"/> : <LuCircleAlert className="mq-problem"/>)
           : active && !waiting ? <LuLoaderCircle className="mq-spin"/> : <LuCircle/>}
-        <span>Focused test suite</span><small>{run.suite?.issue ? "Needs review" : run.suite ? { pass: "Passed", fail: "Failed", blocked: "Blocked" }[run.suite.status] : (active ? stage : "Paused")}</small><LuChevronDown className="mq-chevron"/>
+        <span>Focused test suite</span><small>{stale ? "Retest needed" : run.suite?.issue ? "Needs review" : run.suite ? { pass: "Passed", fail: "Failed", blocked: "Blocked" }[run.suite.status] : (active ? stage : "Paused")}</small><LuChevronDown className="mq-chevron"/>
       </summary>
       <div className="mq-detail">{suite && run.suite ? <>
-        <div>{suite.summary}</div>
+        <div>{stale && "Original run · "}{suite.summary}</div>
         {suite.review && <div>{suite.review}</div>}
         {suite.caveat && <div className="mq-caveat">{suite.caveat}</div>}
         <details className="mq-evidence">
@@ -154,14 +167,17 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
           <ComposerReply row={{ role: "assistant", text: run.suite.issue && run.unverified ? run.unverified : run.suite.body }} target={links}/>
         </details>
       </> : "Checking the combined changes across affected files and features."}</div>
+      {changes.items.has(run.prompts.length) && <ItemReview review={changes} item={run.prompts.length}/>}
     </details>}
     <QueueNotes notes={general}/>
+    <RunReview review={changes}/>
     <div role="status" aria-live="polite">
       {activity && <p>{activity}</p>}
       {status && <p>{status}</p>}
       {waiting && <p>{run.retryReason} · Retry {run.retries}/{run.correction ? 1 : 2} at {new Date(run.retryAt!).toLocaleString()}</p>}
-      {run.paused && queue.differentConversation && <p>Original conversation not verified. Resuming here requires confirmation.</p>}
-      {run.paused && !permitted && <p>{!state.ready ? "Waiting for the agent to start." : "Choose Auto or Full access in Permissions before resuming."}</p>}
+      {resumable && queue.away && <p>Open the isolated worktree to resume this list.</p>}
+      {resumable && !queue.away && queue.differentConversation && <p>Original conversation not verified. Resuming here requires confirmation.</p>}
+      {resumable && !queue.away && !permitted && <p>{!state.ready ? "Waiting for the agent to start." : "Choose Auto or Full access in Permissions before resuming."}</p>}
       {message && <p>{message}</p>}
     </div>
     {run.paused && run.handoff && <div className="mq-notes">
@@ -175,9 +191,10 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
       <div className="mq-detail">{run.unverified}</div>
     </details>}
     <footer>
-      {run.paused && !run.ended && <button className="mq-resume" disabled={!permitted} onClick={resume}><LuPlay/>Resume</button>}
+      {resumable && <button className="mq-resume" disabled={(!queue.away && !permitted) || changes.busy}
+        onClick={resume}><LuPlay/>{queue.away ? "Open worktree" : "Resume"}</button>}
       {active && <small>{[agents ? `${agents} active helpers` : run.team && "Team requested", power].filter(Boolean).join(" · ")}</small>}
-      {!run.ended && <button onClick={openTerminal}>Terminal</button>}
+      {!run.ended && !changes.space?.dropped && <button onClick={openTerminal}>Terminal</button>}
       {(!active || run.results.length > 0) && <>
         <button aria-label="Copy report" data-tooltip="Copy report" onClick={() => exportReport(true)}><LuCopy/></button>
         <button onClick={() => exportReport(false)}><LuDownload/>Report .md</button>

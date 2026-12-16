@@ -267,6 +267,7 @@ export default function PromptComposer({
   const submitInFlightRef = useRef(false);
   const [submitting, setSubmitting] = useState(false);
   const notifyChat = useRef<((text: string) => void) | null>(null);
+  const captureBrief = useRef<(() => string | undefined) | null>(null);
   const compactRequest = useRef<{ expires: number; count: number } | null>(null);
   const contextMode = useAppStore(s => s.composerContextMode);
   const usageMode = useAppStore(s => s.composerUsageMode);
@@ -456,6 +457,7 @@ export default function PromptComposer({
   const knowledgeRevision = useKnowledgeStore((s) => s.projects[knowledgeKey]?.revision ?? 0);
   const queue = usePromptQueue({
     scope: listKey, terminalId, terminalType, workingDir, serverId, backend, sessionId, state, read, write, onSubmit, changes,
+    model: agy?.model ?? live?.model, brief: () => captureBrief.current?.(),
     busy: () => submitInFlightRef.current || changes.isApplying() || state.permissionBusy || signingIn,
   });
   const permissionTarget = {
@@ -2725,7 +2727,7 @@ export default function PromptComposer({
     )}
     {docked && !signingIn && <ComposerChat key={terminalId + terminalType} {...{ sessionId, expectTranscript, backend, terminalId, terminalType, context, state, workingDir, serverId, screen, read, write, sent }}
       hasHistory={live?.hasHistory} openHistory={ticketPane ? undefined : openSessionHistory}
-      queue={queue} prepareChange={prepareChange} notifyChat={notifyChat}
+      queue={queue} prepareChange={prepareChange} notifyChat={notifyChat} captureBrief={captureBrief}
       modelPending={!!changes.pending} observeModelWork={changes.observeWork}
       commandOpen={commandPanel?.action === "live"} visible={isTabActive && chat} openTerminal={showTerminal} setSent={setSent}
       sentImages={imageSession.current && imageSession.current !== mediaKey ? [] : sentImages} onImageCount={setImageCount} showImages={showImages} setShowImages={setShowImages}/>}
@@ -3479,7 +3481,7 @@ export default function PromptComposer({
         <button aria-label="Attach files" data-tooltip="Attach files" onClick={() => void attachFiles()}><LuPlus size={16}/></button>
         <ComposerPermissions {...permissionTarget}/>
         {isAgentPane && <PromptList key={listKey} queue={queue}
-          target={permissionTarget} project={{ path: workingDir, serverId }} draft={plainDraft}
+          target={permissionTarget} project={{ path: queue.projectDirectory, serverId }} draft={plainDraft}
           current={isActive && isTabActive && chat} usePrompt={applyLibraryPrompt}
           hasAttachments={!!localImages.length || !!consoleSnippet}
           ready={state.ready && !waiting} remote={backend === "ssh"}/>}

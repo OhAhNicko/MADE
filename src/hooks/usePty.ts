@@ -2,6 +2,7 @@ import { useEffect, useRef, useCallback } from "react";
 import { invoke, Channel } from "@tauri-apps/api/core";
 import type { TerminalType } from "../types";
 import { prepareModelLaunch } from "../lib/composer-launch";
+import { finishPromptSpawn, promptSpawn } from "../lib/prompt-run-spawn";
 import type { AgyReading } from "../lib/agy-meter";
 import type { ModelChoice } from "../lib/composer-models";
 import type { PaneSessionUpdate, PendingSession } from "../types";
@@ -144,6 +145,7 @@ export function usePty({
       const isStale = () => cancelled || spawnIdRef.current !== thisSpawnId;
 
       const backend = backendRef.current;
+      const run = !currentServerId ? promptSpawn(termId, currentWorkingDir, terminalType, backend) : undefined;
 
       // Wait for the correct CLI cache to be ready before spawning
       if (backend === "native") {
@@ -152,7 +154,7 @@ export function usePty({
       } else if (backend === "windows") {
         await windowsReady;
         if (isStale()) return;
-      } else if (isWslTerminal(terminalType, backend) && (sessionResumeIdRef.current || sessionPending)) {
+      } else if (isWslTerminal(terminalType, backend) && (sessionResumeIdRef.current || sessionPending || run)) {
         // For WSL resume spawns, wait for WSL to boot before invoking wsl.exe.
         // Fresh spawns can race ahead and use the pool (or start wsl.exe cold).
         await wslReady;
@@ -201,7 +203,7 @@ export function usePty({
           ? peekTicketForTerminal(termId)
           : undefined;
       const permission = launchPermission(terminalType, {
-        override: composerPermission,
+        override: run?.permission ?? composerPermission,
         globalYolo: !!useAppStore.getState().cliYolo[terminalType],
         remote: !!currentServerId,
         ticket: !!parkedTicket,
@@ -393,7 +395,7 @@ export function usePty({
         // as the "resume" id suppresses minting a second one.
         const assigned = claudeSessionIdArgs(
           terminalType,
-          resumeId ?? parkedTicket?.fork?.newSessionId,
+          resumeId ?? parkedTicket?.fork?.newSessionId ?? run?.assignedId,
         );
         if (assigned.sessionId) {
           extraArgs.push(...assigned.args);
@@ -407,14 +409,18 @@ export function usePty({
         // Must be pushed LAST: getTerminalConfig emits `<extraArgs> <resumeArgs>`,
         // and a positional placed before `--session-id <uuid>` would swallow the
         // uuid as a second positional.
-        const launch = await prepareModelLaunch(terminalType, backend, composerArgs,
+        const launch = await prepareModelLaunch(terminalType, backend, run?.modelArgs ?? composerArgs,
           !!resumeId || !!parkedTicket?.fork, parkedTicket?.model);
         if (isStale()) return;
         launchedModel = launch.display;
         extraArgs.push(...launch.args);
+        if (run?.assignedId && !resumeId) assignedId = run.assignedId;
         tracker = track(extraArgs, resumeId);
+        // Put Codex's fork subcommand after all shared CLI options. Only
+        // the child session is eligible for binding to the new pane.
+        if (run && !resumeId) extraArgs.push(...run.forkArgs);
         const pendingPrompt = takePendingPrompt(termId);
-        if (pendingPrompt) extraArgs.push(...firstPromptArgs(terminalType, pendingPrompt));
+        if (!run && pendingPrompt) extraArgs.push(...firstPromptArgs(terminalType, pendingPrompt));
         cwd = currentWorkingDir || undefined;
 
         if (backend === "native") {
@@ -457,7 +463,7 @@ export function usePty({
           // (Linux path) launch args.
           const cwdForConfig = terminalType === "shell"
             ? (currentWorkingDir || undefined)
-            : (resumeId ? wslCwd : undefined);
+            : (resumeId || run ? wslCwd : undefined);
           // Shell panes: per-project WSL/WIN badge override, else the pane's
           // backend — wsl-backed projects preload WSL bash inside PowerShell.
           const psMode = terminalType === "shell"
@@ -467,7 +473,7 @@ export function usePty({
           command = config.command;
 
           args = [...config.args];
-          if (isWslTerminal(terminalType, backend) && wslCwd && !resumeId) {
+          if (isWslTerminal(terminalType, backend) && wslCwd && !resumeId && !run) {
             // Fresh spawns: use wsl.exe --cd flag
             args = ["--cd", wslCwd, ...args];
           }
@@ -506,7 +512,9 @@ export function usePty({
         // which may lack env setup that Claude needs for --resume.
         // The normal spawn path uses bash -lic (full login shell) for resume.
         // Windows mode skips pool entirely (no WSL pool).
-        if (!currentServerId && backend !== "windows" && isWslTerminal(terminalType, backend) && !sessionResumeIdRef.current) {
+        // Pooled shells can continue after a failed cd. A worktree launch
+        // must always fail closed at the requested directory.
+        if (!run && !currentServerId && backend !== "windows" && isWslTerminal(terminalType, backend) && !sessionResumeIdRef.current) {
           const wslCwd = currentWorkingDir ? toWslPath(currentWorkingDir) : undefined;
           // Must be the same extraArgs the non-pooled path uses: it carries
           // `--session-id <uuid>`, which the pane has ALREADY committed to via
@@ -563,6 +571,7 @@ export function usePty({
         }
 
         ptyIdRef.current = id;
+        if (run) finishPromptSpawn(termId);
         if (assignedId) onSessionIdAssignedRef.current?.(assignedId);
 
         // Replay buffered resize — fitAddon.fit() likely fired before

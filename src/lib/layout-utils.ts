@@ -1,6 +1,14 @@
 import type { PaneLayout, PaneLeaf, PaneBrowser, PaneKanban, PaneCodeReview, PaneFileViewer, PaneGame, PaneSplit, TerminalType, GameType } from "../types";
 
 let paneCounter = 0;
+/** A source tab and its new worktree can open within a single millisecond.
+ * Preserve the tab id format while ensuring focus and close affect one tab. */
+export function generateTabId(tabs: readonly {id: string}[], stamp = Date.now()): string {
+  const taken = new Set(tabs.map(tab => tab.id));
+  while (taken.has(`tab-${stamp}`)) stamp++;
+  return `tab-${stamp}`;
+}
+
 export function generatePaneId(): string {
   return `pane-${Date.now()}-${++paneCounter}`;
 }

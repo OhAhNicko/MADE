@@ -5,6 +5,7 @@ import { describeSuite, describeTask, finalAnswerText, reportFields } from "./qu
 import { passIssue, verifiedSuite } from "./queue-evidence.ts";
 import { routineQuestion, type RoutineChoice } from "./queue-events.ts";
 import type { PromptRef } from "./prompt-library.ts";
+import type { PromptWorkspace } from "./prompt-git";
 
 export type ItemResult = {
   status: "done" | "blocked"; body: string; duration: number; unverified?: string;
@@ -16,6 +17,7 @@ export type ItemResult = {
 export type Suite = { status: "pass" | "fail" | "blocked"; body: string; issue?: string };
 export type QueueOptions = {
   team: boolean; awake: boolean;
+  isolated?: boolean;
   promptRefs?: (PromptRef | null)[];
   listRef?: PromptRef;
 };
@@ -28,6 +30,11 @@ export interface QueueNote {
 export interface PromptQueue extends QueueOptions {
   id: string;
   sessionId?: string;
+  workspace?: PromptWorkspace;
+  conversation?: "fork" | "handoff" | "fresh";
+  sourceSessionId?: string;
+  context?: string;
+  checkpoint?: { item: number; notes: number; ended?: number; suite?: Suite };
   prompts: string[];
   // Only opaque identifiers go in the JSON checkpoint. The PNGs are kept
   // separately in IndexedDB and local paths are resolved at dispatch time.
@@ -128,6 +135,19 @@ export function withQueueNote(run: PromptQueue, input: string, target?: number):
   const problem = listError(notes.map(note => note.text).join("\n"));
   if (problem) throw new Error(problem);
   return attachNotes(run, notes);
+}
+
+export function revisePrompt(run: PromptQueue, item: number, input: string, sessionId?: string, now = Date.now()) {
+  const space = run.workspace;
+  if (!run.ended || !space || space.merged || space.dropped || !run.results[item] ||
+    space.items.some(row => row.item === item && row.state !== "kept"))
+    throw new Error("This task is no longer available for updates.");
+  // An explicit revision opens the same list, preserving every other
+  // result and attachment. The previous suite no longer covers the work.
+  const open = { ...run, ended: undefined, suite: undefined, suiteRetried: undefined,
+    sessionId, paused: undefined, pauseRequested: undefined, checkpoint: undefined };
+  const revised = withQueueNote(open, input, item);
+  return { ...revised, itemStarted: now };
 }
 
 // Also used if the editor became busy while a dispatch was being prepared.
@@ -236,6 +256,9 @@ export function queueRequest(run: PromptQueue, paths: string[] = []): string {
       ? "Run the complete test suite for all affected files and features only. Fix issues and retest. Use FAIL for failures or BLOCKED if untested."
       : run.prompts[item]),
     notes && "Notes (latest wins):\n" + notes,
+    run.isolated && !run.results.length && run.context && "Prior conversation (context only): " + run.context,
+    run.workspace && (run.isolated ? "Work only in this checkout. Ignore earlier project paths. " : "") +
+      "MADE checkpoints edits. Leave Git history and staging to MADE.",
     paths.length > 0 && "Inspect these images for this task:\n" +
       paths.map((path, i) => `Image ${i+1}: "${path}"`).join("\n"),
     run.handoff && run.mode === "recover" && "Last stopping point:\n" + run.handoff,
@@ -254,6 +277,7 @@ export function queueReport(run: PromptQueue): string {
     "# Prompt list report",
     `${new Date(run.started).toISOString()} · ${run.team ? "Team requested" : "Solo"} · ${done}/${run.prompts.length} done · ${blocked} blocked`,
     run.paused && "Paused — " + run.paused,
+    run.workspace?.verificationChanged && "Changes were edited after verification. The results below describe the previous version.",
     run.paused && run.handoff && "## Where the agent stopped\n\n" + run.handoff,
     run.notes?.length && "## User clarifications\n\n" + run.notes.map(note =>
       `- ${note.item < run.prompts.length ? "Prompt " + (note.item + 1) : "Final review"}${note.scope === "prompt" ? " only" : ""} — ${note.text}`).join("\n"),
@@ -261,7 +285,9 @@ export function queueReport(run: PromptQueue): string {
     ...run.prompts.map((text, i) => {
       const result = run.results[i];
       const body = result?.body.replace(/^(Result|Implementation|Checks|Test|Decision|Selected|Reason|Alternative|Change|Evidence):[ \t]*/gim, "\n**$1**  \n").trim();
-      const state = result?.recovery === "pending" ? "RETRY PENDING · Interrupted"
+      const disposition = run.workspace?.items.find(entry => entry.item === i)?.state;
+      const state = disposition && disposition !== "kept" ? disposition.toUpperCase()
+        : result?.recovery === "pending" ? "RETRY PENDING · Interrupted"
         : updates.has(i) ? "UPDATE PENDING · Previous result" : result?.status.toUpperCase();
       return `## ${i + 1}. ${heading(text)}\n\n${result ? "**" + state + "**\n\n" + body : "Unverified"}`;
     }),
@@ -278,7 +304,8 @@ export function pauseQueue(run: PromptQueue, reason: string): PromptQueue {
 // stopped. Between turns the saved cursor is already a safe boundary.
 export function requestPause(run: PromptQueue): PromptQueue {
   if (!activeQueue(run) || run.pauseRequested) return run;
-  return run.sent ? { ...run, pauseRequested: true, pauseReceipt: receipt(run) } : savedPause(run);
+  return run.sent || run.checkpoint || run.workspace?.activeItem != null
+    ? { ...run, pauseRequested: true, pauseReceipt: receipt(run) } : savedPause(run);
 }
 
 export function savedPause(run: PromptQueue): PromptQueue {

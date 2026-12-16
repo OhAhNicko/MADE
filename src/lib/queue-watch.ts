@@ -17,7 +17,7 @@ export function queueWatch() {
   // A handoff advances the receipt before the last background process or
   // delegated agent necessarily stops. Keep tracking them across that edge.
   function settling(run: PromptQueue) {
-    return run.pauseRequested && !run.sent && run.id === runId;
+    return (run.pauseRequested || run.checkpoint) && !run.sent && run.id === runId;
   }
 
   function bind(run: PromptQueue) {
@@ -53,7 +53,7 @@ export function queueWatch() {
     },
     working(run: PromptQueue) {
       return (ticket === receipt(run) && turn) || ((ticket === receipt(run) || !!settling(run)) &&
-        (background || (!!run.pauseRequested && activity.agents.length > 0)));
+        (background || ((!!run.pauseRequested || !!run.checkpoint) && activity.agents.length > 0)));
     },
     // Measure a continuous idle interval, never the age of the task. Also
     // break the interval if a transcript update arrived between screen reads.
