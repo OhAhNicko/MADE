@@ -57,7 +57,7 @@ export async function readSessionContext(
    * the account-only response can populate usage independently.
    */
   projectPath?: string,
-  onUsage?: (usage: AccountUsage) => void,
+  onUsage?: (usage: AccountUsage, sessionName?: string) => void,
 ): Promise<ContextInfo | null> {
 
   const supported = terminalType === "claude" || terminalType === "codex";
@@ -108,7 +108,9 @@ export async function readSessionContext(
     const claudePercent = terminalType === "claude" && sessionId
       ? parseUsedPercentage(parts[3]?.split(":")[0]) : null;
     if (claudePercent != null) usage.percentLeft = 100 - claudePercent;
-    onUsage?.(usage);
+    // A verified session can have a name even before its first token event.
+    const sessionName = sessionId ? parts.slice(terminalType === "claude" ? 12 : 7).join("|") : "";
+    onUsage?.(usage, sessionName);
     const used = parseInt(parts[0], 10);
     const reportedWindow = parseInt(parts[1], 10);
     const model = parts[2] || null;
@@ -131,7 +133,6 @@ export async function readSessionContext(
     let speed: string | null = null;
     let compactCount: number | null = null;
     let projectCostUsd: number | null = null;
-    let sessionName: string | null = null;
 
     if (terminalType === "claude") {
       // Claude: |SL_USED_PCT:RL_5H:RL_WEEKLY|COST_USD|DURATION_MS|VERSION|SERVICE_TIER|SPEED|COMPACT_COUNT|PROJECT_COST|EFFORT
@@ -147,12 +148,10 @@ export async function readSessionContext(
       const pc = parts[10] ? parseFloat(parts[10]) : null;
       projectCostUsd = pc !== null && !isNaN(pc) ? pc : null;
       effort = parts[11] || null;
-      sessionName = parts.slice(12).join("|") || null;
     } else if (terminalType === "codex") {
       // Codex: |RL_5H|RL_WEEKLY|EFFORT|COLLAB_MODE|TITLE
       effort = parts[5] || null;
       collabMode = parts[6] || null;
-      sessionName = parts.slice(7).join("|") || null;
     }
 
     return {
@@ -170,7 +169,7 @@ export async function readSessionContext(
       speed,
       compactCount,
       projectCostUsd,
-      sessionName,
+      sessionName: sessionName || null,
     };
   } catch {
     return null;

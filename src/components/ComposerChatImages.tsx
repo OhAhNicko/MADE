@@ -46,7 +46,9 @@ function useVisibleImage(image: ChatImage, element: React.RefObject<HTMLElement 
     const observer = new IntersectionObserver(([entry]) => {
       const current = ++generation;
       if (!entry.isIntersecting) {
-        setLoaded(undefined);
+        // A missing file collapses to a link. Don't expand it back into an
+        // empty frame if that size change alone moved it out of view.
+        setLoaded(previous => previous === null ? null : undefined);
         return;
       }
       void read(image).then(result => {
@@ -57,6 +59,20 @@ function useVisibleImage(image: ChatImage, element: React.RefObject<HTMLElement 
     return () => { ++generation; observer.disconnect(); };
   }, [read, image, element]);
   return { loaded, fail: () => setLoaded(null) };
+}
+
+// A file link has no session gallery entry. Keep the existing link as the
+// click target even if the draft has moved or cannot be decoded.
+export function ReplyImage({ path, children }: { path: string; children: ReactNode }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const image = useMemo(() => ({ localPath: path }), [path]);
+  const { loaded, fail } = useVisibleImage(image, ref);
+  return <span ref={ref} className={loaded === null ? undefined : "mc-reply-image"}>
+    {loaded !== null && <span className="mc-reply-frame" aria-hidden="true">
+      {loaded && <img src={loaded.dataUri} alt="" decoding="async" onError={fail}/>}
+    </span>}
+    <span>{children}</span>
+  </span>;
 }
 
 function FilmstripThumbnail({ image }: { image: ChatImage }) {

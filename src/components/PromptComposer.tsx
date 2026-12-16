@@ -1,4 +1,11 @@
 import { isHistoryCommand } from "../lib/session-history";
+import { readSessionsIndex } from "../lib/sessions-index";
+import { readSessionContext } from "../lib/context-parser";
+import { truncateSessionTitle } from "../lib/session-title";
+import { toWslPath } from "../lib/terminal-config";
+import { getCachedDistro } from "../lib/wsl-cache";
+import { chatCommand, cleanName, commandChoices, commandError, renameConfirmed, type ChatCommand } from "../lib/composer-commands";
+import ComposerCommandPanel from "./ComposerCommandPanel";
 import { loginPrompt } from "../lib/cli-login";
 import { isAiCli } from "../lib/cli-catalog";
 import { requestCliInstall } from "../lib/cli-install-modal";
@@ -12,6 +19,9 @@ import { useClipboardImageStore, type ClipboardImage } from "../store/clipboardI
 import { useBrowserConsoleStore } from "../store/browserConsoleStore";
 import { getImageLabel, resolveImagePath } from "../lib/clipboard-insert";
 import { registerImageMask } from "../lib/image-mask";
+import { attachAtCaret, labeledDraft, markerRanges, removeMarker, replaceMarkers,
+  restoreMarkers, snapSelection, visibleFiles } from "../lib/composer-attachments";
+import ComposerImagePills from "./ComposerImagePills";
 import { SLASH_COMMANDS, SLASH_ARG_HINTS, loadUserSkills, type SlashCommand } from "../lib/slash-commands";
 import { resolveTerminalFontFamily, terminalFontStack } from "../lib/terminal-fonts";
 import { useKnowledgeStore } from "../store/knowledgeStore";
@@ -248,6 +258,9 @@ export default function PromptComposer({
     return () => clearTimeout(timer);
   }, [sessionId, sent]);
   const [attachmentError, setAttachmentError] = useState("");
+  const [commandPanel, setCommandPanel] = useState<(ChatCommand & { before?: string[] }) | null>(null);
+  const [sendingCommand, setSendingCommand] = useState(false);
+  useEffect(() => { setCommandPanel(null); }, [chat, sessionId, state.isCurrent]);
   const [modelBusy, setModelBusy] = useState(false);
   const notifyChat = useRef<((text: string) => void) | null>(null);
   const compactRequest = useRef<{ expires: number; count: number } | null>(null);
@@ -357,7 +370,7 @@ export default function PromptComposer({
   }, [screen, docked, terminalType, state.isCurrent, state.permissionBusy, state.launchedPermission, state.reportPermission, signingIn]);
   const inputDialog = chat ? inspectDialog(screen.lines, terminalType) : undefined;
   const codexQuestion = !!inputDialog?.kind.startsWith("codex-");
-  const waiting = modelBusy || state.permissionBusy || signingIn || (!!inputDialog && inputDialog.kind !== "none");
+  const waiting = sendingCommand || modelBusy || state.permissionBusy || signingIn || (!!inputDialog && inputDialog.kind !== "none");
   const [hidden, setHidden] = useState(false);
   const hiddenRef = useRef(false);
   const visible = !signingIn && (docked ? chat : (nativeInline ? offset != null : !hidden));
@@ -387,10 +400,11 @@ export default function PromptComposer({
     setPromptifying(true);
     if (docked) setAttachmentError("");
     try {
-      const rewritten = await promptify(draft.trim(), queue.active);
+      const input = hasPills ? labeledDraft(draft, localImages) : draft;
+      const rewritten = await promptify(input.trim(), queue.active);
       // Don't replace a newer draft if the user typed or sent while waiting.
-      if (textareaRef.current?.value !== draft || !rewritten.trim() || rewritten === draft.trim()) return;
-      setValue(rewritten);
+      if (textareaRef.current?.value !== draft || !rewritten.trim() || rewritten === input.trim()) return;
+      setValue(hasPills ? restoreMarkers(rewritten, localImages) : rewritten);
       setHistoryIdx(-1);
       if (isActiveRef.current && !fullscreenModalOpen()) textareaRef.current.focus();
     } catch (error) {
@@ -478,25 +492,79 @@ export default function PromptComposer({
       field.scrollTop = field.scrollHeight;
     });
   }
-  const imgCycleRef = useRef<{ num: number } | null>(null); // tracks current [Img N] for Tab cycling
+  const imgCycleRef = useRef<{ num: number; marker?: string } | null>(null); // tracks current [Img N] for Tab cycling
   const slashTokenRef = useRef<{ start: number; end: number } | null>(null); // position of current slash token in value
-  const [localImages, setLocalImages] = useState<ClipboardImage[]>([]);
-  async function attachFiles() {
+  type Attachment = ClipboardImage & { marker?: string };
+  const [files, setLocalImages] = useState<Attachment[]>([]);
+  // A recalled history row has no attachments. Going back down restores
+  // the markers and thumbnails belonging to the original draft.
+  const localImages = visibleFiles(files, value);
+  const filesRef = useRef(files);
+  filesRef.current = files;
+  const nextSlot = useRef(1);
+  const clearedFiles = useRef<{ text: string; files: Attachment[] } | null>(null);
+  useEffect(() => useUndoClearStore.subscribe(state => {
+    if (state.clearedText !== clearedFiles.current?.text) clearedFiles.current = null;
+  }), []);
+  const hasPills = localImages.some(image => image.marker);
+  const plainDraft = hasPills ? replaceMarkers(value, localImages, () => "") : value;
+
+  function editAttachments(text: string, caret: number, images: Attachment[]) {
+    const field = textareaRef.current;
+    if (!field) return;
+    filesRef.current = images;
+    setLocalImages(images);
+    setValue(text);
+    setHistoryIdx(-1);
+    setGhostText("");
+    setSlashMatches([]);
+    closeAtPopup();
+    imgCycleRef.current = null;
+    requestAnimationFrame(() => {
+      if (!field.isConnected || field.value !== text) return;
+      field.setSelectionRange(caret, caret);
+      if (isActiveRef.current && !fullscreenModalOpen()) field.focus({ preventScroll: true });
+    });
+  }
+
+  function insertFiles(items: (ClipboardImage | string)[], cycle?: { from: number; num: number }) {
+    const field = textareaRef.current;
+    if (!field?.isConnected) return;
+    const text = field.value;
+    const start = cycle?.from ?? field.selectionStart;
+    const end = cycle ? text.length : field.selectionEnd;
+    const edit = attachAtCaret<Attachment>(text, start, end, filesRef.current, items, nextSlot.current);
+    if (!edit) return;
+    nextSlot.current = edit.nextSlot;
+    editAttachments(edit.text, edit.caret, edit.files);
+    if (cycle) imgCycleRef.current = { num: cycle.num, marker: edit.first };
+  }
+
+  function detachImage(image: Attachment) {
+    if (!image.marker) {
+      setLocalImages(old => old.filter(file => file.id !== image.id));
+      return;
+    }
+    const removed = removeMarker(value, image.marker, textareaRef.current?.selectionStart ?? value.length);
+    editAttachments(removed.text, removed.caret, localImages.filter(file => file !== image));
+  }
+
+  async function attachFiles(paths?: string[]) {
     try {
-      const paths = await open({ multiple: true });
-      if (!paths) return;
+      const selected = paths ?? await open({ multiple: true });
+      if (!selected) return;
       setAttachmentError("");
-      for (const path of paths) {
+      const items: (ClipboardImage | string)[] = [];
+      for (const path of selected) {
         const dataUri = isImagePath(path) ? await readImageDataUri(path) : null;
         if (dataUri) {
-          const image: ClipboardImage = { id: crypto.randomUUID(), timestamp: Date.now(), winPath: path, dataUri, source: "external" };
-          setLocalImages(old => old.some(i => i.winPath === path) ? old : [...old, image]);
+          items.push({ id: crypto.randomUUID(), timestamp: Date.now(), winPath: path, dataUri, source: "external" });
         } else {
           const resolved = await resolveImagePath(path, "drop", terminalId);
-          if (resolved) setValue(old => (old ? old + " " : "") + resolved);
+          if (resolved) items.push(resolved);
         }
       }
-      textareaRef.current?.focus();
+      insertFiles(items);
     } catch (e) { setAttachmentError(String(e)); }
   }
   const [previewImage, setPreviewImage] = useState<{ dataUri: string; winPath: string } | null>(null);
@@ -543,7 +611,7 @@ export default function PromptComposer({
           });
           break;
         case "delete":
-          setLocalImages((prev) => prev.filter((im) => im.id !== img.id));
+          detachImage(img);
           break;
       }
     },
@@ -566,8 +634,9 @@ export default function PromptComposer({
     const el = composerRef.current;
     if (!el) return;
     const handler = (e: Event) => {
-      const paths = (e as CustomEvent<{ paths: string[] }>).detail.paths;
+      const { paths, local } = (e as CustomEvent<{ paths: string[]; local?: boolean }>).detail;
       if (!paths.length) return;
+      if (local) { void attachFiles(paths); return; }
       const insertion = paths.join(" ");
       setValue((prev) => (prev ? prev + " " + insertion : insertion));
     };
@@ -597,7 +666,9 @@ export default function PromptComposer({
       if (!isActiveRef.current || !composerRef.current?.getClientRects().length) return;
       const text = (e as CustomEvent<string>).detail;
       if (text) {
-        setValue(text);
+        const saved = clearedFiles.current;
+        if (saved?.text === text) setLocalImages(saved.files);
+        setValue(saved?.text === text ? text : replaceMarkers(text, [], () => ""));
         setHistoryIdx(-1);
         draftRef.current = "";
         setTimeout(() => textareaRef.current?.focus(), 30);
@@ -1299,6 +1370,11 @@ export default function PromptComposer({
   useEffect(() => {
     if (!pendingImage || pendingImage.terminalId !== terminalId) return;
     const img = pendingImage.image;
+    if (docked) {
+      useClipboardImageStore.getState().setPendingComposerImage(null);
+      insertFiles([img]);
+      return;
+    }
     let added = false;
     setLocalImages((prev) => {
       if (prev.some((i) => i.id === img.id)) return prev;
@@ -1320,7 +1396,7 @@ export default function PromptComposer({
       const end = ta.value.length;
       ta.setSelectionRange(end, end);
     });
-  }, [pendingImage, terminalId]);
+  }, [pendingImage, terminalId, docked]);
 
   // Load user-defined custom commands from ~/.<cli>/commands/ and <project>/.<cli>/commands/
   // Runs for claude, codex, and agy; re-runs if terminalType or workingDir changes.
@@ -1568,13 +1644,7 @@ export default function PromptComposer({
 
   function computeSlashMatches(val: string, cursorPos: number): SlashCommand[] {
     if (queue.active) { slashTokenRef.current = null; return []; }
-    const builtins = SLASH_COMMANDS[terminalType] ?? [];
-    // User skills take precedence: remove any built-in whose name is overridden by a skill
-    const skillNames = new Set(userSkills.map((s) => s.name));
-    const commands = [
-      ...builtins.filter((c) => !skillNames.has(c.name)),
-      ...userSkills,
-    ];
+    const commands = commandChoices(terminalType, userSkills);
     if (!commands.length) { slashTokenRef.current = null; return []; }
     const token = findSlashToken(val, cursorPos);
     if (!token) { slashTokenRef.current = null; return []; }
@@ -1597,9 +1667,7 @@ export default function PromptComposer({
     }));
   }
 
-  function runHistoryCommand(text: string) {
-    if (!isHistoryCommand(text, chat, ticketPane)) return false;
-    // Keep attachments and the live session intact if the picker is dismissed.
+  function clearCommand() {
     setValue("");
     setHistoryIdx(-1);
     draftRef.current = "";
@@ -1609,11 +1677,33 @@ export default function PromptComposer({
     setSlashSelectedIdx(0);
     setSlashScrollOffset(0);
     slashTokenRef.current = null;
+  }
+
+  function runHistoryCommand(text: string) {
+    if (!isHistoryCommand(text, chat, ticketPane)) return false;
+    clearCommand();
     openSessionHistory();
     return true;
   }
 
-  function selectSlashCommand(cmd: SlashCommand) {
+  function openCommandPanel(cmd: ChatCommand) {
+    if (cmd.action === "send" || cmd.action === "live") return false;
+    if (cmd.action === "model" || cmd.action === "permissions") {
+      const button = composerRef.current?.querySelector<HTMLButtonElement>('[data-mc-command="' + cmd.action + '"]');
+      if (!button || button.disabled) {
+        setAttachmentError("Finish the current dialog before opening this picker.");
+        return true;
+      }
+      if (button.getAttribute("aria-expanded") !== "true") button.click();
+    } else {
+      setCommandPanel(cmd);
+    }
+    clearCommand();
+    setAttachmentError("");
+    return true;
+  }
+
+  function selectSlashCommand(cmd: SlashCommand, openPanel = true) {
     const token = slashTokenRef.current;
     const insertion = "/" + cmd.name + " ";
     let newVal: string;
@@ -1627,6 +1717,9 @@ export default function PromptComposer({
       cursorAt = insertion.length;
     }
     if (runHistoryCommand(newVal)) return;
+    const action = chat && openPanel && !waiting && !localImages.length && !consoleSnippet &&
+      chatCommand(terminalType, newVal, userSkills);
+    if (action && openCommandPanel(action)) return;
     setValue(newVal);
     setHistoryIdx(-1);
     imgCycleRef.current = null;
@@ -1805,6 +1898,79 @@ export default function PromptComposer({
     });
   }
 
+  function closeCommand() {
+    setCommandPanel(null);
+    requestAnimationFrame(() => {
+      if (isActiveRef.current && !fullscreenModalOpen()) textareaRef.current?.focus({ preventScroll: true });
+    });
+  }
+
+  async function runCliControl(cmd: ChatCommand, original: string) {
+    const current = () => state.isCurrent() && !!textareaRef.current?.isConnected &&
+      libraryTarget.current.chat && libraryTarget.current.sessionId === sessionId && !queueOwners.has(terminalId);
+    const requested = cmd.name === "rename" ? cleanName(cmd.argument) : cmd.argument;
+    const text = "/" + cmd.name + (requested ? " " + requested : "");
+    setSendingCommand(true);
+    setAttachmentError("");
+    try {
+      const result = await state.command(text, write, read, () => current() && textareaRef.current?.value === original);
+      if (!current()) return;
+      if (result.status !== "sent") {
+        setAttachmentError(result.status === "busy" ? "The CLI is busy or has a draft. Your command is still here."
+          : result.status === "failed" ? "The CLI could not receive this command."
+          : "Submission wasn’t confirmed. Check the CLI input before retrying.");
+        return;
+      }
+      if (cmd.action === "live") setCommandPanel({ ...cmd, before: result.before });
+      if (cmd.name === "compact" && terminalType === "agy")
+        compactRequest.current = { expires: Date.now() + 15000, count: compactCount };
+
+      // An Enter write is not a receipt. A rename may be stored in the
+      // CLI database without a message in the transcript or terminal.
+      const attempts = cmd.name === "rename" ? [180, 400, 800, 1400] : [200];
+      for (const delay of attempts) {
+        await new Promise(resolve => setTimeout(resolve, delay));
+        if (!current()) return;
+        const frame = await read().catch(() => null);
+        if (!current()) return;
+        const after = frame?.lines ?? [];
+        const error = commandError(result.before, after);
+        if (error) {
+          setCommandPanel(null);
+          setAttachmentError(error);
+          return;
+        }
+        if (cmd.name !== "rename") break;
+        let confirmed = renameConfirmed(terminalType, requested, result.before, after);
+        if (!confirmed && sessionId) {
+          const path = backend === "wsl" ? toWslPath(workingDir) : workingDir;
+          let title = "";
+          if (terminalType === "claude") {
+            // Modern Claude writes custom-title events directly to the transcript.
+            await readSessionContext(terminalType, sessionId, backend, serverId, path,
+              (_, name) => { title = name ?? ""; });
+          } else {
+            const rows = await readSessionsIndex(path, backend, serverId, terminalType, sessionId, true);
+            const row = rows.find(entry => entry.sessionId === sessionId && !entry.isSidechain);
+            title = row?.customTitle || (terminalType === "agy" ? row?.summary : "") || "";
+          }
+          if (!current()) return;
+          confirmed = !!title && cleanName(title) === requested;
+        }
+        if (confirmed) {
+          if (sessionId) useAppStore.getState().renameProjectSession(workingDir, sessionId, truncateSessionTitle(requested));
+          notifyChat.current?.("Session renamed to " + requested);
+          break;
+        }
+        if (delay === attempts[attempts.length - 1]) {
+          setAttachmentError("The CLI hasn’t confirmed the new name. The command is still here.");
+          return;
+        }
+      }
+      if (textareaRef.current?.value === original) clearCommand();
+    } finally { setSendingCommand(false); }
+  }
+
   async function submit(direct?: { text: string; ref?: PromptRef }) {
     const ta = textareaRef.current;
     if (!ta) return;
@@ -1817,6 +1983,12 @@ export default function PromptComposer({
       return;
     }
     if (submitInFlightRef.current || (!queue.active && runHistoryCommand(text))) return;
+    const control = chat && !queue.active && !direct && chatCommand(terminalType, text, userSkills);
+    if (control && (localImages.length || consoleSnippet)) {
+      setAttachmentError("Remove attachments before running a slash command.");
+      return;
+    }
+    if (control && !waiting && openCommandPanel(control)) return;
     if ((!text && (!docked || !localImages.length)) || !state.ready || (waiting && !queue.active)) return;
     // One submit at a time. Everything below can suspend — image upload,
     // reference resolution — while the text stays in the textarea, so a second
@@ -1825,6 +1997,10 @@ export default function PromptComposer({
     // composer stays the no-op it has always been.
     submitInFlightRef.current = true;
     try {
+      if (control) {
+        await runCliControl(control, original);
+        return;
+      }
       let attachments: ChatImage[] = [];
       // Resolve attached images: replace [Img N] labels with actual file paths
       // so CLIs (Claude, Codex, Antigravity) can read the image files. For remote
@@ -1845,15 +2021,26 @@ export default function PromptComposer({
           }))
         );
         const resolvedImages = resolvedEntries.filter(
-          (e): e is { img: ClipboardImage; filePath: string } => e.filePath !== null
+          (e): e is { img: Attachment; filePath: string } => e.filePath !== null
         );
+        if (hasPills) {
+          if (resolvedImages.length !== localImages.length) {
+            setAttachmentError("An image could not be uploaded. Retry or remove it before sending.");
+            return;
+          }
+          text = replaceMarkers(text, localImages, index => resolvedImages[index].filePath);
+          resolvedImages.forEach(({ img, filePath }, i) => {
+            if (img.marker) registerImageMask(terminalId, filePath, i + 1);
+          });
+        }
 
         attachments = resolvedImages.map(({ img, filePath }) => ({
           path: filePath, localPath: img.winPath, dataUri: img.dataUri, capture: img.source !== "external",
         }));
 
-        // Replace any [Img N] labels already in text (from autocomplete) with file paths
-        for (const { img, filePath } of resolvedImages) {
+        // Legacy inline attachments use clipboard [Img N] labels.
+        const inline = resolvedImages.filter(({ img }) => !img.marker);
+        for (const { img, filePath } of inline) {
           const label = getImageLabel(img.winPath);
           if (text.includes(label)) {
             text = text.split(label).join(filePath);
@@ -1862,7 +2049,7 @@ export default function PromptComposer({
         }
 
         // Append file paths for attached images not yet referenced in text
-        const unreferenced = resolvedImages.filter(
+        const unreferenced = inline.filter(
           ({ filePath }) => !text.includes(filePath)
         );
         if (unreferenced.length > 0) {
@@ -2005,7 +2192,39 @@ export default function PromptComposer({
     }
   }
 
+  function copySelection(e: React.ClipboardEvent<HTMLTextAreaElement>) {
+    const ta = e.currentTarget;
+    const selected = ta.value.slice(ta.selectionStart, ta.selectionEnd);
+    if (!markerRanges(selected).length) return;
+    e.preventDefault();
+    e.clipboardData.setData("text/plain", labeledDraft(selected, localImages));
+    if (e.type === "cut") {
+      const text = ta.value.slice(0, ta.selectionStart) + ta.value.slice(ta.selectionEnd);
+      editAttachments(text, ta.selectionStart, visibleFiles(localImages, text));
+    }
+  }
+
   function handleKeyDown(e: React.KeyboardEvent) {
+    const field = textareaRef.current;
+    if (hasPills && field && field.selectionStart === field.selectionEnd && !e.nativeEvent.isComposing) {
+      const pos = field.selectionStart;
+      if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+        const step = e.key === "ArrowLeft" ? -1 : 1;
+        const { start } = snapSelection(value, pos + step, pos + step, step);
+        if (start !== pos + step) {
+          e.preventDefault();
+          field.setSelectionRange(start, start);
+          return;
+        }
+      }
+      if (e.key === "Backspace" || e.key === "Delete") {
+        const range = markerRanges(value).find(({ from, to }) => e.key === "Backspace"
+          ? pos === to || (pos === to + 1 && value[to] === " ")
+          : pos === from);
+        const file = range && localImages.find(item => item.marker === range.token);
+        if (file) { e.preventDefault(); detachImage(file); return; }
+      }
+    }
     // Slash command popup: intercept arrows, Tab, Enter, Escape when popup is open
     if (slashMatches.length > 0) {
       if (e.key === "ArrowDown" && !e.ctrlKey && !e.shiftKey && !e.altKey) {
@@ -2036,7 +2255,7 @@ export default function PromptComposer({
       }
       if (e.key === "Tab" && !e.shiftKey) {
         e.preventDefault();
-        selectSlashCommand(slashMatches[slashSelectedIdx]);
+        selectSlashCommand(slashMatches[slashSelectedIdx], false);
         return;
       }
       if (e.key === "Enter" && !e.shiftKey) {
@@ -2154,12 +2373,13 @@ export default function PromptComposer({
       return;
     }
     // Ctrl+V — attach image if clipboard has one, otherwise default paste
-    if (e.ctrlKey && !e.shiftKey && !e.altKey && (e.key === "v" || e.key === "V")) {
+    if ((e.ctrlKey || (docked && e.metaKey)) && !e.shiftKey && !e.altKey && (e.key === "v" || e.key === "V")) {
       const store = useClipboardImageStore.getState();
       // Only attach image if the most recent clipboard content is an image
       if (store.images.length > 0 && store.lastSeq === store.lastImageSeq) {
         e.preventDefault();
         const img = store.images[0];
+        if (docked) { insertFiles([img]); return; }
         setLocalImages((prev) => {
           if (prev.some((i) => i.id === img.id)) return prev;
           return [...prev, img];
@@ -2174,7 +2394,7 @@ export default function PromptComposer({
       const ta = textareaRef.current;
       if (!ta) return;
       const pos = ta.selectionStart;
-      if (pos === 0) return;
+      if (pos === 0 || (hasPills && pos !== ta.selectionEnd)) return;
       const text = ta.value;
       let i = pos - 1;
       // Skip trailing whitespace
@@ -2185,7 +2405,7 @@ export default function PromptComposer({
       if (i >= 0 && text[i] === "/" && (i === 0 || /\s/.test(text[i - 1]))) {
         i--;
       }
-      const deleteFrom = i + 1;
+      const deleteFrom = hasPills ? snapSelection(text, i + 1, pos).start : i + 1;
       if (deleteFrom < pos) {
         e.preventDefault();
         const newVal = text.slice(0, deleteFrom) + text.slice(pos);
@@ -2264,7 +2484,24 @@ export default function PromptComposer({
       const clipStore = useClipboardImageStore.getState();
       const imageCount = Math.min(clipStore.images.length, 3);
 
-      if (imageCount > 0) {
+      if (imageCount > 0 && docked) {
+        const cycle = imgCycleRef.current;
+        const suffix = cycle?.marker && text.endsWith(cycle.marker + " ") ? cycle.marker + " " : "";
+        const trigger = suffix || (text.endsWith("img") ? "img" : text.endsWith("im") ? "im" : "");
+        if (trigger) {
+          e.preventDefault();
+          const from = text.length - trigger.length;
+          const start = suffix && cycle ? cycle.num : 0;
+          for (let i = 0; i < imageCount; i++) {
+            const index = (start + i) % imageCount;
+            const candidate = clipStore.images[index];
+            if (localImages.some(img => img.winPath === candidate.winPath && img.marker !== cycle?.marker)) continue;
+            insertFiles([candidate], { from, num: index + 1 });
+            break;
+          }
+          return;
+        }
+      } else if (imageCount > 0) {
         // Cycling — replace current [Img N] with [Img next]
         if (imgCycleRef.current) {
           const prevLabel = `[Img ${imgCycleRef.current.num}]`;
@@ -2342,8 +2579,10 @@ export default function PromptComposer({
     const images = useClipboardImageStore.getState().images;
     if (images.length === 0) return null;
     for (let i = 0; i < images.length; i++) {
-      const label = `[Img ${i + 1}]`;
-      if (!text.includes(label)) return i + 1;
+      if (docked) {
+        if (i >= 3) break;
+        if (!localImages.some(img => img.winPath === images[i].winPath)) return i + 1;
+      } else if (!text.includes(`[Img ${i + 1}]`)) return i + 1;
     }
     return null;
   }
@@ -2484,7 +2723,7 @@ export default function PromptComposer({
     {docked && !signingIn && <ComposerChat key={terminalId + terminalType} {...{ sessionId, expectTranscript, backend, terminalId, terminalType, context, state, workingDir, serverId, screen, read, write, sent }}
       hasHistory={live?.hasHistory} openHistory={ticketPane ? undefined : openSessionHistory}
       queue={queue} prepareChange={prepareChange} notifyChat={notifyChat}
-      visible={isTabActive && chat} openTerminal={showTerminal} setSent={setSent}
+      commandOpen={commandPanel?.action === "live"} visible={isTabActive && chat} openTerminal={showTerminal} setSent={setSent}
       sentImages={imageSession.current && imageSession.current !== mediaKey ? [] : sentImages} onImageCount={setImageCount} showImages={showImages} setShowImages={setShowImages}/>}
     <div
       ref={composerRef}
@@ -2492,7 +2731,21 @@ export default function PromptComposer({
       data-terminal-id={terminalId}
       data-ctx-surface={docked ? "composer-chat" : undefined}
       className={docked ? "mc-dock" : undefined}
-      onMouseDownCapture={() => { if (!isActive) onActivate(); }}
+      onMouseDownCapture={e => {
+        if (!isActive) onActivate();
+        if (!docked || e.button !== 0 || !(e.target instanceof Element)) return;
+        // Only the dock's own empty surfaces delegate a click. Leave native
+        // text selection, popovers, buttons and their icons to their owners.
+        const control = e.target.closest(
+          "button, input, textarea, select, a, label, summary, [tabindex], [contenteditable], [data-mc-popup], [role=button]"
+        );
+        if (!e.currentTarget.contains(e.target) || e.currentTarget.contains(control)) return;
+        e.preventDefault();
+        const field = textareaRef.current;
+        field?.focus({ preventScroll: true });
+        if (field && field.selectionStart !== field.selectionEnd)
+          field.setSelectionRange(field.selectionEnd, field.selectionEnd);
+      }}
       style={signingIn || (docked && !chat) ? { display: "none" } : docked ? undefined : {
         position: "absolute",
         ...positionStyle,
@@ -2770,6 +3023,14 @@ export default function PromptComposer({
             setAtMatches(atM);
             setAtSelectedIdx(0); setAtScrollOffset(0);
           }}
+          onSelect={hasPills ? e => {
+            const ta = e.currentTarget;
+            const { start, end } = snapSelection(ta.value, ta.selectionStart, ta.selectionEnd);
+            if (start !== ta.selectionStart || end !== ta.selectionEnd)
+              ta.setSelectionRange(start, end, ta.selectionDirection);
+          } : undefined}
+          onCut={hasPills ? copySelection : undefined}
+          onCopy={hasPills ? copySelection : undefined}
           onKeyDown={handleKeyDown}
           onFocus={() => {
             // Warm the note index while the user is still deciding what to
@@ -2815,7 +3076,7 @@ export default function PromptComposer({
           style={{
             width: "100%",
             backgroundColor: "transparent",
-            color: (consoleTagRef.current && value.includes(consoleTagRef.current)) || styledSegments || hasArrows ? "transparent" : terminalFg,
+            color: hasPills || (consoleTagRef.current && value.includes(consoleTagRef.current)) || styledSegments || hasArrows ? "transparent" : terminalFg,
             fontFamily: fontStack,
             fontSize: effectiveFontSize,
             lineHeight: 1.4,
@@ -2833,7 +3094,7 @@ export default function PromptComposer({
           }}
         />
         {/* Console tag overlay — renders all text with the tag grayed out */}
-        {consoleTagRef.current && value.includes(consoleTagRef.current) && (() => {
+        {!hasPills && consoleTagRef.current && value.includes(consoleTagRef.current) && (() => {
           const tag = consoleTagRef.current!;
           const idx = value.indexOf(tag);
           const before = value.slice(0, idx);
@@ -2865,7 +3126,7 @@ export default function PromptComposer({
           );
         })()}
         {/* Slash command color overlay — renders completed commands in teal */}
-        {styledSegments && !(consoleTagRef.current && value.includes(consoleTagRef.current)) && (
+        {!hasPills && styledSegments && !(consoleTagRef.current && value.includes(consoleTagRef.current)) && (
           <div
             aria-hidden
             style={{
@@ -2891,7 +3152,7 @@ export default function PromptComposer({
           </div>
         )}
         {/* Arrow ligature overlay — renders -> as → when no other overlay is active */}
-        {hasArrows && !styledSegments && !(consoleTagRef.current && value.includes(consoleTagRef.current)) && (
+        {!hasPills && hasArrows && !styledSegments && !(consoleTagRef.current && value.includes(consoleTagRef.current)) && (
           <div
             aria-hidden
             style={{
@@ -2945,6 +3206,8 @@ export default function PromptComposer({
             {argHintGhost && <span style={{ color: terminalFg, opacity: 0.35 }}>{argHintGhost}</span>}
           </div>
         )}
+        {hasPills && <ComposerImagePills field={textareaRef} text={value} files={localImages}
+          commands={knownCommandNames} consoleTag={consoleTagRef.current}/>}
         {/* Custom placeholder overlay — offset from cursor to prevent overlap */}
         {!docked && !value && !effectiveGhost && !slashGhostSuffix && !argHintGhost && (
           <div
@@ -2991,7 +3254,7 @@ export default function PromptComposer({
           <button aria-label={"Preview image " + (i + 1)} onClick={() => setPreviewImage(img)}>
             <img src={img.dataUri} alt=""/><span>#{i + 1}</span>
           </button>
-          <button aria-label="Remove image" onClick={() => setLocalImages(old => old.filter(a => a.id !== img.id))}>×</button>
+          <button aria-label="Remove image" onClick={() => detachImage(img)}>×</button>
         </div>)}
       </div>}
       {/* Attached image thumbnails */}
@@ -3157,7 +3420,7 @@ export default function PromptComposer({
             tabIndex={0}
             onClick={() => {
               const text = textareaRef.current?.value;
-              if (text) navigator.clipboard.writeText(text).catch(() => {});
+              if (text) navigator.clipboard.writeText(labeledDraft(text, localImages)).catch(() => {});
             }}
             style={{
               cursor: "pointer",
@@ -3176,6 +3439,7 @@ export default function PromptComposer({
             onClick={() => {
               const text = textareaRef.current?.value;
               if (!text?.trim()) return;
+              clearedFiles.current = hasPills ? { text, files: localImages } : null;
               useUndoClearStore.getState().setClearedText(text);
               setValue("");
               setHistoryIdx(-1);
@@ -3206,17 +3470,17 @@ export default function PromptComposer({
       </div>
       <div className={docked ? "mc-toolbar" : undefined} style={docked ? undefined : { display: "contents" }}>
       {docked && <>
-        <button aria-label="Attach files" data-tooltip="Attach files" onClick={attachFiles}><LuPlus size={16}/></button>
+        <button aria-label="Attach files" data-tooltip="Attach files" onClick={() => void attachFiles()}><LuPlus size={16}/></button>
         <ComposerPermissions {...permissionTarget}/>
         {isAgentPane && <PromptList key={listKey} queue={queue}
-          target={permissionTarget} project={{ path: workingDir, serverId }} draft={value}
+          target={permissionTarget} project={{ path: workingDir, serverId }} draft={plainDraft}
           current={isActive && isTabActive && chat} usePrompt={applyLibraryPrompt}
           hasAttachments={!!localImages.length || !!consoleSnippet}
           ready={state.ready && !waiting} remote={backend === "ssh"}/>}
       </>}
       <button type="button" className="mc-promptifier" aria-label="Promptifier"
         data-tooltip="Promptifier — clarify this draft" aria-busy={promptifying}
-        disabled={!value.trim() || promptifying} onClick={rewritePrompt}
+        disabled={!plainDraft.trim() || promptifying} onClick={rewritePrompt}
         style={docked ? undefined : { position: "relative", top: useCard ? 0 : -3, color: terminalCursor }}>
         {promptifying ? <LuLoaderCircle size={16} className="animate-spin"/>
           : docked ? <LuWandSparkles size={15}/> : <FaWandMagicSparkles size={16}/>}
@@ -3274,13 +3538,42 @@ export default function PromptComposer({
       {docked && attachmentError &&
         <button className="mc-error" onClick={() => setAttachmentError("")}>{attachmentError}</button>}
     </div>
+    {chat && commandPanel && !signingIn && <ComposerCommandPanel command={commandPanel}
+      cli={terminalType} directory={workingDir} commands={commandChoices(terminalType, userSkills)}
+      links={{ workingDir: backend === "wsl" ? toWslPath(workingDir) : workingDir, backend, distro: getCachedDistro(), serverId }}
+      currentTitle={useAppStore.getState().projectSessions[workingDir.replace(/\\/g, "/")]
+        ?.find(entry => entry.id === sessionId)?.name || context?.sessionName || ""}
+      fields={[
+        ["CLI", terminalType === "codex" ? "Codex" : terminalType === "agy" ? "Antigravity" : "Claude Code"],
+        ["Project", workingDir],
+        ["Model", agy?.model?.id ?? live?.model?.id ?? context?.model ?? state.launchedModel?.id ?? "Not reported"],
+        ["Effort", agy?.model?.effort ?? live?.model?.effort ?? context?.effort ?? state.launchedModel?.effort ?? "Default"],
+        ["Context", tokens?.value ?? "Not reported"],
+        ...usage.map(item => [item.label, item.value] as [string, string]),
+        ...(context?.costUsd != null ? [["Cost", "$" + context.costUsd.toFixed(2)] as [string, string]] : []),
+        ["Session", sessionId || "Not linked yet"],
+      ]}
+      {...{ screen, read, write }} current={() => state.isCurrent() && !state.isPasting() && !state.permissionBusy}
+      onClose={closeCommand} onTerminal={() => { setCommandPanel(null); showTerminal(); }}
+      onSelect={(text, send) => {
+        setCommandPanel(null);
+        setValue(text);
+        requestAnimationFrame(() => {
+          const field = textareaRef.current;
+          if (!field || field.value !== text || !state.isCurrent()) return;
+          field.focus();
+          field.setSelectionRange(text.length, text.length);
+          if (send) void submit();
+        });
+      }}/>}
     {previewImage && (
       <ImagePreviewModal
         dataUri={previewImage.dataUri}
         winPath={previewImage.winPath}
         overlayKey={`image-preview-composer-${terminalId}`}
         onDelete={() => {
-          setLocalImages((prev) => prev.filter((im) => im.winPath !== previewImage.winPath));
+          const file = localImages.find(img => img.winPath === previewImage.winPath);
+          if (file) detachImage(file);
           setPreviewImage(null);
         }}
         onClose={() => setPreviewImage(null)}

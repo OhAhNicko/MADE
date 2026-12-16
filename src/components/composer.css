@@ -60,6 +60,20 @@
 .mc-entry textarea { display: block; color: var(--mc-ink); max-height: 24cqh; }
 .mc-entry textarea::placeholder { color: #777; opacity: 1; }
 .mc-entry > div[aria-hidden] { margin-left: 6px !important; }
+.mc-dock, .mc-entry, .mc-toolbar, .mc-send-tools, .mc-attachments { cursor: text; }
+.mc-entry .mc-image-layer {
+  position: absolute; top: 0; left: 0; overflow: hidden; pointer-events: none; user-select: none;
+  white-space: pre-wrap; overflow-wrap: break-word; color: var(--mc-ink);
+  font: 13px/1.4 var(--ezy-font-ui, system-ui); letter-spacing: normal;
+}
+.mc-draft-arrow, .mc-image-token { position: relative; color: transparent; }
+.mc-draft-arrow::after { content: attr(data-arrow); position: absolute; inset: 0; color: var(--mc-ink); }
+.mc-image-token > span {
+  position: absolute; inset: 0 1px; display: flex; align-items: center; justify-content: center;
+  gap: 4px; background: #2b2b2b; color: #ccc; border-radius: 6px; box-shadow: inset 0 0 0 1px #404040;
+  font-size: 11px; line-height: 1; white-space: nowrap;
+}
+.mc-image-token svg { flex: none; }
 .mc-toolbar {
   position: relative; display: flex; align-items: center; gap: 4px; width: 100%; min-width: 0;
 }
@@ -374,7 +388,20 @@
 .mc-chat .mc-reply-link:is(:hover, :focus-visible) { color: #caf4ff; text-decoration-color: currentColor; }
 .mc-chat .mc-reply-link:focus-visible { outline: 1px solid currentColor; outline-offset: 3px; border-radius: 2px; }
 .mc-chat .mc-reply-link :is(strong,code) { color: inherit; }
-.mc-reply-link > svg { display: inline; width: .9em; height: .9em; margin-left: .17em; vertical-align: -.09em; }
+.mc-reply-link svg { display: inline; width: .9em; height: .9em; margin-left: .17em; vertical-align: -.09em; }
+.mc-reply .mc-drafts { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 12px; }
+.mc-drafts > a { flex: 1 1 220px; min-width: 0; max-width: 360px; }
+.mc-reply-image {
+  display: inline-flex; flex-direction: column; gap: 5px; vertical-align: middle;
+  width: min(360px, 100%); cursor: zoom-in;
+}
+/* Reserve the same space before the file arrives and when it scrolls away. */
+.mc-reply-frame {
+  position: relative; width: 100%; aspect-ratio: 16 / 10;
+  border-radius: 9px; overflow: hidden; background: #111; border: 1px solid var(--mc-line);
+}
+.mc-reply-frame img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.mc-reply-link:is(:hover, :focus-visible) .mc-reply-frame { border-color: #777; }
 @container (max-width: 420px) {
   .mc-thread .mc-final { margin-block: 14px; font-size: calc(13px * var(--mc-scale)); }
   .mc-answer-heading { margin-bottom: 7px; }

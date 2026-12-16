@@ -296,7 +296,7 @@ export default function ComposerPicker({ terminalId, terminalType: cli, backend,
   }
 
   return <div ref={box} className="mc-picker">
-    <button ref={label} className="mc-model" aria-label="Choose model" aria-expanded={open}
+    <button ref={label} data-mc-command="model" className="mc-model" aria-label="Choose model" aria-expanded={open}
       disabled={!state.ready || blocked} aria-busy={changing.current}
       data-tooltip={[modelName, effortName(activeEffort || "")].filter(Boolean).join(" · ")}
       onClick={() => {

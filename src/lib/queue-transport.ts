@@ -31,8 +31,8 @@ const hints = [
 
 export const codexFooterRow = /^(?:gpt-[\w.-]+\b.*(?:\bcontext\b|\d+% left)|\? for shortcuts\b)/i;
 
-function input(cli: TerminalType, frame: Frame, steering = false) {
-  const ordinary = editorText(cli, frame);
+export function editorInput(cli: TerminalType, frame: Frame, steering = false, allowRunning = false) {
+  const ordinary = editorText(cli, frame, allowRunning);
   if (ordinary !== undefined) return ordinary;
   const lines = frame.lines.map(s => s.trim());
   // A multiline Neon paste can use substantially more than the standard
@@ -56,10 +56,10 @@ function input(cli: TerminalType, frame: Frame, steering = false) {
 
 export function idleQueueEditor(cli: TerminalType, frame: Frame) {
   if (!safeFrame(cli, frame)) return false;
-  return emptyInput(cli, input(cli, frame));
+  return emptyInput(cli, editorInput(cli, frame));
 }
 
-function emptyInput(cli: TerminalType, text?: string) {
+export function emptyInput(cli: TerminalType, text?: string) {
   if (text === undefined) return false;
   if (!text) return true;
   if (cli === "codex") return ["Ask Codex to do anything", "Explain this codebase",
@@ -73,7 +73,7 @@ function emptyInput(cli: TerminalType, text?: string) {
 
 const compact = (value: string) => value.replace(/\s+/g, "");
 function pasted(cli: TerminalType, frame: Frame, text: string, steering = false) {
-  const value = input(cli, frame, steering);
+  const value = editorInput(cli, frame, steering);
   if (value === undefined) return false;
   if (compact(value) === compact(text)) return true;
   // Long bracketed pastes are represented by a single chip in the TUI.
@@ -105,7 +105,7 @@ function steeringKey(cli: TerminalType, frame: Frame, preference?: ModelDefaults
 }
 
 export function canSteer(cli: TerminalType, frame: Frame, preference?: ModelDefaults["queuedMessages"]) {
-  return !!steeringKey(cli, frame, preference) && emptyInput(cli, input(cli, frame, true));
+  return !!steeringKey(cli, frame, preference) && emptyInput(cli, editorInput(cli, frame, true));
 }
 
 export async function steer(cli: TerminalType, text: string,

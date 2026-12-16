@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { findComposerLinks, resolveComposerLink } from "../src/lib/composer-links.ts";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import Markdown from "react-markdown";
+import { findComposerLinks, linkReferences, replyImagePath, resolveComposerLink } from "../src/lib/composer-links.ts";
 
 const native = { workingDir: "/projects/demo", backend: "native" };
 const windows = { workingDir: "C:\\Projects\\demo", backend: "windows" };
@@ -76,4 +79,32 @@ test("inline code can delimit one path with spaces", () => {
   assert.equal(ref.start, 0);
   assert.match(ref.link.filePath, /My view\.tsx$/);
   assert.equal(ref.link.lineNumber,22);
+});
+
+test("WebP previews use the resolved local file and never initiate remote reads", () => {
+  const preview = (href, target) => replyImagePath(resolveComposerLink(href, target));
+  assert.equal(preview("drafts/Team%20A.WEBP?rev=2#top", wsl), wsl.workingDir + "\\drafts\\Team A.WEBP");
+  assert.equal(preview("/mnt/d/drafts/home.webp", wsl), "D:\\drafts\\home.webp");
+  assert.equal(preview("file:///C:/mockup.webp", windows), "C:\\mockup.webp");
+  assert.equal(preview("/tmp/draft.webp", native), "/tmp/draft.webp");
+  assert.equal(preview("draft.webp", ssh), undefined);
+  for (const href of ["https://example.org/draft.webp", "//server/draft.webp", "file://evil/draft.webp",
+    "draft.webp.ts", "draft.gif", "page.html?file=draft.webp", "javascript:alert(1).webp"]) {
+    assert.equal(preview(href, wsl), undefined, href);
+  }
+});
+
+test("Markdown WebP links and image syntax share captions and group only adjacent drafts", () => {
+  const render = (text, previews = true) => renderToStaticMarkup(createElement(Markdown, {
+    rehypePlugins: [linkReferences(native, previews)], children: text,
+  }));
+  const drafts = "[Desktop preview](desktop.webp) · ![Mobile preview](mobile.webp)";
+  assert.equal(render(drafts), '<p class="mc-drafts"><a href="desktop.webp">Desktop preview</a><a href="mobile.webp">Mobile preview</a></p>');
+  assert.equal(render("Academy.webp"), '<p><a href="Academy.webp">Academy.webp</a></p>');
+  assert.match(render("![Academy redesign concept](art/academy.webp)"), /<a href="art\/academy.webp">Academy redesign concept<\/a>/);
+  assert.match(render(drafts, false), /<\/a> · <a/);
+  assert.match(render("[Design](draft.webp) · [Open site](index.html)"), /<\/a> · <a/);
+  assert.doesNotMatch(render("See [Desktop](desktop.webp) and [Mobile](mobile.webp)."), /mc-drafts/);
+  assert.doesNotMatch(render("~~~\nexample.webp\n~~~"), /<a /);
+  assert.equal(render("[![Draft](art.webp)](art.webp)").match(/<a /g)?.length, 1);
 });

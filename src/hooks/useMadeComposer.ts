@@ -5,6 +5,7 @@ import { useAppStore } from "../store";
 import type { TerminalType } from "../types";
 import type { PermissionMode } from "../lib/composer-permissions";
 import { inspectDialog } from "../lib/composer-dialog";
+import { sendCommand } from "../lib/composer-commands";
 import type { Screen } from "./useComposerScreen";
 import type { QueueWriter } from "../lib/queue-transport";
 import { nativeTermSetComposerEnabled, type NativeTermId } from "../lib/native-term-bridge";
@@ -80,6 +81,20 @@ export function useMadeComposer(type: TerminalType, available: boolean, nativeId
     if (nativeId == null) return;
     void nativeTermSetComposerEnabled(nativeId, supported && available).catch(() => {});
   }, [nativeId, supported, available]);
+  async function command(text: string, write: QueueWriter, read: () => Promise<Screen>, valid: () => boolean) {
+    if (!isCurrent() || pasting.current === pty) return { status: "busy" as const };
+    pasting.current = pty;
+    try {
+      const result = await sendCommand(type, text, { read, write, current: () => isCurrent() && valid() });
+      if (result.status === "sent" && isCurrent() && (text === "/clear" || (type === "claude" && text === "/reset")))
+        clearUntil.current = Date.now() + 15000;
+      return result;
+    } catch {
+      return { status: "review" as const };
+    } finally {
+      if (pasting.current === pty) pasting.current = null;
+    }
+  }
   // Bracketed paste keeps multiline prompts atomic. Claude ingests long
   // pastes asynchronously and needs up to two seconds before Enter.
   async function paste(text: string, write: QueueWriter, read: () => Promise<Screen>) {
@@ -112,7 +127,7 @@ export function useMadeComposer(type: TerminalType, available: boolean, nativeId
   return { clearVersion, consumeClear, isPasting: () => !!pty && pasting.current === pty,
     permission: observedPermission ?? launchedPermission, reportPermission, permissionBusy, setPermissionBusy,
     agyReading, setAgyReading, launchedModel, launchedPermission, setPermission, permissionOverride: selection?.type === type ? selection.mode : undefined,
-    ready: pty !== null, setReady, isCurrent, paste, setModel, args: model?.type === type ? model.args : undefined,
+    ready: pty !== null, setReady, isCurrent, paste, command, setModel, args: model?.type === type ? model.args : undefined,
     open, docked, chat: docked && !showTerminal, alwaysVisible: automatic,
     toggleRef, setTerminal, close: useCallback(() => setOverride(false), []) };
 }

@@ -113,6 +113,7 @@ type ChatProps = ComposerTarget & {
   serverId?: string;
   expectTranscript?: boolean;
   hasHistory?: boolean;
+  commandOpen?: boolean;
   openHistory?: () => void;
   visible: boolean;
   screen: Screen;
@@ -133,7 +134,7 @@ type ChatProps = ComposerTarget & {
 export default function ComposerChat({ sessionId, terminalType, backend, workingDir, terminalId, serverId,
   screen, read, write, sent, sentImages, showImages, setShowImages, onImageCount,
   setSent, visible, openTerminal, state, queue, prepareChange, expectTranscript = false,
-  hasHistory = false, openHistory, notifyChat }: ChatProps) {
+  hasHistory = false, openHistory, notifyChat, commandOpen }: ChatProps) {
   const expectHistory = expectTranscript || hasHistory;
   const saveStatus = useChatSaveStatus(terminalId);
   const save = useMemo(() => saveStatus === undefined ? undefined : { terminalId, disabledReason: saveStatus },
@@ -259,11 +260,11 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     return () => { mounted.current = false; };
   }, [visible]);
   useEffect(() => {
-    if (!visible || state.permissionBusy || terminalType === "agy" || codexCard || dialog.kind === "none" || (screen.bottom && dialog.kind === "question")) return;
+    if (!visible || commandOpen || state.permissionBusy || terminalType === "agy" || codexCard || dialog.kind === "none" || (screen.bottom && dialog.kind === "question")) return;
     // Allow a partial TUI redraw to finish before handing off to Terminal.
     const timer = setTimeout(() => terminal.current(), 450);
     return () => clearTimeout(timer);
-  }, [visible, dialog.kind, !!codexCard, screen.bottom, terminalType, state.permissionBusy]);
+  }, [visible, commandOpen, dialog.kind, !!codexCard, screen.bottom, terminalType, state.permissionBusy]);
   useEffect(() => {
     if (!visible) return;
     const tick = () => setBusy(isTerminalActive(terminalId) ||

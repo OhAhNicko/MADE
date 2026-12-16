@@ -5625,7 +5625,7 @@ def query(c):
     cols = {r[1] for r in c.execute('PRAGMA table_info(threads)')}
     fields = ['id','cwd']
     fields += [name for name in ('archived','thread_source','agent_role','source','originator','parent_thread_id',
-        'rollout_path','title','first_user_message','created_at','updated_at','git_branch') if name in cols]
+        'rollout_path','name','title','first_user_message','created_at','updated_at','git_branch') if name in cols]
     if c.execute("SELECT 1 FROM sqlite_master WHERE name='thread_spawn_edges'").fetchone():
         fields.append('EXISTS(SELECT 1 FROM thread_spawn_edges WHERE child_thread_id=threads.id) AS child')
     sql = 'SELECT ' + ','.join(fields) + ' FROM threads'
@@ -5655,7 +5655,8 @@ def query(c):
     for row in rows:
         row = dict(row)
         if not uuid.fullmatch(row['id'] or '') or not user_thread(row) or not has_rollout(row): continue
-        entries.append(dict(sessionId=row['id'], summary=(row.get('title') or '')[:100], customTitle='',
+        entries.append(dict(sessionId=row['id'], summary=(row.get('title') or '')[:100],
+            customTitle=(row.get('name') or '').strip(),
             firstPrompt=(row.get('first_user_message') or '')[:100], messageCount=0,
             created=iso(row.get('created_at')), modified=iso(row.get('updated_at')),
             gitBranch=row.get('git_branch') or '', isSidechain=False))
@@ -6122,6 +6123,7 @@ fn codex_context_from_root(root: &std::path::Path, session_id: &str, project: &s
     let now = quota_now();
     let mut quota = None;
     let mut context = None;
+    let mut verified = false;
     let suffix = format!("-{session_id}.jsonl");
     let bound = is_uuid_stem(session_id) && !project.is_empty();
     for (i, (path, _)) in files.iter().enumerate() {
@@ -6135,18 +6137,23 @@ fn codex_context_from_root(root: &std::path::Path, session_id: &str, project: &s
             quota = data.lines().rev().find_map(|line| codex_quota_snapshot(line, now));
         }
         if own && data.lines().next().is_some_and(|line| codex_rollout_matches(line, session_id, project)) {
+            verified = true;
             context = codex_turn_context(&data);
         }
     }
 
     let (short, week) = quota.unwrap_or_default();
-    let Some((used, window, model, effort, mode)) = context else {
-        return format!("0|0||{short}|{week}|||");
-    };
-    let title: String = rusqlite::Connection::open_with_flags(
+    if !verified { return format!("0|0||{short}|{week}|||"); }
+    // /rename changes threads.name independently of the generated title.
+    // Older databases have only title. A rename can precede token usage.
+    let (used, window, model, effort, mode) = context.unwrap_or_default();
+    let title = rusqlite::Connection::open_with_flags(
         root.join("state_5.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    ).and_then(|db| db.query_row("SELECT title FROM threads WHERE id=?1", [session_id], |row| row.get(0)))
-        .unwrap_or_default();
+    ).and_then(|db| db.query_row("SELECT * FROM threads WHERE id=?1", [session_id], |row| {
+        Ok(["name", "title"].into_iter().find_map(|field| {
+            row.get::<_, String>(field).ok().filter(|value| !value.trim().is_empty())
+        }).unwrap_or_default())
+    })).unwrap_or_default();
     format!("{used}|{window}|{model}|{short}|{week}|{effort}|{mode}|{title}")
 }
 
@@ -6225,7 +6232,23 @@ mod quota_tests {
         assert_eq!(codex_context_from_root(&root, id, "/repo"), usage);
         std::fs::write(&path, format!("{}\n{turn}\n{event}\n", meta(id))).unwrap();
         assert_eq!(codex_context_from_root(&root, id, "/different"), usage);
-        assert_eq!(codex_context_from_root(&root, id, "/repo"), "9100|250000|fixture||13.60|high|plan|");
+        let prefix = "9100|250000|fixture||13.60|high|plan|";
+        assert_eq!(codex_context_from_root(&root, id, "/repo"), prefix);
+        let db_path = root.join("state_5.sqlite");
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY, title TEXT)").unwrap();
+        db.execute("INSERT INTO threads VALUES(?1, 'Generated')", [id]).unwrap();
+        assert_eq!(codex_context_from_root(&root, id, "/repo"), format!("{prefix}Generated"));
+        db.execute_batch("ALTER TABLE threads ADD COLUMN name TEXT DEFAULT '  '").unwrap();
+        assert_eq!(codex_context_from_root(&root, id, "/repo"), format!("{prefix}Generated"));
+        db.execute("UPDATE threads SET name = 'Trophies | Final' WHERE id=?1", [id]).unwrap();
+        assert_eq!(codex_context_from_root(&root, id, "/repo"), format!("{prefix}Trophies | Final"));
+        std::fs::write(&path, format!("{}\n", meta(id))).unwrap();
+        assert_eq!(codex_context_from_root(&root, id, "/repo"), format!("{usage}Trophies | Final"));
+        assert_eq!(codex_context_from_root(&root, id, "/different"), usage);
+        assert_eq!(codex_context_from_root(&root, "__latest__", "/repo"), usage);
+        drop(db);
+        std::fs::remove_file(db_path).unwrap();
         std::fs::remove_file(&external).unwrap();
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&sessions).unwrap();
@@ -7180,7 +7203,7 @@ tokens=$(_rev "$f" | grep '"model_context_window"' | jq -Rr --unbuffered '
   fromjson? | select(.type == "event_msg" and .payload.type == "token_count")
   | .payload.info | select(.model_context_window > 0)
   | [.last_token_usage.total_tokens // 0, .model_context_window] | join("|")' 2>/dev/null | head -1)
-[ -n "$tokens" ] || _usage_only
+[ -n "$tokens" ] || tokens="0|0"
 turn=$(_rev "$f" | grep '"turn_context"' | jq -Rr --unbuffered '
   fromjson? | select(.type == "turn_context") | .payload
   | [.model // "", .effort // "", .collaboration_mode.mode // ""] | join("|")' 2>/dev/null | head -1)
@@ -7189,7 +7212,18 @@ rest=$(printf '%s' "$turn" | cut -d'|' -f2-)
 [ -n "$rest" ] || rest="|"
 db="$root/state_5.sqlite"
 title=""
-[ -f "$db" ] && title=$(python3 -c "import sqlite3,sys;from pathlib import Path;c=sqlite3.connect(Path(sys.argv[1]).resolve().as_uri()+'?mode=ro',uri=True);r=c.execute('SELECT title FROM threads WHERE id=?',(sys.argv[2],)).fetchone();print(r[0] if r else '')" "$db" "$SID" 2>/dev/null)
+if [ -f "$db" ]; then
+  title=$(python3 - "$db" "$SID" 2>/dev/null <<'MADE_CODEX_NAME'
+import sqlite3, sys
+from pathlib import Path
+c = sqlite3.connect(Path(sys.argv[1]).resolve().as_uri()+'?mode=ro', uri=True, timeout=0.3)
+c.row_factory = sqlite3.Row
+row = c.execute('SELECT * FROM threads WHERE id=?', (sys.argv[2],)).fetchone()
+if row:
+    print((dict(row).get('name') or '').strip() or dict(row).get('title') or '')
+MADE_CODEX_NAME
+)
+fi
 printf '%s|%s|%s|%s|%s\n' "$tokens" "$model" "$rl_pair" "$rest" "$title"
 "#,
             session_id = session_id,
@@ -8134,6 +8168,8 @@ c.executemany("insert into threads values (?, ?, ?, ?, 'user')", [
  ('12345678-9abc-4def-8123-456789abcdef', "/project's folder", 'vscode', 'codex-tui'),
  ('12345678-9abc-4def-8123-456789abcdee', "/project's folder", 'vscode', 'orca_desktop')
 ])
+c.execute("alter table threads add column name text")
+c.execute("update threads set name='Trophies' where originator='codex-tui'")
 c.commit()
 FIXTURE
 "#;
@@ -8145,7 +8181,9 @@ FIXTURE
             String::from_utf8_lossy(&out.stdout).trim().to_owned()
         };
         assert_eq!(lookup("index", &id[..29]), "[]");
-        assert!(lookup("index", id).contains(id));
+        let entry: serde_json::Value = serde_json::from_str(&lookup("index", id)).unwrap();
+        assert_eq!(entry[0]["sessionId"], id);
+        assert_eq!(entry[0]["customTitle"], "Trophies");
         assert_eq!(lookup("index", outside), "[]");
         assert!(lookup("switch", outside).contains(outside));
         assert_eq!(lookup("exists", id), "1");

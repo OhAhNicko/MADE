@@ -96,6 +96,14 @@ export function useFileDrop() {
         const terminalId = pane.getAttribute("data-terminal-id");
         if (!terminalId) return;
 
+        // The v2 dock needs the original files for previews. It resolves
+        // paths and uploads attached images only when the prompt is sent.
+        const dock = el.closest(".mc-dock[data-composer]");
+        if (dock) {
+          dock.dispatchEvent(new CustomEvent("made:file-drop", { detail: { paths, local: true } }));
+          return;
+        }
+
         // Resolve paths — uploads to remote when terminal is bound to an SSH
         // server, falls back to local Windows/WSL conversion otherwise.
         const resolved = await resolveDroppedPaths(paths, terminalId);

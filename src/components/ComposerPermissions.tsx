@@ -138,7 +138,7 @@ export default function ComposerPermissions(props: PermissionTarget) {
         });
       }
     }}>
-    <button ref={trigger} aria-label="Permissions" aria-expanded={open} aria-haspopup="menu"
+    <button ref={trigger} data-mc-command="permissions" aria-label="Permissions" aria-expanded={open} aria-haspopup="menu"
       data-tooltip={"Permissions · " + (selected?.label ?? "CLI default")}
       disabled={!state.ready || props.blocked || state.permissionBusy} onClick={() => setOpen(!open)}>
       {active === "auto" ? <LuShieldCheck size={14}/> : <LuShieldAlert size={14}/>}

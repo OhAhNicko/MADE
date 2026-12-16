@@ -1,15 +1,18 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { Root, RootContent } from "hast";
 import { LuArrowUpRight, LuCheck, LuCircleCheck, LuCopy, LuFileText } from "react-icons/lu";
-import { findComposerLinks, resolveComposerLink, type ComposerLink, type ComposerLinkTarget } from "../lib/composer-links";
+import { findComposerLinks, linkReferences, replyImagePath, resolveComposerLink, type ComposerLink, type ComposerLinkTarget } from "../lib/composer-links";
+import { ReplyImage } from "./ComposerChatImages";
 import { openComposerLink } from "../lib/open-composer-link";
 import type { ChatMessage } from "../lib/composer-turns";
 
-function ReplyLink({ link, children }: { link: ComposerLink; children: ReactNode }) {
+function ReplyLink({ link, children, preview }: { link: ComposerLink; children: ReactNode; preview?: boolean }) {
   const web = link.kind === "url";
   const label = web ? link.url : link.filePath + (link.lineNumber ? ":" + link.lineNumber : "");
+  const path = preview && replyImagePath(link);
+  const caption = <>{children}{web ? <LuArrowUpRight aria-hidden="true"/> : <LuFileText aria-hidden="true"/>}</>;
   return <a className="mc-reply-link" href={web ? link.url : "#"}
     data-tooltip={label} data-tooltip-hint={web ? "Ctrl or ⌘ + click to open in MADE" : "Open in MADE"}
     onClick={event => {
@@ -17,7 +20,7 @@ function ReplyLink({ link, children }: { link: ComposerLink; children: ReactNode
       event.stopPropagation();
       openComposerLink(link, event.ctrlKey || event.metaKey);
     }}>
-    {children}{web ? <LuArrowUpRight aria-hidden="true"/> : <LuFileText aria-hidden="true"/>}
+    {path ? <ReplyImage key={path} path={path}>{caption}</ReplyImage> : caption}
   </a>;
 }
 
@@ -30,35 +33,6 @@ export function LinkedText({ text, target }: { text: string; target: ComposerLin
     from = end;
   }
   return <>{parts}{text.slice(from)}</>;
-}
-
-// Add file references to the Markdown tree after GFM has recognized URLs.
-// Existing links, code blocks and raw HTML stay untouched. Do not generate HTML.
-function linkReferences(target: ComposerLinkTarget) {
-  function visit(nodes: RootContent[], inlineCode = false) {
-    for (let i = nodes.length - 1; i >= 0; i--) {
-      const node = nodes[i];
-      if (node.type === "element") {
-        if (node.tagName !== "a" && node.tagName !== "pre") visit(node.children, node.tagName === "code");
-        continue;
-      }
-      if (node.type !== "text") continue;
-      const text = node.value;
-      const refs = findComposerLinks(text, target, inlineCode);
-      if (!refs.length) continue;
-      const parts: RootContent[] = [];
-      let from = 0;
-      for (const { start, end } of refs) {
-        if (start > from) parts.push({ type: "text", value: text.slice(from, start) });
-        const value = text.slice(start, end);
-        parts.push({ type: "element", tagName: "a", properties: { href: value }, children: [{ type: "text", value }] });
-        from = end;
-      }
-      if (from < text.length) parts.push({ type: "text", value: text.slice(from) });
-      nodes.splice(i, 1, ...parts);
-    }
-  }
-  return () => (root: Root) => visit(root.children);
 }
 
 // Work on the parsed Markdown. Splitting the source before parsing would
@@ -120,9 +94,18 @@ export function AnswerHeading({ text }: { text: string }) {
 export default memo(function ComposerReply({ row, target }: { row: ChatMessage; target: ComposerLinkTarget }) {
   const body = useRef<HTMLDivElement>(null);
   const reveal = row.reveal;
+  const previews = row.role === "assistant";
   const plugins = useMemo(() => reveal?.from
-    ? [linkReferences(target), markAppend(reveal.from)]
-    : [linkReferences(target)], [target, reveal]);
+    ? [linkReferences(target, previews), markAppend(reveal.from)]
+    : [linkReferences(target, previews)], [target, reveal, previews]);
+  // Stable renderers keep visible previews mounted as the reply streams.
+  const components = useMemo<Components>(() => ({
+    img: ({ alt }) => <span>{alt || "Open image"}</span>,
+    a: ({ href, children }) => {
+      const link = resolveComposerLink(href, target);
+      return link ? <ReplyLink link={link} preview={previews}>{children}</ReplyLink> : <span>{children}</span>;
+    },
+  }), [target, previews]);
   useLayoutEffect(() => {
     const el = body.current;
     if (!el || !reveal || painted.has(reveal)) return;
@@ -143,16 +126,7 @@ export default memo(function ComposerReply({ row, target }: { row: ChatMessage; 
     <div ref={body} className="mc-reply">
       <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={plugins}
         urlTransform={url => resolveComposerLink(url, target) ? url : ""}
-        components={{
-          img: ({ src, alt }) => {
-            const link = typeof src === "string" ? resolveComposerLink(src, target) : undefined;
-            return link ? <ReplyLink link={link}>{alt || "Open image"}</ReplyLink> : <span>{alt}</span>;
-          },
-          a: ({ href, children }) => {
-            const link = resolveComposerLink(href, target);
-            return link ? <ReplyLink link={link}>{children}</ReplyLink> : <span>{children}</span>;
-          },
-        }}>{row.text}</ReactMarkdown>
+        components={components}>{row.text}</ReactMarkdown>
     </div>
   </>;
 });

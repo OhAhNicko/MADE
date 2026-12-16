@@ -171,13 +171,19 @@ export function useSessionContext({
         }
         return;
       }
+      let title = "";
       const raw = await readSessionContext(terminalType, sessionResumeId, backend,
         serverIdRef.current, contextProjectPath(backend, workingDirRef.current),
-        snapshot => { if (!cancelled) setUsage(snapshot); });
-      if (cancelled || !sessionResumeId || !raw) return;
-      const info = await applyStatusline(raw);
-      if (cancelled) return;
-      setContextInfo(info);
+        (snapshot, name) => {
+          title = name || "";
+          if (!cancelled) setUsage(snapshot);
+        });
+      if (cancelled || !sessionResumeId || (!raw && !title)) return;
+      if (raw) {
+        const info = await applyStatusline(raw);
+        if (cancelled) return;
+        setContextInfo(info);
+      }
       const store = useAppStore.getState();
       const key = workingDir.replace(/\\/g, "/");
       const existing = (store.projectSessions[key] ?? []).find((s) => s.id === sessionResumeId);
@@ -185,7 +191,7 @@ export function useSessionContext({
       // name. Codex hands back the raw first message until it summarises,
       // so an uncapped name reached the header, the picker and the
       // persisted registry at full length. See lib/session-title.ts.
-      const autoName = truncateSessionTitle(info.sessionName || "");
+      const autoName = truncateSessionTitle(title);
 
       // Ensure session exists in registry (disk detection doesn't register)
       if (!existing) {

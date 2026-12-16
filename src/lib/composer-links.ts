@@ -1,3 +1,4 @@
+import type { Root, RootContent } from "hast";
 import type { TerminalBackend } from "../types";
 import { fromWslFolderPicker, wslProjectParent } from "./wsl-project.ts";
 
@@ -129,4 +130,58 @@ export function findComposerLinks(text: string, target: ComposerLinkTarget, inli
     if (link) links.push({ start, end: start + token.length, link });
   }
   return links;
+}
+
+// Only files resolved for this machine (including the pane's WSL distro)
+// may load on scroll. Network links and SSH reads require a click.
+export function replyImagePath(link: ComposerLink | undefined) {
+  if (link?.kind === "file" && !link.serverId && /\.webp$/i.test(link.filePath)) return link.filePath;
+}
+
+// Add file references to the Markdown tree after GFM has recognized URLs.
+// Never generate HTML or walk into an existing link or fenced code block.
+export function linkReferences(target: ComposerLinkTarget, previews: boolean) {
+  function visit(nodes: RootContent[], inlineCode = false) {
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      const node = nodes[i];
+      if (node.type === "element") {
+        if (node.tagName === "a" || node.tagName === "pre") continue;
+        // Standalone Markdown images use the same opener as labeled links.
+        // An image inside a link stays inside it and provides its alt text.
+        if (node.tagName === "img") {
+          const { src, alt } = node.properties;
+          node.tagName = "a";
+          node.properties = { href: src };
+          node.children = [{ type: "text", value: String(alt || "Open image") }];
+          continue;
+        }
+        visit(node.children, node.tagName === "code");
+        if (previews && node.tagName === "p" && node.children.length > 1) {
+          // A row like "Desktop · Mobile" can wrap without a stranded dot.
+          const links = node.children.filter(child => child.type !== "text" || !/^[\s·]*$/.test(child.value));
+          if (links.length > 1 && links.every(child => child.type === "element" && child.tagName === "a"
+              && replyImagePath(resolveComposerLink(String(child.properties.href), target)))) {
+            node.properties.className = ["mc-drafts"];
+            node.children = links;
+          }
+        }
+        continue;
+      }
+      if (node.type !== "text") continue;
+      const text = node.value;
+      const refs = findComposerLinks(text, target, inlineCode);
+      if (!refs.length) continue;
+      const parts: RootContent[] = [];
+      let from = 0;
+      for (const { start, end } of refs) {
+        if (start > from) parts.push({ type: "text", value: text.slice(from, start) });
+        const value = text.slice(start, end);
+        parts.push({ type: "element", tagName: "a", properties: { href: value }, children: [{ type: "text", value }] });
+        from = end;
+      }
+      if (from < text.length) parts.push({ type: "text", value: text.slice(from) });
+      nodes.splice(i, 1, ...parts);
+    }
+  }
+  return () => (root: Root) => visit(root.children);
 }

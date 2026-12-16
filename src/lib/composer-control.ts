@@ -37,14 +37,14 @@ const trim = (line: string) => line.trim().replace(/^[│┃]\s*|\s*[│┃]$/gu
 
 /** A selection on an approval screen can have the same chevron. Require
  * the live editor and, before Enter, its complete echo of our own command. */
-export function editorText(cli: TerminalType, screen: Screen): string | undefined {
+export function editorText(cli: TerminalType, screen: Screen, allowRunning = false): string | undefined {
   if (!screen.bottom) return;
   const editor = cli === "agy" && screen.editorLines ? screen.editorLines : screen.lines;
   // Validate both the physical and logical rows before submitting a wrapped command.
   // The pane's activity badge can stay lit after an earlier switch.
   // Check the fresh TUI frame, including right before pressing Enter.
   const blocked = (rows: string[]) => inspectDialog(rows, cli).kind !== "none" || loginPrompt(cli, rows, true) ||
-    /esc to (?:interrupt|cancel)|ctrl\+b to run in background|[↓↑]\s*[\d.,]+k?\s*tokens/i.test(rows.slice(-18).join(" "));
+    (!allowRunning && /esc to (?:interrupt|cancel)|ctrl\+b to run in background|[↓↑]\s*[\d.,]+k?\s*tokens/i.test(rows.slice(-18).join(" ")));
   if (blocked(screen.lines) || (editor !== screen.lines && blocked(editor))) return;
   const lines = editor.map(trim);
   while (lines.length && !lines[lines.length - 1]) lines.pop();

@@ -53,7 +53,7 @@ export const SLASH_COMMANDS: Partial<Record<string, SlashCommand[]>> = {
     { name: "remote-env",         description: "Configure the default remote environment for teleport sessions" },
     { name: "rename",             description: "Rename the current session" },
     { name: "resume",             description: "Resume a conversation by ID or name, or open the session picker" },
-    { name: "review",             description: "Review a pull request for code quality, security, and test coverage" },
+    { name: "review",             description: "Review the current changes or a pull request" },
     { name: "rewind",             description: "Rewind the conversation and/or code to a previous point" },
     { name: "sandbox",            description: "Toggle sandbox mode" },
     { name: "security-review",    description: "Analyze pending changes on the current branch for security vulnerabilities" },
@@ -70,8 +70,10 @@ export const SLASH_COMMANDS: Partial<Record<string, SlashCommand[]>> = {
     { name: "vim",                description: "Toggle between Vim and Normal editing modes" },
   ],
   codex: [
-    { name: "agent",                description: "Switch the active agent thread" },
+    { name: "agents",               description: "Open the agent command center" },
+    { name: "subagents",            description: "Switch between subagents in this session" },
     { name: "apps",                 description: "Browse apps (connectors) and insert them into your prompt" },
+    { name: "btw",                  description: "Ask a side question" },
     { name: "clear",                description: "Clear the terminal and start a fresh chat" },
     { name: "compact",              description: "Summarize the visible conversation to free tokens" },
     { name: "copy",                 description: "Copy the latest completed Codex output" },
@@ -81,6 +83,7 @@ export const SLASH_COMMANDS: Partial<Record<string, SlashCommand[]>> = {
     { name: "experimental",         description: "Toggle experimental features" },
     { name: "feedback",             description: "Send logs to the Codex maintainers" },
     { name: "fork",                 description: "Fork the current conversation into a new thread" },
+    { name: "help",                 description: "Browse commands in MADE" },
     { name: "init",                 description: "Generate an AGENTS.md scaffold in the current directory" },
     { name: "logout",               description: "Sign out of Codex" },
     { name: "mcp",                  description: "List configured Model Context Protocol (MCP) tools" },
@@ -91,12 +94,15 @@ export const SLASH_COMMANDS: Partial<Record<string, SlashCommand[]>> = {
     { name: "personality",          description: "Choose a communication style for responses" },
     { name: "plan",                 description: "Switch to plan mode and optionally send a prompt" },
     { name: "ps",                   description: "Show experimental background terminals and their recent output" },
+    { name: "pwd",                  description: "Show the working directory" },
     { name: "quit",                 description: "Exit the CLI" },
+    { name: "rename",               description: "Rename the current session" },
     { name: "resume",               description: "Resume a saved conversation from your session list" },
     { name: "review",               description: "Ask Codex to review your working tree" },
     { name: "sandbox-add-read-dir", description: "Grant read access to directories on Windows" },
     { name: "status",               description: "Display session configuration and token usage" },
     { name: "statusline",           description: "Configure TUI status-line fields interactively" },
+    { name: "usage",                description: "Show account limits" },
   ],
   agy: [
     { name: "agents", description: "Manage agents" },
@@ -114,10 +120,13 @@ export const SLASH_COMMANDS: Partial<Record<string, SlashCommand[]>> = {
     { name: "model", description: "Choose an available model" },
     { name: "permissions", description: "Review tool permissions" },
     { name: "plan", description: "Plan the task before making changes" },
+    { name: "rename", description: "Rename the current conversation" },
     { name: "resume", description: "Resume an Antigravity conversation" },
+    { name: "config", description: "Open Antigravity settings" },
     { name: "settings", description: "Open Antigravity settings" },
+    { name: "quota", description: "Check model quota usage" },
     { name: "statusline", description: "Customize the status line" },
-    { name: "title", description: "Rename the conversation" },
+    { name: "title", description: "Toggle terminal window title updates" },
     { name: "usage", description: "Check account quotas" },
     { name: "voice", description: "Configure voice input" },
   ],
@@ -129,9 +138,9 @@ export const SLASH_COMMANDS: Partial<Record<string, SlashCommand[]>> = {
  * Disappears as soon as the user types the first character of the argument.
  */
 export const SLASH_ARG_HINTS: Partial<Record<string, Record<string, string>>> = {
-  claude: {
-    rename: "[name]",
-  },
+  claude: { rename: "[name]" },
+  codex: { rename: "[name]" },
+  agy: { rename: "[name]", title: "[on|off]" },
 };
 
 // Module-level cache so we only call homeDir() once per app session
