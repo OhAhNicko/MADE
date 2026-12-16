@@ -1,60 +1,28 @@
-# Commit groups for MADE v0.3.11. Read by scripts/release.sh.
+# Commit groups for the next release (after MADE v0.3.22). Read by scripts/release.sh.
+#
+# FORMAT
+#   A line with NO leading whitespace is a commit subject.
+#   Lines indented by 2+ spaces are paths belonging to the subject above them.
+#   Blank lines and # comments are ignored.
+#
+# Dirty paths left out land in a final sweep commit. Order here is commit order.
 
-fix(windows): protect the app frame and repair WSL session and transcript reads
-  src-tauri/src/composer_chat.rs
-  src-tauri/src/lib.rs
-  src-tauri/src/composer_chat/history.rs
-  src-tauri/src/pane_identity.rs
-
-fix(editor): follow file links without losing unsaved buffers
-  src/components/EditorPane.tsx
-  src/components/FileViewerPane.tsx
-  src/components/PaneGrid.tsx
-  src/lib/editor-navigation.ts
-
-feat(composer): restore verified sessions and add searchable history and clear final answers
-  scripts/composer.test.mjs
-  scripts/session-ownership.test.mjs
-  src/components/ComposerChat.tsx
-  src/components/PromptComposer.tsx
-  src/components/TerminalHeader.tsx
-  src/components/TerminalPane.tsx
-  src/components/TerminalPaneNative.tsx
-  src/components/TerminalPaneXterm.tsx
-  src/components/Workspace.tsx
-  src/components/composer.css
-  src/hooks/usePty.ts
-  src/hooks/usePtyNative.ts
-  src/lib/composer-images.ts
-  src/lib/composer-turns.ts
-  src/lib/layout-utils.ts
-  src/lib/session-dedup.ts
-  src/lib/session-ownership.ts
-  src/lib/sessions-index.ts
-  src/lib/terminal-config.ts
-  src/overlay/OverlayRoot.tsx
-  src/store/index.ts
-  src/store/launchConfigSlice.ts
+fix(tabs): stop a ninth open project from freezing MADE by settling project colours after render
+  scripts/tab-colors.test.mjs
+  src/components/TabBar.tsx
+  src/components/VerticalTabBarV2.tsx
+  src/hooks/useProjectColors.ts
+  src/lib/tab-colors.ts
   src/store/recentProjectsSlice.ts
-  src/store/tabSlice.ts
-  src/types/index.ts
-  scripts/claude-session-marker.test.mjs
-  scripts/composer-links.test.mjs
-  scripts/composer-live.test.mjs
-  scripts/restore-sessions.test.mjs
+
+fix(history): keep Agent Session History steady during refreshes and name prompt list sessions by their ID
   scripts/session-history.test.mjs
+  src-tauri/src/composer_chat/history.rs
   src/components/ComposerHistory.tsx
-  src/components/ComposerReply.tsx
-  src/lib/claude-session-marker.ts
-  src/lib/composer-links.ts
-  src/lib/composer-live.ts
-  src/lib/open-composer-link.ts
-  src/lib/restore-sessions.ts
+  src/components/TerminalHeader.tsx
+  src/lib/prompt-run-launch.ts
   src/lib/session-history-index.ts
   src/lib/session-history.ts
+  src/lib/session-title.ts
   src/overlay/SessionHistoryPanel.tsx
-  src/overlay/session-history.css
-
-chore: update release metadata for v0.3.11
-  scripts/release-groups.txt
-  package-lock.json
+  src/store/sessionSlice.ts
