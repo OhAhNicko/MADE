@@ -1447,6 +1447,10 @@ export const createRecentProjectsSlice: StateCreator<
 
   setProjectColor: (workingDir, colorId) => {
     const key = normalizePath(workingDir);
+    // Checked BEFORE `set`: the persist middleware re-serialises the whole
+    // store on every call, changed or not, so a repeated identical assignment
+    // must not reach it at all.
+    if (get().projectColors[key] === colorId) return;
     set((state) => ({
       projectColors: { ...state.projectColors, [key]: colorId },
     }));

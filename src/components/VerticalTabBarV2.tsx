@@ -16,7 +16,7 @@ import {
   addKanbanPane,
 } from "../lib/layout-utils";
 import { getProjectColor } from "../store/recentProjectsSlice";
-import { syncProjectColors } from "../lib/tab-colors";
+import { useProjectColors } from "../hooks/useProjectColors";
 import {
   VERTICAL_TABBAR_MAX_WIDTH,
   VERTICAL_TABBAR_MIN_WIDTH,
@@ -134,8 +134,6 @@ export default function VerticalTabBarV2() {
   const devServerTabIcon = useAppStore((s) => s.devServerTabIcon);
   const devServerPanelOpen = useAppStore((s) => s.devServerPanelOpen);
   const toggleDevServerPanel = useAppStore((s) => s.toggleDevServerPanel);
-  const projectColors = useAppStore((s) => s.projectColors);
-  const setProjectColor = useAppStore((s) => s.setProjectColor);
   const settingsPanelOpen = useAppStore((s) => s.settingsPanelOpen);
   const showMiniGamesButton = useAppStore((s) => s.showMiniGamesButton ?? false);
   const gameSidebarOpen = useAppStore((s) => s.gameSidebarOpen);
@@ -159,8 +157,9 @@ export default function VerticalTabBarV2() {
   );
   // Assign + dedup project colours here too. v1 only READ the map, so a
   // project that had never been on screen in horizontal mode had no colour —
-  // and in v2 the colour is the rail, i.e. the whole visual system.
-  const localColors = syncProjectColors(visibleTabs, projectColors, setProjectColor);
+  // and in v2 the colour is the rail, i.e. the whole visual system. New picks
+  // are committed after render, never from it (see lib/tab-colors.ts).
+  const localColors = useProjectColors(visibleTabs);
   const activeTab = tabs.find((t) => t.id === activeTabId);
   const activeIsProject =
     !!activeTab &&

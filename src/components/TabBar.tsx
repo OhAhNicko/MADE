@@ -8,7 +8,7 @@ import { openDevServerUrl, wantsInAppOpen } from "../lib/open-dev-server-url";
 import { findAllTerminalIds, findAllBrowserPanes, addBrowserPaneRight, addBrowserPaneLeft, addPaneAsGrid, removePane, generatePaneId, findKanbanPaneId, addKanbanPane } from "../lib/layout-utils";
 import { getProjectColor } from "../store/recentProjectsSlice";
 import { jiraVirtualDirLabel } from "../lib/jira-virtual-dir";
-import { syncProjectColors } from "../lib/tab-colors";
+import { useProjectColors } from "../hooks/useProjectColors";
 import { isTerminalActive } from "../lib/terminal-activity";
 import { startCustomWindowDrag, toggleMaximizeOnDoubleClick } from "../lib/window-chrome";
 import { useRemoteBrowseStore, requestRemoteReload } from "../store/remoteBrowseStore";
@@ -59,8 +59,10 @@ export default function TabBar() {
   const devServerTabIcon = useAppStore((s) => s.devServerTabIcon);
   const devServerPanelOpen = useAppStore((s) => s.devServerPanelOpen);
   const toggleDevServerPanel = useAppStore((s) => s.toggleDevServerPanel);
-  const projectColors = useAppStore((s) => s.projectColors);
-  const setProjectColor = useAppStore((s) => s.setProjectColor);
+  // Assign + dedup project colours. Shared with the vertical strip. The hook
+  // skips system tabs itself and commits new picks AFTER render — writing to
+  // the store from this render is what froze the window (lib/tab-colors.ts).
+  const localColors = useProjectColors(tabs);
   const settingsPanelOpen = useAppStore((s) => s.settingsPanelOpen);
   const showTabPath = useAppStore((s) => s.showTabPath);
   const renameTab = useAppStore((s) => s.renameTab);
@@ -448,9 +450,6 @@ export default function TabBar() {
         <div ref={tabsContainerRef} data-ctx-surface="tabstrip" style={{ display: "flex", alignItems: "stretch", minWidth: 0, overflow: "hidden" }}>
           {(() => {
             const visibleTabs = tabs.filter((t) => !t.isDevServerTab && !t.isKanbanTab && (!t.isServersTab || showServersTab) && !t.isSettingsTab);
-            // Assign + dedup project colours. Shared with the vertical strip —
-            // see lib/tab-colors.ts for why this could not stay inline here.
-            const localColors = syncProjectColors(visibleTabs, projectColors, setProjectColor);
             return visibleTabs.map((tab) => {
             const isActive = tab.id === activeTabId;
             const isSystemTab = tab.isKanbanTab || tab.isDevServerTab || tab.isServersTab || tab.isSettingsTab;
