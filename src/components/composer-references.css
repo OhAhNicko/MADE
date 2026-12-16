@@ -1,0 +1,37 @@
+.mc-references {
+  position: absolute; z-index: 36; bottom: calc(100% + 8px); left: 0;
+  display: flex; flex-direction: column; width: min(460px, 100%);
+  max-height: min(390px, 100cqh - 160px); min-height: 0; overflow: auto;
+  background: #191919; border: 1px solid #383838; border-radius: 12px;
+  box-shadow: 0 12px 24px #0006; color: #e8e8e8; cursor: default;
+  font: calc(13px * var(--mc-scale))/1.4 var(--ezy-font-ui, system-ui);
+}
+.mc-references :is(header, footer) {
+  display: flex; flex: none; align-items: center; gap: 5px; padding: 6px 8px;
+}
+.mc-references header { border-bottom: 1px solid #303030; }
+.mc-references svg { width: 14px; height: 14px; color: #aaa; }
+.mc-surface .mc-dock .mc-references button { padding: 6px 8px; font-size: .94em; }
+.mc-references header button:last-child, .mc-references footer button { margin-left: auto; }
+.mc-surface .mc-references button:is([aria-pressed=true],[aria-selected=true]) { background: #303030; color: #fff; }
+.mc-references [role=listbox] { padding: 5px; overflow: auto; scrollbar-width: thin; overscroll-behavior: contain; }
+.mc-surface .mc-dock .mc-references [role=option] {
+  width: 100%; justify-content: flex-start; gap: 10px; text-align: left;
+}
+.mc-references [role=option] > span { flex: 1; min-width: 0; }
+.mc-references :is(small, strong) { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mc-references strong { font-weight: 580; }
+.mc-references small, .mc-references footer { color: #aaa; font-size: .89em; }
+.mc-references footer { border-top: 1px solid #303030; flex-wrap: wrap; min-height: 30px; }
+.mc-references p { margin: 10px; color: #bbb; }
+.mc-references section { padding: 14px; }
+.mc-references section p { margin-inline: 0; }
+.mc-reference-token {
+  border-radius: 4px; background: #353535; box-shadow: 0 0 0 1px #494949;
+  color: #ddd; -webkit-box-decoration-break: clone; box-decoration-break: clone;
+}
+.mc-reference-token[data-kind=skill] { color: #a4e7c7; }
+@container (max-width: 360px) {
+  .mc-references header { flex-wrap: wrap; gap: 1px; }
+  .mc-surface .mc-dock .mc-references header button { font-size: .87em; padding: 5px; }
+}

@@ -159,10 +159,17 @@ export function linkReferences(target: ComposerLinkTarget, previews: boolean) {
         if (previews && node.tagName === "p" && node.children.length > 1) {
           // A row like "Desktop · Mobile" can wrap without a stranded dot.
           const links = node.children.filter(child => child.type !== "text" || !/^[\s·]*$/.test(child.value));
-          if (links.length > 1 && links.every(child => child.type === "element" && child.tagName === "a"
-              && replyImagePath(resolveComposerLink(String(child.properties.href), target)))) {
-            node.properties.className = ["mc-drafts"];
-            node.children = links;
+          if (links.length > 1 && links.every(child => child.type === "element" && child.tagName === "a")) {
+            const drafts = links.filter(child => child.type === "element" &&
+              replyImagePath(resolveComposerLink(String(child.properties.href), target)));
+            if (drafts.length) {
+              node.properties.className = ["mc-drafts"];
+              const other = links.filter(child => !drafts.includes(child));
+              node.children = other.length ? [{
+                type: "element", tagName: "span", properties: { className: ["mc-draft-links"] },
+                children: other.flatMap((link, index) => index ? [{ type: "text" as const, value: " · " }, link] : [link]),
+              }, ...drafts] : drafts;
+            }
           }
         }
         continue;

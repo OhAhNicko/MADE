@@ -19,9 +19,17 @@ fn start(out: &mut Vec<Value>, id: &str, name: &str, row: &Value, ms: Option<u64
         .unwrap_or_else(|| json!(timestamp(row)))}));
 }
 
+fn finish(out: &mut Vec<Value>, id: &str, outcome: &str, row: &Value) {
+    let mut event = json!({"kind":"finish", "id":id, "outcome":outcome});
+    if let Some(at) = timestamp(row) { event["at"] = json!(at); }
+    out.push(event);
+}
+
 fn boundary(out: &mut Vec<Value>, kind: &str, row: &Value) {
-    // When reading history, only the most recent turn is relevant.
-    out.clear();
+    // A single poll can contain a worker's entire lifetime. Preserve a bounded
+    // tail across boundaries, without retaining old questions or checklists.
+    out.retain(|e| !matches!(e["kind"].as_str(), Some("questions" | "steps")));
+    if out.len() > 128 { out.drain(..out.len() - 128); }
     out.push(json!({"kind":kind,"at":timestamp(row)}));
 }
 
@@ -45,7 +53,9 @@ fn codex(out: &mut Vec<Value>, row: &Value) {
             let Ok(note) = serde_json::from_str::<Value>(body) else { continue };
             let Some(id) = identifier(&note["agent_path"]) else { continue };
             if note["status"].get("completed").is_some() || note["status"].get("errored").is_some() {
-                out.push(json!({"kind":"finish","id":id}));
+                let outcome = if note["status"].get("errored").is_some() { "failed" } else { "completed" };
+                finish(out, id, outcome, row);
+                if let Some(event) = out.last_mut() { event["byPath"] = json!(true); }
             }
         }
         return;
@@ -85,7 +95,11 @@ fn codex(out: &mut Vec<Value>, row: &Value) {
                 if closed || state.is_object()
                     || matches!(state.as_str(), Some("shutdown" | "errored" | "not_found"))
                 {
-                    out.push(json!({"kind":"finish","id":id}));
+                    let outcome = if closed { "closed" }
+                        else if state.get("errored").is_some() || state == "errored" { "failed" }
+                        else if state.get("completed").is_some() { "completed" }
+                        else { "stopped" };
+                    finish(out, id, outcome, row);
                 } else if matches!(state.as_str(), Some("pending_init" | "running")) {
                     let name = item["receiver_agents"].as_array().into_iter().flatten()
                         .find(|agent| agent["thread_id"] == id)
@@ -101,21 +115,24 @@ fn codex(out: &mut Vec<Value>, row: &Value) {
             let Some(id) = identifier(&item["agent_thread_id"]) else { return };
             match item["kind"].as_str() {
                 Some("started" | "interacted") => {
-                    let name = identifier(&item["agent_path"])
-                        .and_then(|path| path.rsplit('/').find(|s| !s.is_empty()))
+                    let path = identifier(&item["agent_path"]);
+                    let name = path.and_then(|path| path.rsplit('/').find(|s| !s.is_empty()))
                         .unwrap_or("Agent");
                     start(out, id, name, row, p["started_at_ms"].as_u64());
+                    if let Some(event) = out.last_mut() {
+                        if let Some(path) = path { event["path"] = json!(path); }
+                        if let Some(call) = identifier(&item["id"]) { event["call"] = json!(call); }
+                    }
                     // Both send_message and followup_task emit interacted.
                     // Only the latter starts a new run for a finished child.
                     if item["kind"] == "interacted" {
                         if let Some(event) = out.last_mut() {
                             event["kind"] = json!("interacted");
-                            event["call"] = json!(identifier(&item["id"]));
                         }
                     }
                 }
-                Some("completed" | "failed" | "closed" | "cancelled" | "interrupted") => {
-                    out.push(json!({"kind":"finish","id":id}));
+                Some(outcome @ ("completed" | "failed" | "closed" | "cancelled" | "interrupted")) => {
+                    finish(out, id, outcome, row);
                 }
                 _ => {}
             }
@@ -158,7 +175,7 @@ fn claude(out: &mut Vec<Value>, row: &Value) {
         } else if row["type"] == "user" && part["type"] == "tool_result" {
             // The matching call might have arrived in a previous poll.
             if let Some(id) = identifier(&part["tool_use_id"]) {
-                out.push(json!({"kind":"finish","id":id}));
+                finish(out, id, if part["is_error"] == true { "failed" } else { "completed" }, row);
             }
         }
     }
@@ -273,11 +290,13 @@ mod tests {
                     "agent_thread_id":"child-id","agent_path":"/root/reviewer","message":"private"}
             }}), &mut events);
         }
-        let start = json!({"kind":"start","id":"child-id","name":"reviewer","at":2000});
-        let finish = json!({"kind":"finish","id":"child-id"});
-        let interacted = json!({"kind":"interacted","call":"call-interacted",
-            "id":"child-id","name":"reviewer","at":2000});
-        assert_eq!(events, [start, interacted, finish.clone(), finish]);
+        assert_eq!(events[0], json!({"kind":"start","id":"child-id","name":"reviewer",
+            "call":"call-started","path":"/root/reviewer","at":2000}));
+        assert_eq!(events[1]["kind"], "interacted");
+        assert_eq!(events[1]["call"], "call-interacted");
+        assert_eq!(events[2]["outcome"], "completed");
+        assert_eq!(events[3]["outcome"], "interrupted");
+        assert!(!json!(events).to_string().contains("private"));
     }
 
     #[test]
@@ -293,7 +312,7 @@ mod tests {
         collect("codex", &record, &mut events);
         assert_eq!(events, [
             json!({"kind":"start","id":"worker","name":"Ada","at":null}),
-            json!({"kind":"finish","id":"worker"}),
+            json!({"kind":"finish","id":"worker","outcome":"completed"}),
         ]);
     }
 
@@ -308,7 +327,7 @@ mod tests {
         record["payload"]["internal_chat_message_metadata_passthrough"] =
             json!({"content_item_kinds":["multi_agent.subagent_notification"]});
         collect("codex", &record, &mut events);
-        assert_eq!(events, [json!({"kind":"finish","id":"worker"})]);
+        assert_eq!(events, [json!({"kind":"finish","id":"worker","byPath":true,"outcome":"completed"})]);
     }
 
     #[test]
@@ -338,7 +357,7 @@ mod tests {
         ]}}), &mut events);
         assert_eq!(events, [
             json!({"kind":"start","id":"a","name":"check","at":"2026-12-14T12:12:00Z"}),
-            json!({"kind":"finish","id":"a"}),
+            json!({"kind":"finish","id":"a","outcome":"completed"}),
         ]);
     }
 
@@ -355,6 +374,7 @@ mod tests {
         let done = b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\"}}\n";
         super::super::lines("codex", done, offset, false, &mut messages, Some(&mut poll));
         assert!(messages.is_empty());
-        assert_eq!(poll.activity, [json!({"kind":"end","at":null})]);
+        assert_eq!(poll.activity[1]["id"], "a");
+        assert_eq!(poll.activity.last().unwrap()["kind"], "end");
     }
 }

@@ -1,4 +1,5 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { GAP, STRIDE, TILE, stripPosition, stripWindow } from "../lib/composer-media";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { useClipboardImageStore, type ClipboardImage } from "../store/clipboardImageStore";
@@ -42,6 +43,8 @@ interface ScreenshotsOverlayProps {
     images: ClipboardImage[];
     save: (image: ClipboardImage) => void;
     load: (image: ClipboardImage) => Promise<ClipboardImage | null>;
+    identity: (image: ClipboardImage) => string;
+    prepareFile: (image: ClipboardImage) => Promise<ClipboardImage | null>;
     thumbnail: (image: ClipboardImage) => React.ReactNode;
   };
   open: boolean;
@@ -367,16 +370,20 @@ export default function ScreenshotsOverlay({
   );
   const activeIndex = selected ? images.findIndex((im) => im.id === selected.id) : -1;
   // Session rows are just metadata. Only hydrate the selected full-size image.
-  const [loaded, setLoaded] = useState<ClipboardImage | null>();
-  const load = session?.load;
+  const [hydrated, setHydrated] = useState<{ key: string; image: ClipboardImage | null }>();
+  const version = selected && session && !selected.dataUri ? session.identity(selected) : "";
+  const prepareFile = session?.prepareFile;
+  const loaded = hydrated?.key === version ? hydrated.image : undefined;
   useEffect(() => {
-    if (!load || !selected || selected.dataUri) return;
+    if (!open || !session || !selected || !version) return;
     let cancelled = false;
-    setLoaded(undefined);
-    void load(selected).then(img => { if (!cancelled) setLoaded(img); });
+    void session.load(selected).then(image => {
+      if (!cancelled) setHydrated({ key: version, image });
+    });
     return () => { cancelled = true; };
-  }, [selected, load]);
-  const active = !session || selected?.dataUri ? selected : loaded?.id === selected?.id ? loaded ?? null : null;
+    // A chat poll can replace the gallery array without changing the selected record.
+  }, [open, version, selected?.id]);
+  const active = !session || selected?.dataUri ? selected : loaded ?? null;
 
   const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
 
@@ -429,8 +436,8 @@ export default function ScreenshotsOverlay({
     return () => ro.disconnect();
   }, [open]);
 
-  // Reset the view whenever the image changes.
-  useEffect(() => {
+  // Reset before a cached image can fire its load event.
+  useLayoutEffect(() => {
     setZoomMode("fit");
     setManualZoom(1);
     setPan({ x: 0, y: 0 });
@@ -574,12 +581,12 @@ export default function ScreenshotsOverlay({
           setSelectedShapeId(null);
           setActiveId(target.id);
         }
-        return target;
+        return prepareFile ? await prepareFile(target) : target;
       } finally {
         setSaving(false);
       }
     },
-    [session?.save],
+    [session?.save, prepareFile],
   );
 
   const attach = useCallback(
@@ -632,22 +639,24 @@ export default function ScreenshotsOverlay({
     [flushMarkup],
   );
 
-  const reveal = useCallback((img: ClipboardImage | null) => {
+  const reveal = useCallback(async (img: ClipboardImage | null) => {
+    if (img && prepareFile) img = await prepareFile(img);
     if (!img) return;
     // The Screenshots original is the file worth showing when we have one.
     void invoke("reveal_in_explorer", { path: img.originalPath ?? img.winPath }).catch(
       () => {},
     );
-  }, []);
+  }, [prepareFile]);
 
-  const copyPath = useCallback((img: ClipboardImage | null) => {
+  const copyPath = useCallback(async (img: ClipboardImage | null) => {
+    if (img && prepareFile) img = await prepareFile(img);
     if (!img) return;
     // Copying a path in the picker must not upload to the caret pane's host.
     if (picker) { void navigator.clipboard.writeText(img.winPath).catch(() => {}); return; }
     void resolveImagePath(img.winPath, "clipboard").then((p) => {
       if (p) navigator.clipboard.writeText(p).catch(() => {});
     });
-  }, [picker]);
+  }, [picker, prepareFile]);
 
   /** Pending single-click on a name row — cancelled when a double-click lands. */
   const cancelPendingNameClick = useCallback(() => {
@@ -1047,6 +1056,11 @@ export default function ScreenshotsOverlay({
 
   // ── filmstrip ────────────────────────────────────────────────────────────
 
+  // Fixed-width session tiles let us jump straight to item 600 without
+  // mounting or requesting any of the hundreds of intervening thumbnails.
+  const windowed = !!session;
+  const [range, setRange] = useState(() => stripWindow(images.length,
+    stripPosition(Math.max(0, activeIndex), 880), 880));
   const syncStripEdges = useCallback(() => {
     const el = stripRef.current;
     if (!el) return;
@@ -1056,11 +1070,14 @@ export default function ScreenshotsOverlay({
     // enough for them to disagree by a pixel or two with nothing to scroll to.
     const maxScroll = el.scrollWidth - el.clientWidth;
     const scrollable = maxScroll > 4;
-    setStripEdges({
-      left: scrollable && el.scrollLeft > 2,
-      right: scrollable && el.scrollLeft < maxScroll - 2,
-    });
-  }, []);
+    const left = scrollable && el.scrollLeft > 2;
+    const right = scrollable && el.scrollLeft < maxScroll - 2;
+    setStripEdges(old => old.left === left && old.right === right ? old : { left, right });
+    if (windowed) {
+      const next = stripWindow(images.length, el.scrollLeft, el.clientWidth);
+      setRange(old => old.start === next.start && old.end === next.end ? old : next);
+    }
+  }, [windowed, images.length]);
 
   // Hover-to-scroll arrows. The rAF loop stops itself at the end of the track,
   // because the arrow hides at exactly that moment and a hidden element never
@@ -1112,12 +1129,21 @@ export default function ScreenshotsOverlay({
     return () => ro.disconnect();
   }, [open, images.length, syncStripEdges]);
 
-  // Keep the selected thumb in view when the arrow keys walk past the edge.
-  useEffect(() => {
+  // Only global captures have variable widths and require DOM measurement.
+  useLayoutEffect(() => {
     if (!open || !selected) return;
+    const strip = stripRef.current;
+    if (windowed && strip) {
+      strip.scrollLeft = stripPosition(activeIndex, strip.clientWidth);
+      syncStripEdges();
+      return;
+    }
     const el = stripRef.current?.querySelector<HTMLElement>(`[data-shot-id="${CSS.escape(selected.id)}"]`);
     el?.scrollIntoView({ block: "nearest", inline: "center", behavior: "smooth" });
-  }, [open, selected?.id]);
+  }, [open, selected?.id, activeIndex, windowed, syncStripEdges]);
+
+  const firstTile = windowed ? range.start : 0;
+  const endTile = windowed ? Math.min(images.length, range.end) : images.length;
 
   // Decided at menu-build time — the menu must never change after it opens.
   const ctxIsExternal =
@@ -1420,6 +1446,7 @@ export default function ScreenshotsOverlay({
             <div style={{ position: "relative", flexShrink: 0 }}>
               <div
                 ref={stripRef}
+                data-session-strip={windowed || undefined}
                 onScroll={syncStripEdges}
                 style={{
                   display: "flex",
@@ -1428,11 +1455,13 @@ export default function ScreenshotsOverlay({
                   padding: "12px 14px",
                   overflowX: "auto",
                   overflowY: "hidden",
-                  scrollSnapType: "x proximity",
+                  scrollSnapType: windowed ? "none" : "x proximity",
                   borderBottom: "1px solid var(--ezy-border-subtle)",
                 }}
               >
-                {images.map((img, i) => {
+                {firstTile > 0 && <div aria-hidden style={{ flex: "0 0 " + (firstTile * STRIDE - GAP) + "px" }}/>}
+                {images.slice(firstTile, endTile).map((img, index) => {
+                  const i = firstTile + index;
                   const isActive = img.id === selected?.id;
                   return (
                     <div
@@ -1451,6 +1480,7 @@ export default function ScreenshotsOverlay({
                       style={{
                         position: "relative",
                         height: THUMB_HEIGHT,
+                        width: windowed ? TILE : undefined,
                         flexShrink: 0,
                         borderRadius: "calc(var(--ezy-radius-scale, 1) * 5px)",
                         overflow: "hidden",
@@ -1487,7 +1517,7 @@ export default function ScreenshotsOverlay({
                         onLoad={syncStripEdges}
                         style={{
                           height: THUMB_HEIGHT,
-                          width: "auto",
+                          width: windowed ? TILE : "auto",
                           maxWidth: 200,
                           objectFit: "cover",
                           display: "block",
@@ -1520,6 +1550,7 @@ export default function ScreenshotsOverlay({
                     </div>
                   );
                 })}
+                {images.length > endTile && <div aria-hidden style={{ flex: "0 0 " + ((images.length - endTile) * STRIDE - GAP) + "px" }}/>}
               </div>
               <EdgeFade side="left" visible={stripEdges.left} />
               <EdgeFade side="right" visible={stripEdges.right} />
@@ -1791,8 +1822,19 @@ export default function ScreenshotsOverlay({
                           // A double-click must open the folder, not select the name.
                           userSelect: "none",
                         }}
-                        onClick={(e) => nameRowClick(e.ctrlKey || e.metaKey, row.path, row.key)}
-                        onDoubleClick={() => nameRowReveal(row.path)}
+                        onClick={e => {
+                          const path = e.ctrlKey || e.metaKey;
+                          if (session && active && path) {
+                            cancelPendingNameClick();
+                            void session.prepareFile(active).then(file => {
+                              if (file) nameRowClick(true, file.winPath, row.key);
+                            });
+                          } else nameRowClick(path, row.path, row.key);
+                        }}
+                        onDoubleClick={() => {
+                          if (session) { cancelPendingNameClick(); void reveal(active); }
+                          else nameRowReveal(row.path);
+                        }}
                         onMouseEnter={(e) => {
                           e.currentTarget.style.textDecoration = "underline";
                         }}

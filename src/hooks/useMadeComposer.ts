@@ -111,7 +111,9 @@ export function useMadeComposer(type: TerminalType, available: boolean, nativeId
       // in v2 when Antigravity needs an explicit decision instead.
       const dialog = live && inspectDialog(live.lines, type);
       if (!dialog || dialog.kind !== "none") {
-        if (!docked || (type !== "agy" && !dialog?.kind.startsWith("codex-"))) setTerminal(true);
+        // A newly arrived question belongs to Chat. Never change views
+        // or press Enter merely because the editor is no longer visible.
+        if (!docked) setTerminal(true);
         return false;
       }
       const clear = /^\/clear$/i.test(text.trim()) || (type === "claude" && text.trim() === "/reset");

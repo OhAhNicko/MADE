@@ -1,6 +1,7 @@
 import { useCallback, useState, useRef, useEffect } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useAppStore } from "../store";
+import { WorkButton } from "./WorkPanel";
 import { useTabLaunchMenu } from "../hooks/useTabLaunchMenu";
 import { getQuickOpenServer } from "../lib/dev-server-lookup";
 import { openDevServerUrl, wantsInAppOpen } from "../lib/open-dev-server-url";
@@ -442,6 +443,7 @@ export default function TabBar() {
           <FaGear size={14} color={settingsPanelOpen ? "var(--ezy-accent)" : "var(--ezy-text-muted)"} />
         </div>
 
+        <WorkButton/>
         {/* Tabs */}
         <div ref={tabsContainerRef} data-ctx-surface="tabstrip" style={{ display: "flex", alignItems: "stretch", minWidth: 0, overflow: "hidden" }}>
           {(() => {

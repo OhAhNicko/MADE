@@ -1,3 +1,4 @@
+import { WorkButton } from "./WorkPanel";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useAppStore } from "../store";
@@ -1516,6 +1517,7 @@ export default function VerticalTabBarV2() {
           <ClipboardImageStrip orientation="vertical" />
         </div>
 
+        <WorkButton vertical/>
         <div
           style={{
             display: "flex",

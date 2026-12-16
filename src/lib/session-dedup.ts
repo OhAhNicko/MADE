@@ -1,4 +1,4 @@
-import { registerSessionRefresh, sessionProbe } from "./session-probe";
+import { registerSessionRefresh, sessionProbe, sessionWitness } from "./session-probe";
 import { invoke } from "@tauri-apps/api/core";
 import { addClaudeSessionMarker } from "./claude-session-marker";
 import { sessionStillExists } from "./session-exists";
@@ -9,7 +9,7 @@ import { useAppStore } from "../store";
 import { toWslPath } from "./terminal-config";
 import { getCachedDistro } from "./wsl-cache";
 import { readSessionsIndex } from "./sessions-index";
-import { addSessionTitleArgs, liveSessionIds, sessionScope, watchSessionTitle, resolveSessionPrefix, validSessionId } from "./session-ownership";
+import { addSessionTitleArgs, liveSessionIds, sessionBinding, sessionScope, watchSessionTitle, resolveSessionPrefix, validSessionId } from "./session-ownership";
 
 export function paneSessionScope(cli: TerminalType, cwd: string, backend?: TerminalBackend, serverId?: string) {
   const state = useAppStore.getState();
@@ -72,6 +72,12 @@ export function trackNewSession(
   let observed: string | undefined;
   let conflict: string | undefined;
   const current = () => !stopped && paneSessionScope(cli, cwd, target, serverId) === scope;
+  const witness = sessionWitness(terminalId);
+  const seen = (id: string) => { if (current()) witness.seen(sessionBinding(scope,id)); };
+  // Fresh Claude panes are launched with a MADE-generated UUID. A resume
+  // must wait for its own SessionStart marker, even if a layout has an id.
+  const assigned = args.indexOf("--session-id");
+  if (cli === "claude" && assigned >= 0 && validSessionId(args[assigned+1])) seen(args[assigned+1]);
   const watcher = watchSessionTitle(cli, marker,
     (prefix, switching) => lookup(cli, cwd, target, serverId, prefix, switching),
     (id, switching) => {
@@ -79,6 +85,7 @@ export function trackNewSession(
       conflict = undefined;
       confirmed = id;
       observed = undefined;
+      seen(id);
       if (current()) assign(id, switching);
     },
     serverId ? 5000 : 1250,
@@ -88,8 +95,10 @@ export function trackNewSession(
       revision++;
       conflict = undefined;
       observed = prefix;
+      witness.seen();
       if (current()) assign("", switching, { prefix, scope, switching });
     },
+    seen,
   );
 
   // ConPTY can omit a title. The only other proof is a unique writable
@@ -101,7 +110,8 @@ export function trackNewSession(
     const id = await invoke<string | null>("codex_pane_identity", {
       backend, projectPath, probe, distro: backend === "wsl" ? getCachedDistro() : null,
     }).catch(() => null);
-    if (!current() || before !== revision || !validSessionId(id) || (id === confirmed && !observed)) return false;
+    if (!current() || before !== revision || !validSessionId(id)) return false;
+    if (id === confirmed && !observed) { seen(id); return false; }
     // The old file can remain open briefly after a title change.
     if (observed && !id.startsWith(observed) && id !== conflict) {
       conflict = id;
@@ -124,6 +134,7 @@ export function trackNewSession(
     stop() {
       stopped = true;
       unregister();
+      witness.stop();
       descriptor?.stop();
       watcher.stop();
     },

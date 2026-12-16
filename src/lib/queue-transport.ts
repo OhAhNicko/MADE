@@ -46,8 +46,8 @@ export function idleQueueEditor(cli: TerminalType, frame: Frame) {
 }
 
 const compact = (value: string) => value.replace(/\s+/g, "");
-function pasted(cli: TerminalType, frame: Frame, text: string, steering = false) {
-  const value = editorInput(cli, frame, steering);
+function pasted(cli: TerminalType, frame: Frame, text: string, steering = false, pause = false) {
+  const value = editorInput(cli, frame, steering, pause && cli === "claude");
   if (value === undefined) return false;
   if (compact(value) === compact(text)) return true;
   // Long bracketed pastes are represented by a single chip in the TUI.
@@ -62,9 +62,12 @@ export type Delivery = "sent" | "busy" | "review" | "failed" | "cancelled";
 
 // Claude queues a new turn on Enter. For unsupported or ambiguous controls,
 // let MADE apply the note as a verified follow-up before the next task.
-function steeringKey(cli: TerminalType, frame: Frame, preference?: ModelDefaults["queuedMessages"]) {
+function steeringKey(cli: TerminalType, frame: Frame, preference?: ModelDefaults["queuedMessages"], pause = false) {
   if (!frame.bottom || inspectDialog(frame.lines, cli).kind !== "none" || loginPrompt(cli, frame.lines, true)) return;
   const tail = frame.lines.map(line => line.trim()).filter(Boolean).slice(-18);
+  // A deliberate pause can be queued at Claude's next safe boundary.
+  // Keep automatic notes on the original, stricter steering path.
+  if (pause && cli === "claude" && hasWorkingMarker(cli, frame.lines)) return "\r";
   if (cli === "codex" && tail.some(line => /esc to interrupt/i.test(line)) &&
       tail.slice(-4).some(line => /tab to queue|enter to steer|gpt-[\w.-]+.*context/i.test(line))) return "\r";
   if (cli === "agy" && tail.slice(-4).some(line => /esc to cancel/i.test(line))) {
@@ -78,25 +81,26 @@ function steeringKey(cli: TerminalType, frame: Frame, preference?: ModelDefaults
   }
 }
 
-export function canSteer(cli: TerminalType, frame: Frame, preference?: ModelDefaults["queuedMessages"]) {
-  return !!steeringKey(cli, frame, preference) && emptyInput(cli, editorInput(cli, frame, true));
+export function canSteer(cli: TerminalType, frame: Frame, preference?: ModelDefaults["queuedMessages"], pause = false) {
+  return !!steeringKey(cli, frame, preference, pause) && emptyInput(cli, editorInput(cli, frame, true, pause && cli === "claude"));
 }
 
 export async function steer(cli: TerminalType, text: string,
   { current, write, read, delay = ms => new Promise(resolve => setTimeout(resolve, ms)) }: Transport,
-  preference?: ModelDefaults["queuedMessages"]): Promise<Delivery> {
+  preference?: ModelDefaults["queuedMessages"], pause = false): Promise<Delivery> {
   const before = await read().catch(() => null);
   if (!current()) return "cancelled";
-  if (!before || !canSteer(cli, before, preference)) return "busy";
-  const key = steeringKey(cli, before, preference);
-  if (!key || !await write("\x1b[200~" + text + "\x1b[201~")) return "failed";
+  if (!before || !emptyInput(cli, editorInput(cli, before, true, pause && cli === "claude"))) return "busy";
+  const key = steeringKey(cli, before, preference, pause);
+  if (!key) return "busy";
+  if (!await write("\x1b[200~" + text + "\x1b[201~")) return "failed";
   for (let i = 0; i < 15; i++) {
     await delay(120);
     if (!current()) return "cancelled";
     const live = await read().catch(() => null);
     if (!current()) return "cancelled";
-    if (!live || steeringKey(cli, live, preference) !== key) return "review";
-    if (pasted(cli, live, text, true)) return await write(key) ? "sent" : "review";
+    if (!live || steeringKey(cli, live, preference, pause) !== key) return "review";
+    if (pasted(cli, live, text, true, pause)) return await write(key) ? "sent" : "review";
   }
   return "review";
 }

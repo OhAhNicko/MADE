@@ -2,6 +2,35 @@
 // check its identity again, but cannot provide a session id or a launch tag.
 const refreshers = new Map<string, () => void>();
 
+// A restored layout describes the intended session. Only evidence from this
+// spawn authorizes unattended work in that session. An old spawn may finish
+// an async lookup after its replacement has taken ownership.
+const live = new Map<string, { binding?: string }>();
+const listeners = new Set<() => void>();
+export function watchLiveSessions(listener: () => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+export function liveBinding(id: string) { return live.get(id)?.binding; }
+export function sessionWitness(id: string) {
+  const owner: { binding?: string } = {};
+  const notify = () => listeners.forEach(fn => fn());
+  live.set(id,owner);
+  notify();
+  return {
+    seen(binding?: string) {
+      if (live.get(id) !== owner || owner.binding === binding) return;
+      owner.binding = binding;
+      notify();
+    },
+    stop() {
+      if (live.get(id) !== owner) return;
+      live.delete(id);
+      notify();
+    },
+  };
+}
+
 export function refreshPaneSession(terminalId: string) {
   refreshers.get(terminalId)?.();
 }

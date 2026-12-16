@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useAppStore } from "../store";
+import { WorkButton } from "./WorkPanel";
 import { findAllTerminalIds, findAllBrowserPanes, addBrowserPaneRight, addBrowserPaneLeft, addPaneAsGrid, removePane, generatePaneId, findKanbanPaneId, addKanbanPane } from "../lib/layout-utils";
 import { getProjectColor } from "../store/recentProjectsSlice";
 import { getQuickOpenServer } from "../lib/dev-server-lookup";
@@ -860,6 +861,7 @@ export default function VerticalTabBar() {
             {!compact && <span>Browser</span>}
           </div>
         )}
+        <WorkButton vertical/>
         {/* Settings + compact toggle, side by side */}
         <div
           style={{

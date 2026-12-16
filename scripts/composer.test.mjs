@@ -155,6 +155,39 @@ test("gallery merges tool records across polls and excludes my captures", () => 
   ], new Set(["/folder/shot.png"])), merged[0].images);
 });
 
+test("Codex nested view and its outer output form one view through replay and every poll split", () => {
+  const shot = "/tmp/made/clipboard-1234567890123.png";
+  const user = { role:"user", text:"Review", images:[{path:shot}] };
+  const exec = { role:"command", text:"exec", id:"outer" };
+  const view = { role:"image", text:"Viewed image", id:"inner", codexView:"nested", images:[{path:shot}] };
+  const result = { role:"image", text:"Viewed image", id:"outer", codexView:"output", images:[{source:[256,200,0]}] };
+  const all = [user, exec, view, result];
+  for (let split = 0; split <= all.length; split++) {
+    const rows = mergeMessages(mergeMessages([], all.slice(0, split)), all.slice(split));
+    assert.deepEqual(rows.map(row => row.text), ["Review", "Viewed image"]);
+    assert.deepEqual(rows[1].images, [{path:shot, source:[256,200,0]}]);
+    assert.deepEqual(sessionImages(rows, new Set()), []);
+  }
+  const gallery = mergeMessages([], [view, result].map(row => ({...row, text:""})));
+  assert.equal(gallery.length, 1);
+  assert.deepEqual(sessionImages(gallery, new Set()), []);
+});
+
+test("Codex preserves distinct views, mismatched outputs, generated images and new turns", () => {
+  const exec = {role:"command", text:"exec", id:"outer"};
+  const a = {role:"image", text:"Viewed image", id:"a", codexView:"nested", images:[{path:"a.png"}]};
+  const b = {...a, id:"b", images:[{path:"b.png"}]};
+  const result = {role:"image", text:"Viewed image", id:"outer", codexView:"output", images:[{source:[10,90,0]}]};
+  const both = {...result, images:[...result.images, {source:[10,90,1]}]};
+  assert.deepEqual(mergeMessages([exec,a,b], [both])[0].images, [
+    {path:"a.png",source:[10,90,0]}, {path:"b.png",source:[10,90,1]}]);
+  assert.equal(mergeMessages([exec,a,b], [result]).length, 3);
+  assert.equal(mergeMessages([exec,a], [{...result, images:[{path:"different.png"}]}]).length, 2);
+  assert.equal(mergeMessages([exec,a], [{...result, text:"Generated image", codexView:undefined}]).length, 2);
+  assert.equal(mergeMessages([exec,a], [{role:"user",text:"Again"},result]).length, 3);
+  assert.equal(mergeMessages([a], [{...a, id:"another"}]).length, 2);
+});
+
 test("structured image paths stay local to the selected backend", () => {
   assert.equal(localImagePath("file:///C:/demo/a%20b.png", "windows", ""), "C:\\demo\\a b.png");
   assert.equal(localImagePath("/mnt/c/img.png", "wsl", ""), "C:\\img.png");

@@ -117,10 +117,35 @@ export function mergeMessages(previous: ChatMessage[], incoming: ChatMessage[]) 
     const index = row.id ? byId.get(row.id) : undefined;
     if (row.id && !row.text && !row.images?.length) {
       if (index != null) rows[index] = { ...rows[index], output: row.output, ...(row.failed && { failed: true }) };
-    } else if (index != null && row.role === "image") {
-      const earlier = rows[index];
-      const images = row.images?.map((img, i) => ({ ...earlier.images?.[i], ...img }));
-      rows[index] = { ...row, images, text: earlier.text === "Generated image" ? earlier.text : row.text };
+    } else if (row.role === "image") {
+      let images = row.images;
+      // A single code-mode call can emit both path-only views and the
+      // corresponding embedded output. Only pair an adjacent, complete
+      // set for this wrapper. The gallery omits the outer command row.
+      if (row.codexView === "output" && images?.length &&
+          images.every(img => img.source && !img.path)) {
+        const first = rows.length - images.length;
+        const parent = index == null ? undefined : rows[index];
+        const owns = parent ? index === first - 1 && parent.role === "command" &&
+          (parent.text === "exec" || parent.text === "wait") : !row.text;
+        if (owns && first >= 0 && rows[first - 1]?.codexView !== "nested") {
+          const nested = rows.slice(first);
+          if (nested.every(view => view.codexView === "nested" && view.images?.length === 1 &&
+              view.images[0].path && !view.images[0].source)) {
+            images = images.map((img, i) => ({ ...nested[i].images![0], ...img }));
+            for (const view of nested) byId.delete(view.id);
+            rows.length = first;
+          }
+        }
+      }
+      if (index == null) {
+        if (row.id) byId.set(row.id, rows.length);
+        rows.push({ ...row, images });
+      } else {
+        const earlier = rows[index];
+        images = images?.map((img, i) => ({ ...earlier.images?.[i], ...img }));
+        rows[index] = { ...row, images, text: earlier.text === "Generated image" ? earlier.text : row.text };
+      }
     } else {
       if (row.id) byId.set(row.id, rows.length);
       rows.push(row);
@@ -161,4 +186,33 @@ export function sessionImages(rows: readonly ChatMessage[], captures: ReadonlySe
     }
   }
   return Array.from(found.values());
+}
+
+// Preserve the transcript order of messages and events. A run of tools
+// shares one summary, followed by its images in their original order.
+export function groupActivity(rows: ChatMessage[]) {
+  const groups: ChatMessage[][] = [];
+  let commands: ChatMessage[] = [];
+  let media: ChatMessage[] = [];
+  function flush() {
+    if (commands.length) groups.push(commands);
+    if (media.length === 1) groups.push(media);
+    if (media.length > 1) {
+      const images = media.flatMap(row => row.images ?? []);
+      const generated = media.reduce((n, row) => n + (row.text === "Generated image" ? row.images?.length ?? 0 : 0), 0);
+      const viewed = images.length - generated;
+      const count = (verb: string, n: number) => n === 1 ? verb + " image" : verb + " " + n + " images";
+      const text = [viewed && count("Viewed", viewed), generated && count("Generated", generated)].filter(Boolean).join(" · ");
+      groups.push([{ ...media[0], images, text }]);
+    }
+    commands = [];
+    media = [];
+  }
+  for (const row of rows) {
+    if (row.role === "command") commands.push(row);
+    else if (row.role === "image" && row.images?.length) media.push(row);
+    else { flush(); groups.push([row]); }
+  }
+  flush();
+  return groups;
 }

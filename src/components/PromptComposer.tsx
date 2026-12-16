@@ -9,7 +9,10 @@ import ComposerCommandPanel from "./ComposerCommandPanel";
 import { loginPrompt } from "../lib/cli-login";
 import { isAiCli } from "../lib/cli-catalog";
 import { requestCliInstall } from "../lib/cli-install-modal";
-import { useRef, useEffect, useState } from "react";
+import { useRef, useEffect, useState, useSyncExternalStore } from "react";
+import { watchWork, workPending } from "../lib/work-registry";
+import { useReferences } from "./ComposerReferences";
+import { insertReference, moveMarks, type RefMark } from "../lib/composer-references";
 import { invoke } from "@tauri-apps/api/core";
 import type { Terminal } from "@xterm/xterm";
 import { promptify } from "../lib/promptify";
@@ -48,7 +51,7 @@ import ComposerMeter from "./ComposerMeter";
 import { codexFooter } from "../lib/cli-statusline";
 import { contextLine, contextPercentage, usageLines, type AccountUsage } from "../lib/composer-usage";
 import { isImagePath, readImageDataUri } from "../lib/screenshots";
-import { nativeTermFocusKeyboard } from "../lib/native-term-bridge";
+import { nativeTermFocusKeyboard, nativeTermScrollToBottom } from "../lib/native-term-bridge";
 import { useComposerFocus, useComposerScreen } from "../hooks/useComposerScreen";
 import { inspectDialog } from "../lib/composer-dialog";
 import type { ChatImage } from "../lib/composer-turns";
@@ -259,7 +262,7 @@ export default function PromptComposer({
     return () => clearTimeout(timer);
   }, [sessionId, sent]);
   const [attachmentError, setAttachmentError] = useState("");
-  const [commandPanel, setCommandPanel] = useState<(ChatCommand & { before?: string[] }) | null>(null);
+  const [commandPanel, setCommandPanel] = useState<(ChatCommand & { before?: string[]; selected?: string }) | null>(null);
   const [sendingCommand, setSendingCommand] = useState(false);
   useEffect(() => { setCommandPanel(null); }, [chat, sessionId, state.isCurrent]);
   // The ref guards the next keydown and model switch synchronously. State
@@ -375,13 +378,17 @@ export default function PromptComposer({
   }, [screen, docked, terminalType, state.isCurrent, state.permissionBusy, state.launchedPermission, state.reportPermission, signingIn]);
   const inputDialog = chat ? inspectDialog(screen.lines, terminalType) : undefined;
   const codexQuestion = !!inputDialog?.kind.startsWith("codex-");
+  useEffect(() => {
+    if (codexQuestion) setCommandPanel(null);
+  }, [codexQuestion]);
+  const pausingWork = useSyncExternalStore(watchWork, () => workPending(terminalId) && !queueOwners.has(terminalId));
   const changes = usePendingModel({
     terminalId, cli: terminalType, scope: listKey, sessionId, state, read, write,
     liveModel: agy?.model ?? live?.model,
-    busy: () => submitInFlightRef.current || sendingCommand || signingIn || (!!sent && Date.now() - sent.at < 3000),
+    busy: () => submitInFlightRef.current || pausingWork || sendingCommand || signingIn || (!!sent && Date.now() - sent.at < 3000),
     onChange: text => notifyChat.current?.(text), onError: setAttachmentError,
   });
-  const waiting = sendingCommand || changes.applying || state.permissionBusy || signingIn || (!!inputDialog && inputDialog.kind !== "none");
+  const waiting = pausingWork || sendingCommand || changes.applying || state.permissionBusy || signingIn || (!!inputDialog && inputDialog.kind !== "none");
   const [hidden, setHidden] = useState(false);
   const hiddenRef = useRef(false);
   const visible = !signingIn && (docked ? chat : (nativeInline ? offset != null : !hidden));
@@ -433,7 +440,7 @@ export default function PromptComposer({
   const [slashSelectedIdx, setSlashSelectedIdx] = useState(0);
   const [slashScrollOffset, setSlashScrollOffset] = useState(0);
   const SLASH_VISIBLE = 8;
-  const [userSkills, setUserSkills] = useState<SlashCommand[]>([]);
+  const [legacySkills, setUserSkills] = useState<SlashCommand[]>([]);
   const slashGhostEnabled = useAppStore((s) => s.slashCommandGhostText);
   // `@`-reference popup — structurally the slash popup, and deliberately so:
   // the two are mutually exclusive (a token starts with "/" or "@", never
@@ -458,7 +465,7 @@ export default function PromptComposer({
   const queue = usePromptQueue({
     scope: listKey, terminalId, terminalType, workingDir, serverId, backend, sessionId, state, read, write, onSubmit, changes,
     model: agy?.model ?? live?.model, brief: () => captureBrief.current?.(),
-    busy: () => submitInFlightRef.current || changes.isApplying() || state.permissionBusy || signingIn,
+    busy: () => submitInFlightRef.current || changes.isApplying() || state.permissionBusy || signingIn || pausingWork,
   });
   const permissionTarget = {
     terminalId, terminalType, state, sessionId, read, write, openTerminal: showTerminal,
@@ -508,7 +515,34 @@ export default function PromptComposer({
   useEffect(() => useUndoClearStore.subscribe(state => {
     if (state.clearedText !== clearedFiles.current?.text) clearedFiles.current = null;
   }), []);
+  const [picked, setPicked] = useState<{ text: string; marks: RefMark[] }>({ text: "", marks: [] });
+  const marks = moveMarks(picked.text, value, picked.marks);
+  useEffect(() => {
+    if (picked.text !== value && picked.marks.length) setPicked({ text: value, marks });
+  }, [value, picked]);
   const hasPills = localImages.some(image => image.marker);
+  const decorated = hasPills || marks.length > 0;
+  const references = useReferences({
+    enabled: docked && isAgentPane && !queue.active, visible: chat && isTabActive && !signingIn,
+    cli: terminalType, backend, serverId, workingDir, value, notes: atMatches,
+    commands: SLASH_COMMANDS[terminalType] ?? [],
+    controls: command => void openProviderControls(command, true),
+    apply: (choice, range, open) => {
+      if (choice.command) {
+        slashTokenRef.current = range;
+        selectSlashCommand(choice.command, open);
+        return;
+      }
+      const edit = insertReference(value, range, choice);
+      if (edit.mark) {
+        const updated = moveMarks(value, edit.text, marks);
+        setPicked({ text: edit.text, marks: [...updated, edit.mark] });
+      }
+      editAttachments(edit.text, edit.caret, visibleFiles(files, edit.text));
+    },
+  });
+  const userSkills = docked ? references.skillRows.filter(skill => skill.token.startsWith("/"))
+    .map(skill => ({ name: skill.token.slice(1), description: skill.description })) : legacySkills;
   const plainDraft = hasPills ? replaceMarkers(value, localImages, () => "") : value;
 
   function editAttachments(text: string, caret: number, images: Attachment[]) {
@@ -1403,8 +1437,11 @@ export default function PromptComposer({
   // Load user-defined custom commands from ~/.<cli>/commands/ and <project>/.<cli>/commands/
   // Runs for claude, codex, and agy; re-runs if terminalType or workingDir changes.
   useEffect(() => {
-    loadUserSkills(terminalType, workingDir).then(setUserSkills).catch(() => {});
-  }, [terminalType, workingDir]);
+    if (docked) return;
+    let stale = false;
+    loadUserSkills(terminalType, workingDir).then(rows => { if (!stale) setUserSkills(rows); }).catch(() => {});
+    return () => { stale = true; };
+  }, [terminalType, workingDir, docked]);
 
   // Register this pane's composer as mounted. The
   // registry is presence-only: screenshot attaches resolve their TARGET from
@@ -1690,6 +1727,20 @@ export default function PromptComposer({
 
   function openCommandPanel(cmd: ChatCommand) {
     if (cmd.action === "send" || cmd.action === "live") return false;
+    if (cmd.action === "references") {
+      const file = cmd.name === "mention" || cmd.name === "add-dir";
+      const trigger = file ? "@" : terminalType === "codex" ? "$" : "/";
+      clearCommand();
+      setValue(trigger);
+      references.update(trigger, 1, file ? "Files" : "Skills");
+      if (cmd.name !== "skills" && cmd.name !== "mention") references.review(cmd.name);
+      requestAnimationFrame(() => {
+        if (!isActiveRef.current || fullscreenModalOpen()) return;
+        textareaRef.current?.focus();
+        textareaRef.current?.setSelectionRange(1,1);
+      });
+      return true;
+    }
     if (cmd.action === "model" || cmd.action === "permissions") {
       const button = composerRef.current?.querySelector<HTMLButtonElement>('[data-mc-command="' + cmd.action + '"]');
       if (!button || button.disabled) {
@@ -1858,7 +1909,7 @@ export default function PromptComposer({
       const live = await read().catch(() => null);
       const modal = live && inspectDialog(live.lines, terminalType);
       if (!modal || !textareaRef.current?.isConnected || modal.kind !== "none") {
-        if (chat && terminalType !== "agy" && !modal?.kind.startsWith("codex-")) showTerminal();
+        if (chat && !modal) setAttachmentError("Couldn’t verify the CLI prompt. Your draft is still here.");
         return false;
       }
     }
@@ -1907,7 +1958,20 @@ export default function PromptComposer({
     });
   }
 
-  async function runCliControl(cmd: ChatCommand, original: string) {
+  async function openProviderControls(command: string, terminal = false) {
+    const [name, ...args] = command.split(" ");
+    const argument = args.join(" ");
+    if (waiting || queue.active || submitInFlightRef.current || changes.isApplying() || !state.isCurrent()) return;
+    const field = textareaRef.current;
+    if (!field) return;
+    submitInFlightRef.current = true;
+    setCommandPanel(null);
+    try {
+      await runCliControl({ name, argument, action: "live" }, field.value, true, terminal);
+    } finally { submitInFlightRef.current = false; }
+  }
+
+  async function runCliControl(cmd: ChatCommand, original: string, keepDraft = false, terminal = false) {
     const current = () => state.isCurrent() && !!textareaRef.current?.isConnected &&
       libraryTarget.current.chat && libraryTarget.current.sessionId === sessionId && !queueOwners.has(terminalId);
     const requested = cmd.name === "rename" ? cleanName(cmd.argument) : cmd.argument;
@@ -1923,6 +1987,9 @@ export default function PromptComposer({
           : "Submission wasn’t confirmed. Check the CLI input before retrying.");
         return;
       }
+      // Provider-owned settings may include secrets. The user explicitly
+      // opened these controls in Terminal. Do not copy their output to Chat.
+      if (terminal) { showTerminal(); return; }
       if (cmd.action === "live") setCommandPanel({ ...cmd, before: result.before });
       if (cmd.name === "compact" && terminalType === "agy")
         compactRequest.current = { expires: Date.now() + 15000, count: compactCount };
@@ -1969,12 +2036,12 @@ export default function PromptComposer({
           return;
         }
       }
-      if (textareaRef.current?.value === original) clearCommand();
+      if (!keepDraft && textareaRef.current?.value === original) clearCommand();
     } finally { setSendingCommand(false); }
   }
 
   async function submit(direct?: { text: string; ref?: PromptRef }) {
-    if (queue.run?.pauseRequested) return;
+    if (queue.run?.pauseRequested || workPending(terminalId)) return;
     const ta = textareaRef.current;
     if (!ta) return;
     const original = ta.value;
@@ -2211,11 +2278,12 @@ export default function PromptComposer({
 
   function handleKeyDown(e: React.KeyboardEvent) {
     const field = textareaRef.current;
-    if (hasPills && field && field.selectionStart === field.selectionEnd && !e.nativeEvent.isComposing) {
+    if (e.nativeEvent.isComposing || (docked && references.keyDown(e))) return;
+    if (decorated && field && field.selectionStart === field.selectionEnd && !e.nativeEvent.isComposing) {
       const pos = field.selectionStart;
       if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
         const step = e.key === "ArrowLeft" ? -1 : 1;
-        const { start } = snapSelection(value, pos + step, pos + step, step);
+        const { start } = snapSelection(value, pos + step, pos + step, step, marks);
         if (start !== pos + step) {
           e.preventDefault();
           field.setSelectionRange(start, start);
@@ -2223,15 +2291,21 @@ export default function PromptComposer({
         }
       }
       if (e.key === "Backspace" || e.key === "Delete") {
-        const range = markerRanges(value).find(({ from, to }) => e.key === "Backspace"
+        const range = [...markerRanges(value), ...marks].find(({ from, to }) => e.key === "Backspace"
           ? pos === to || (pos === to + 1 && value[to] === " ")
           : pos === from);
+        if (range && "kind" in range) {
+          e.preventDefault();
+          const edit = removeMarker(value, range.token, pos, range.from);
+          editAttachments(edit.text, edit.caret, localImages);
+          return;
+        }
         const file = range && localImages.find(item => item.marker === range.token);
         if (file) { e.preventDefault(); detachImage(file); return; }
       }
     }
     // Slash command popup: intercept arrows, Tab, Enter, Escape when popup is open
-    if (slashMatches.length > 0) {
+    if (!docked && slashMatches.length > 0) {
       if (e.key === "ArrowDown" && !e.ctrlKey && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         setSlashSelectedIdx((prev) => {
@@ -2292,7 +2366,7 @@ export default function PromptComposer({
     // `@`-reference popup: same interception set as the slash popup above, and
     // deliberately placed after it — the two can never both be open, so the
     // order only decides which block is read first, not which one wins.
-    if (atMatches.length > 0) {
+    if (!docked && atMatches.length > 0) {
       if (e.key === "ArrowDown" && !e.ctrlKey && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         setAtSelectedIdx((prev) => {
@@ -2399,7 +2473,7 @@ export default function PromptComposer({
       const ta = textareaRef.current;
       if (!ta) return;
       const pos = ta.selectionStart;
-      if (pos === 0 || (hasPills && pos !== ta.selectionEnd)) return;
+      if (pos === 0 || (decorated && pos !== ta.selectionEnd)) return;
       const text = ta.value;
       let i = pos - 1;
       // Skip trailing whitespace
@@ -2410,7 +2484,7 @@ export default function PromptComposer({
       if (i >= 0 && text[i] === "/" && (i === 0 || /\s/.test(text[i - 1]))) {
         i--;
       }
-      const deleteFrom = hasPills ? snapSelection(text, i + 1, pos).start : i + 1;
+      const deleteFrom = decorated ? snapSelection(text, i + 1, pos, 0, marks).start : i + 1;
       if (deleteFrom < pos) {
         e.preventDefault();
         const newVal = text.slice(0, deleteFrom) + text.slice(pos);
@@ -2418,6 +2492,7 @@ export default function PromptComposer({
         setHistoryIdx(-1);
         imgCycleRef.current = null;
         updateGhost(newVal);
+        if (docked) references.update(newVal, deleteFrom);
         const matches = computeSlashMatches(newVal, deleteFrom);
         setSlashMatches(matches);
         setSlashSelectedIdx(0); setSlashScrollOffset(0);
@@ -2433,7 +2508,7 @@ export default function PromptComposer({
     }
     // Leave Tab to the browser so the permission card is keyboard reachable.
     // Escape and Shift+Tab would otherwise affect the underlying CLI menu.
-    if (chat && ((terminalType === "agy" && waiting) || codexQuestion) && (e.key === "Escape" || e.key === "Tab")) return;
+    if (chat && (waiting || codexQuestion) && (e.key === "Escape" || e.key === "Tab")) return;
     // ESC — forward to terminal (cancel Claude operation)
     if (e.key === "Escape") {
       e.preventDefault();
@@ -2729,6 +2804,16 @@ export default function PromptComposer({
       hasHistory={live?.hasHistory} openHistory={ticketPane ? undefined : openSessionHistory}
       queue={queue} prepareChange={prepareChange} notifyChat={notifyChat} captureBrief={captureBrief}
       modelPending={!!changes.pending} observeModelWork={changes.observeWork}
+      resumeLiveQuestion={() => {
+        if (nativeId != null) void nativeTermScrollToBottom(nativeId).catch(() => {});
+        else xterm?.scrollToBottom();
+      }}
+      manager={commandPanel?.action === "agents" ? commandPanel : undefined}
+      manage={selected => setCommandPanel({ name: "agents", argument: "", action: "agents", selected })}
+      toolsCommand={commandPanel?.action === "tools" ? commandPanel.name : undefined}
+      closeManager={closeCommand} onControls={openProviderControls} controlsEnabled={!waiting && !queue.active && state.ready}
+      draftPending={!!value.trim() || !!localImages.length || !!consoleSnippet}
+      workBlocked={submitting || changes.applying || sendingCommand || signingIn || !!commandPanel}
       commandOpen={commandPanel?.action === "live"} visible={isTabActive && chat} openTerminal={showTerminal} setSent={setSent}
       sentImages={imageSession.current && imageSession.current !== mediaKey ? [] : sentImages} onImageCount={setImageCount} showImages={showImages} setShowImages={setShowImages}/>}
     <div
@@ -2778,7 +2863,8 @@ export default function PromptComposer({
       }}
     >
       {/* Slash command popup — appears above the composer */}
-      {slashMatches.length > 0 && (() => {
+      {docked && references.ui}
+      {!docked && slashMatches.length > 0 && (() => {
         const hasMore = slashMatches.length > SLASH_VISIBLE;
         const canScrollUp = slashScrollOffset > 0;
         const canScrollDown = slashScrollOffset + SLASH_VISIBLE < slashMatches.length;
@@ -2877,7 +2963,7 @@ export default function PromptComposer({
       })()}
       {/* Knowledge @-reference popup — same surface as the slash popup, because
           it is the same gesture: name a thing, get it completed. */}
-      {atMatches.length > 0 && (() => {
+      {!docked && atMatches.length > 0 && (() => {
         const hasMore = atMatches.length > AT_VISIBLE;
         const canScrollUp = atScrollOffset > 0;
         const canScrollDown = atScrollOffset + AT_VISIBLE < atMatches.length;
@@ -3023,6 +3109,7 @@ export default function PromptComposer({
             }
             setValue(newVal); setHistoryIdx(-1); imgCycleRef.current = null; updateGhost(newVal);
             const cursorPos = e.target.selectionStart ?? newVal.length;
+            if (docked) references.update(newVal, cursorPos);
             const matches = computeSlashMatches(newVal, cursorPos);
             setSlashMatches(matches);
             setSlashSelectedIdx(0); setSlashScrollOffset(0);
@@ -3030,9 +3117,9 @@ export default function PromptComposer({
             setAtMatches(atM);
             setAtSelectedIdx(0); setAtScrollOffset(0);
           }}
-          onSelect={hasPills ? e => {
+          onSelect={decorated ? e => {
             const ta = e.currentTarget;
-            const { start, end } = snapSelection(ta.value, ta.selectionStart, ta.selectionEnd);
+            const { start, end } = snapSelection(ta.value, ta.selectionStart, ta.selectionEnd, 0, marks);
             if (start !== ta.selectionStart || end !== ta.selectionEnd)
               ta.setSelectionRange(start, end, ta.selectionDirection);
           } : undefined}
@@ -3055,7 +3142,7 @@ export default function PromptComposer({
               }
             }
           }}
-          onBlur={() => { setSlashMatches([]); setSlashSelectedIdx(0); setSlashScrollOffset(0); closeAtPopup(); }}
+          onBlur={() => { references.close(); setSlashMatches([]); setSlashSelectedIdx(0); setSlashScrollOffset(0); closeAtPopup(); }}
           onAuxClick={(e) => {
             if (e.button !== 1) return; // middle-click only
             e.preventDefault();
@@ -3083,7 +3170,7 @@ export default function PromptComposer({
           style={{
             width: "100%",
             backgroundColor: "transparent",
-            color: hasPills || (consoleTagRef.current && value.includes(consoleTagRef.current)) || styledSegments || hasArrows ? "transparent" : terminalFg,
+            color: decorated || (consoleTagRef.current && value.includes(consoleTagRef.current)) || styledSegments || hasArrows ? "transparent" : terminalFg,
             fontFamily: fontStack,
             fontSize: effectiveFontSize,
             lineHeight: 1.4,
@@ -3101,7 +3188,7 @@ export default function PromptComposer({
           }}
         />
         {/* Console tag overlay — renders all text with the tag grayed out */}
-        {!hasPills && consoleTagRef.current && value.includes(consoleTagRef.current) && (() => {
+        {!decorated && consoleTagRef.current && value.includes(consoleTagRef.current) && (() => {
           const tag = consoleTagRef.current!;
           const idx = value.indexOf(tag);
           const before = value.slice(0, idx);
@@ -3133,7 +3220,7 @@ export default function PromptComposer({
           );
         })()}
         {/* Slash command color overlay — renders completed commands in teal */}
-        {!hasPills && styledSegments && !(consoleTagRef.current && value.includes(consoleTagRef.current)) && (
+        {!decorated && styledSegments && !(consoleTagRef.current && value.includes(consoleTagRef.current)) && (
           <div
             aria-hidden
             style={{
@@ -3159,7 +3246,7 @@ export default function PromptComposer({
           </div>
         )}
         {/* Arrow ligature overlay — renders -> as → when no other overlay is active */}
-        {!hasPills && hasArrows && !styledSegments && !(consoleTagRef.current && value.includes(consoleTagRef.current)) && (
+        {!decorated && hasArrows && !styledSegments && !(consoleTagRef.current && value.includes(consoleTagRef.current)) && (
           <div
             aria-hidden
             style={{
@@ -3213,7 +3300,7 @@ export default function PromptComposer({
             {argHintGhost && <span style={{ color: terminalFg, opacity: 0.35 }}>{argHintGhost}</span>}
           </div>
         )}
-        {hasPills && <ComposerImagePills field={textareaRef} text={value} files={localImages}
+        {decorated && <ComposerImagePills references={marks} field={textareaRef} text={value} files={localImages}
           commands={knownCommandNames} consoleTag={consoleTagRef.current}/>}
         {/* Custom placeholder overlay — offset from cursor to prevent overlap */}
         {!docked && !value && !effectiveGhost && !slashGhostSuffix && !argHintGhost && (
@@ -3479,7 +3566,8 @@ export default function PromptComposer({
       <div className={docked ? "mc-toolbar" : undefined} style={docked ? undefined : { display: "contents" }}>
       {docked && <>
         <button aria-label="Attach files" data-tooltip="Attach files" onClick={() => void attachFiles()}><LuPlus size={16}/></button>
-        <ComposerPermissions {...permissionTarget}/>
+        <ComposerPermissions {...permissionTarget}
+          onTools={() => setCommandPanel({ name: "permissions", argument: "", action: "tools" })}/>
         {isAgentPane && <PromptList key={listKey} queue={queue}
           target={permissionTarget} project={{ path: queue.projectDirectory, serverId }} draft={plainDraft}
           current={isActive && isTabActive && chat} usePrompt={applyLibraryPrompt}
@@ -3545,7 +3633,8 @@ export default function PromptComposer({
       {docked && attachmentError &&
         <button className="mc-error" onClick={() => setAttachmentError("")}>{attachmentError}</button>}
     </div>
-    {chat && commandPanel && !signingIn && <ComposerCommandPanel command={commandPanel}
+    {chat && commandPanel && commandPanel.action !== "agents" && commandPanel.action !== "tools" &&
+      !signingIn && <ComposerCommandPanel command={commandPanel}
       cli={terminalType} directory={workingDir} commands={commandChoices(terminalType, userSkills)}
       links={{ workingDir: backend === "wsl" ? toWslPath(workingDir) : workingDir, backend, distro: getCachedDistro(), serverId }}
       currentTitle={useAppStore.getState().projectSessions[workingDir.replace(/\\/g, "/")]

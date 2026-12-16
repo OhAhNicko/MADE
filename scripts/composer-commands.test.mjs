@@ -38,7 +38,7 @@ test("paths, user skills, conversations and agent tasks stay on the normal messa
   assert.equal(chatCommand("claude", "/review"), undefined);
   assert.equal(chatCommand("agy", "/model example design a header"), undefined);
   assert.equal(chatCommand("agy", "/quota").action, "status");
-  assert.equal(chatCommand("codex", "/subagents").action, "live");
+  assert.equal(chatCommand("codex", "/subagents").action, "agents");
   assert.equal(chatCommand("codex", "/compact").action, "send");
 });
 

@@ -103,7 +103,9 @@ test("Markdown WebP links and image syntax share captions and group only adjacen
   assert.equal(render("Academy.webp"), '<p><a href="Academy.webp">Academy.webp</a></p>');
   assert.match(render("![Academy redesign concept](art/academy.webp)"), /<a href="art\/academy.webp">Academy redesign concept<\/a>/);
   assert.match(render(drafts, false), /<\/a> · <a/);
-  assert.match(render("[Design](draft.webp) · [Open site](index.html)"), /<\/a> · <a/);
+  assert.equal(render("[Try the prototype](https://example.org) · " + drafts),
+    '<p class="mc-drafts"><span class="mc-draft-links"><a href="https://example.org">Try the prototype</a></span><a href="desktop.webp">Desktop preview</a><a href="mobile.webp">Mobile preview</a></p>');
+  assert.match(render("[Open site](index.html) · [Help](help.md)"), /<\/a> · <a/);
   assert.doesNotMatch(render("See [Desktop](desktop.webp) and [Mobile](mobile.webp)."), /mc-drafts/);
   assert.doesNotMatch(render("~~~\nexample.webp\n~~~"), /<a /);
   assert.equal(render("[![Draft](art.webp)](art.webp)").match(/<a /g)?.length, 1);

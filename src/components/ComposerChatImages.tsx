@@ -2,6 +2,8 @@ import {
   createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { ImageCache, ThumbnailQueue, imageIdentity, makeThumbnail, type Loaded } from "../lib/composer-media";
+import { mediaScope, readThumbnail, storeThumbnail } from "../lib/composer-image-index";
 import { LuImageOff } from "react-icons/lu";
 import { useClipboardImageStore, type ClipboardImage } from "../store/clipboardImageStore";
 import { dataUriBytes, measureDataUri, openImageFileInViewer, readImageDataUri } from "../lib/screenshots";
@@ -20,11 +22,10 @@ type Target = {
   projectPath: string;
   distro: string | null;
 };
-type Loaded = { dataUri: string; path?: string };
 type Reader = (image: ChatImage) => Promise<Loaded | null>;
 
 // The editor's attach and copy actions require a real file. An embedded
-// transcript image gets a working copy only after it has been selected.
+// transcript image gets a working copy only when a file action needs it.
 async function workingCopy(dataUri: string, size: { width: number; height: number }) {
   const png = dataUri.startsWith("data:image/png;base64,") ? dataUri.split(",")[1]
     : await flattenToPng(dataUri, [], null, { w: size.width, h: size.height });
@@ -32,32 +33,64 @@ async function workingCopy(dataUri: string, size: { width: number; height: numbe
 }
 
 const Media = createContext<{
-  read: Reader;
-  open: (image: ChatImage, loaded: Loaded) => void;
+  thumbnail: (image: ChatImage, signal: AbortSignal) => Promise<Loaded | null>;
+  open: (image: ChatImage) => void;
 } | null>(null);
 
+// All tiles in the same scrolling surface share one observer.
+const observers = new Map<Element | null, {
+  observer: IntersectionObserver;
+  targets: Map<Element, (visible: boolean) => void>;
+}>();
+
+function observeImage(target: HTMLElement, callback: (visible: boolean) => void) {
+  const root = target.closest(".mc-scroll, [data-session-strip]");
+  let group = observers.get(root);
+  if (!group) {
+    const targets = new Map<Element, (visible: boolean) => void>();
+    const observer = new IntersectionObserver(entries => {
+      for (const entry of entries) targets.get(entry.target)?.(entry.isIntersecting);
+    }, { root, rootMargin: "250px 100px" });
+    group = { targets, observer };
+    observers.set(root, group);
+  }
+  group.targets.set(target, callback);
+  group.observer.observe(target);
+  return () => {
+    group.observer.unobserve(target);
+    group.targets.delete(target);
+    if (!group.targets.size) {
+      group.observer.disconnect();
+      observers.delete(root);
+    }
+  };
+}
+
 function useVisibleImage(image: ChatImage, element: React.RefObject<HTMLElement | null>) {
-  const { read } = useContext(Media)!;
+  const { thumbnail } = useContext(Media)!;
+  const key = imageIdentity(image);
   const [loaded, setLoaded] = useState<Loaded | null>();
   useEffect(() => {
     const target = element.current;
     if (!target) return;
-    let generation = 0;
-    const observer = new IntersectionObserver(([entry]) => {
-      const current = ++generation;
-      if (!entry.isIntersecting) {
+    let request: AbortController | undefined;
+    const stop = observeImage(target, visible => {
+      request?.abort();
+      if (!visible) {
         // A missing file collapses to a link. Don't expand it back into an
         // empty frame if that size change alone moved it out of view.
         setLoaded(previous => previous === null ? null : undefined);
         return;
       }
-      void read(image).then(result => {
-        if (generation === current) setLoaded(result);
+      request = new AbortController();
+      const { signal } = request;
+      void thumbnail(image, signal).then(result => {
+        if (!signal.aborted) setLoaded(result);
       });
-    }, { root: target.closest(".mc-scroll"), rootMargin: "280px 0px" });
-    observer.observe(target);
-    return () => { ++generation; observer.disconnect(); };
-  }, [read, image, element]);
+    });
+    return () => { request?.abort(); stop(); };
+    // Parent renders can recreate metadata without changing the source.
+  }, [thumbnail, key, image.dataUri, element]);
   return { loaded, fail: () => setLoaded(null) };
 }
 
@@ -89,9 +122,9 @@ function Thumbnail({ image, label }: { image: ChatImage; label: string }) {
   const button = useRef<HTMLButtonElement>(null);
   const { loaded, fail } = useVisibleImage(image, button);
   return <button ref={button} type="button" className="mc-thumbnail" aria-label={label}
-    aria-busy={loaded === undefined} disabled={!loaded}
+    aria-busy={loaded === undefined} disabled={loaded === null}
     data-tooltip={loaded === null ? "Image unavailable" : "Open in image editor"}
-    onClick={() => { if (loaded) media.open(image, loaded); }}>
+    onClick={() => media.open(image)}>
     {loaded ? <img src={loaded.dataUri} alt="" decoding="async" onError={fail}/>
       : loaded === null ? <LuImageOff size={16}/> : null}
   </button>;
@@ -142,9 +175,15 @@ export function ChatImageProvider({
   const save = useCallback((copy: ClipboardImage) => setCopies(old => [...old, copy]), []);
   useEffect(() => onImageCount(gallery.length + copies.length), [gallery.length, copies.length, onImageCount]);
 
-  const read = useCallback<Reader>(async image => {
-    const path = image.localPath || (image.path && localImagePath(image.path, target.backend, target.projectPath, target.distro));
-    if (image.dataUri) return { dataUri: image.dataUri, path };
+  const cache = useMemo(() => ({
+    scope: mediaScope(target), originals: new ImageCache(32 * 1024 * 1024, 12),
+    small: new ImageCache(6 * 1024 * 1024, 256), queue: new ThumbnailQueue(),
+  }), [target]);
+  const pathFor = useCallback((image: ChatImage) => image.localPath ||
+    (image.path && localImagePath(image.path, target.backend, target.projectPath, target.distro)), [target]);
+
+  const loadOriginal = useCallback<Reader>(async image => {
+    const path = pathFor(image);
     const sessionId = image.sourceSession ?? target.sessionId;
     if (image.source && sessionId && target.backend !== "ssh") {
       const uri = await invoke<string>("composer_chat_read", { ...target, sessionId, image: image.source }).catch(() => null);
@@ -155,10 +194,40 @@ export function ChatImageProvider({
       i.winPath === path || i.originalPath === path || i.tempPath === path);
     const dataUri = existing?.dataUri ?? await readImageDataUri(path);
     return dataUri ? { dataUri, path } : null;
-  }, [target]);
+  }, [target, pathFor]);
 
-  const open = useCallback((image: ChatImage, loaded: Loaded) => {
+  const read = useCallback<Reader>(image => {
+    if (image.dataUri) return Promise.resolve({ dataUri: image.dataUri, path: pathFor(image) });
+    return cache.originals.get(imageIdentity(image), () => loadOriginal(image), !!image.revision);
+  }, [cache, pathFor, loadOriginal]);
+
+  const thumbnail = useCallback((image: ChatImage, signal: AbortSignal) => {
+    return cache.queue.schedule(signal, async () => {
+      if (image.dataUri) return read(image);
+      const identity = imageIdentity(image);
+      return cache.small.get(identity, async () => {
+        const path = pathFor(image);
+        const revision = image.revision ?? (path && !image.source
+          ? await invoke<string>("read_image_data_uri", { path, versionOnly: true }).catch(() => undefined)
+          : undefined);
+        const key = target.sessionId && revision && target.backend !== "ssh"
+          ? JSON.stringify([cache.scope, identity, revision]) : undefined;
+        const cached = key && await readThumbnail(key);
+        if (cached) return { dataUri: cached };
+        const full = await read(image);
+        if (!full) return null;
+        const small = await makeThumbnail(full.dataUri).catch(() => null);
+        if (!small) return full;
+        if (key) void storeThumbnail(key, small);
+        return { dataUri: small };
+      }, !!image.revision);
+    });
+  }, [cache, pathFor, read, target]);
+
+  const open = useCallback(async (image: ChatImage) => {
     if (isCapture(image, captured)) {
+      const loaded = await read(image);
+      if (!loaded) return;
       const match = clipboard.find(i => i.dataUri === loaded.dataUri ||
         [i.winPath, i.originalPath, i.tempPath].some(path => path && (path === loaded.path || pathKey(path) === imageKey(image) || toWslPath(path) === image.path)));
       if (match) openScreenshotViewer(match.id);
@@ -174,9 +243,9 @@ export function ChatImageProvider({
     }
     setSelected(imageKey(image));
     setShowImages(true);
-  }, [captured, clipboard, setShowImages]);
+  }, [captured, clipboard, setShowImages, read]);
 
-  const media = useMemo(() => ({ read, open }), [read, open]);
+  const media = useMemo(() => ({ thumbnail, open }), [thumbnail, open]);
   const close = useCallback(() => {
     setSelected(undefined);
     setShowImages(false);
@@ -185,7 +254,7 @@ export function ChatImageProvider({
 
   return <Media.Provider value={media}>
     {children}
-    {showImages && visible && <SessionEditor {...{ gallery, selected, read, terminalId, copies, save, close }}
+    {showImages && visible && <SessionEditor key={cache.scope} {...{ gallery, selected, read, terminalId, copies, save, close }}
       session={target.sessionId || terminalId}/>}
   </Media.Provider>;
 }
@@ -212,30 +281,40 @@ function SessionEditor({ gallery, selected, read, session, terminalId, copies, s
     winPath: image.localPath || image.path || "Session image " + (index + 1),
   })).concat(copies), [entries, copies]);
   const selectedId = selected ? "session-" + session + "-" + encodeURIComponent(selected) : undefined;
-  const cache = useRef(new Map<string, Promise<ClipboardImage | null>>());
-
-  const load = useCallback((row: ClipboardImage): Promise<ClipboardImage | null> => {
-    if (row.dataUri) return Promise.resolve(row);
-    const prev = cache.current.get(row.id);
-    if (prev) return prev;
+  const embedded = useRef(new WeakSet<ClipboardImage>());
+  const exports = useRef(new WeakMap<ClipboardImage, Promise<ClipboardImage | null>>());
+  const load = useCallback(async (row: ClipboardImage): Promise<ClipboardImage | null> => {
+    if (row.dataUri) return row;
     const image = entries.get(row.id);
-    if (!image) return Promise.resolve(null);
-    const pending = read(image).then(async result => {
-      if (!result) return null;
-      const { dataUri } = result;
-      const size = await measureDataUri(dataUri);
-      if (!size) return null;
-      const path = result.path ?? await workingCopy(dataUri, size);
-      return { ...row, winPath: path, dataUri, bytes: dataUriBytes(dataUri), ...size };
-    }).catch(() => null);
-    if (cache.current.size >= 2) cache.current.delete(cache.current.keys().next().value!);
-    cache.current.set(row.id, pending);
-    return pending;
+    if (!image) return null;
+    const result = await read(image);
+    if (!result) return null;
+    const { dataUri } = result;
+    const ready = { ...row, winPath: result.path || row.winPath, dataUri, bytes: dataUriBytes(dataUri) };
+    if (!result.path) embedded.current.add(ready);
+    return ready;
   }, [read, entries]);
+
+  // Preview and zoom use the original bytes directly. File actions share
+  // a lazy export. Failed exports remain retryable without closing Chat.
+  const prepareFile = useCallback((row: ClipboardImage): Promise<ClipboardImage | null> => {
+    if (!embedded.current.has(row)) return Promise.resolve(row);
+    const previous = exports.current.get(row);
+    if (previous) return previous;
+    const pending = measureDataUri(row.dataUri).then(async size => {
+      if (!size) return null;
+      const path = await workingCopy(row.dataUri, size);
+      return { ...row, ...size, winPath: path };
+    }).catch(() => null);
+    exports.current.set(row, pending);
+    void pending.then(result => { if (!result) exports.current.delete(row); });
+    return pending;
+  }, []);
 
   return <ScreenshotsOverlay open overlayKey={"session-images-" + terminalId}
     initialImageId={selectedId} session={{
-      terminalId, images, save, load,
+      terminalId, images, save, load, prepareFile,
+      identity: row => { const entry = entries.get(row.id); return entry ? imageIdentity(entry) : row.id; },
       thumbnail: row => <FilmstripThumbnail image={entries.get(row.id)!}/>,
     }} onClose={close}/>;
 }

@@ -62,8 +62,19 @@ pub(crate) fn read(
     username: Option<String>, identity_file: Option<String>, shell: Option<String>,
 ) -> Result<String, String> {
     let target = target_from(backend, distro, host, username, identity_file, shell)?;
-    let mut cmd = command(&target, cli)?;
+    let cmd = command(&target, cli)?;
     let max_bytes = if cli == AiCli::Codex { 16 * 1024 * 1024 } else { 128 * 1024 };
+    let mut text = bounded_stdout(cmd, max_bytes)?;
+    if cli == AiCli::Codex && matches!(target, Target::Wsl { .. } | Target::Ssh { .. }) {
+        let marker = "__MADE_CODEX_MODELS__";
+        let offset = text.find(marker).ok_or(UNAVAILABLE)? + marker.len();
+        text.drain(..offset);
+    }
+    Ok(text)
+}
+
+/// Configuration probes use the same timeout and bounded pipe as model discovery.
+pub(super) fn bounded_stdout(mut cmd: Command, max_bytes: u64) -> Result<String, String> {
     let deadline = Instant::now() + Duration::from_secs(16);
     let mut child = cmd.stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped())
         .spawn().map_err(|_| UNAVAILABLE)?;
@@ -87,13 +98,8 @@ pub(crate) fn read(
             }
         }
     }
-    let mut text = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    let text = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .map_err(|_| UNAVAILABLE)?;
-    if cli == AiCli::Codex && matches!(target, Target::Wsl { .. } | Target::Ssh { .. }) {
-        let marker = "__MADE_CODEX_MODELS__";
-        let offset = text.find(marker).ok_or(UNAVAILABLE)? + marker.len();
-        text.drain(..offset);
-    }
     Ok(text)
 }
 

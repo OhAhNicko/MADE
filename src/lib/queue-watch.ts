@@ -2,6 +2,7 @@ import type { TerminalType } from "../types";
 import { emptyActivity, updateActivity, type ActivityUpdate } from "./composer-activity.ts";
 import type { ChatMessage } from "./composer-turns";
 import { receipt, type PromptQueue } from "./prompt-queue.ts";
+import { workCounts } from "./work-handoff.ts";
 
 // A visible editor isn't an idle signal on its own. Codex keeps showing
 // one during long-running tools, even while the status line is off screen.
@@ -51,9 +52,14 @@ export function queueWatch() {
       if (rows.some(row => row.role === "complete")) turn = false;
       if (rows.length || updates.length || background) lastUpdate = now;
     },
+    inventory(run: PromptQueue) {
+      bind(run);
+      return workCounts(activity.agents.length,activity.jobs.length,background);
+    },
     working(run: PromptQueue) {
       return (ticket === receipt(run) && turn) || ((ticket === receipt(run) || !!settling(run)) &&
-        (background || ((!!run.pauseRequested || !!run.checkpoint) && activity.agents.length > 0)));
+        (background || ((!!run.pauseRequested || !!run.checkpoint) &&
+          (activity.agents.length > 0 || activity.jobs.length > 0))));
     },
     // Measure a continuous idle interval, never the age of the task. Also
     // break the interval if a transcript update arrived between screen reads.

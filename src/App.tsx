@@ -57,6 +57,9 @@ import JiraMcpStartupCheck from "./components/JiraMcpStartupCheck";
 import KnowledgeMcpStartupCheck from "./components/KnowledgeMcpStartupCheck";
 import GlobalContextMenu from "./components/GlobalContextMenu";
 import QuitConfirmModal from "./components/QuitConfirmModal";
+import WorkPanel from "./components/WorkPanel";
+import { hasWork } from "./lib/work-registry";
+import { recoveredTabs } from "./lib/work-recovery";
 import { matchCommand, probeKeybinding, MIGRATED } from "./lib/keybindings";
 import { runCommand } from "./lib/commands";
 import PromptModal from "./components/PromptModal";
@@ -732,6 +735,8 @@ export default function App() {
     const failures: string[] = [];
 
     for (const tab of projectTabs) {
+      // A paused conversation can reopen even when project restore is off.
+      if (recoveredTabs.has(tab.id)) continue;
       const tabKey = projectKey(tab.workingDir, tab.serverId);
       // The project's saved list wins over the tab's single command: it holds
       // every server, and its first entry already mirrors what the tab carries.
@@ -812,12 +817,16 @@ export default function App() {
       // Sync each open project tab's layout into recentProjects.lastLayout so
       // quick-open restores the exact layout the user last had — even when
       // restoreLastSession is off.
-      s.flushTabLayoutsToRecent(s.tabs);
-
-      if (s.confirmQuit) {
+      const working = hasWork();
+      if (s.confirmQuit || working) event.preventDefault();
+      try { s.flushTabLayoutsToRecent(s.tabs); }
+      catch {
         event.preventDefault();
-        window.dispatchEvent(new Event("made:quit-requested"));
+        window.dispatchEvent(new Event("made:pause-quit"));
+        return;
       }
+      if (s.confirmQuit || working)
+        window.dispatchEvent(new Event(working ? "made:pause-quit" : "made:quit-requested"));
     }).then((fn) => { unlisten = fn; });
     return () => { unlisten?.(); };
   }, []);
@@ -1658,6 +1667,7 @@ export default function App() {
           getCurrentWindow().close(), and this is the only listener for the
           made:quit-requested event App's onCloseRequested raises. */}
       <QuitConfirmModal />
+      <WorkPanel />
       <PromptModal />
       <UnlockKeychainModal />
       <CliInstallModal />

@@ -3,6 +3,13 @@ import ComposerReply, { CopyMessage } from "./ComposerReply";
 import { mergeChatBatch } from "../lib/composer-reveal";
 import { compactionCounts } from "../lib/composer-usage";
 import ComposerActivity from "./ComposerActivity";
+import { useWorkPause } from "../hooks/useWorkPause";
+import { visibleWorkRow } from "../lib/work-pause";
+import { workCounts } from "../lib/work-handoff";
+import { showWork } from "../lib/work-registry";
+import ComposerTools from "./ComposerTools";
+import ComposerAgentManager, { type ManagerRequest } from "./ComposerAgentManager";
+import { isAiCli } from "../lib/cli-catalog";
 import { LiveStatus, TurnTime } from "./ComposerProgress";
 import { commandSummary, messageTime, progressLabel, screenAction, sentTime, turnProgress } from "../lib/composer-progress";
 import ComposerApproval from "./ComposerApproval";
@@ -13,6 +20,7 @@ import { hasOpenWork, responseRows } from "../lib/codex-completion";
 import { conversationBrief } from "../lib/prompt-run-transfer";
 import type { QueueWriter } from "../lib/queue-transport";
 import CodexQuestions from "./CodexQuestions";
+import CodexBlockingQuestion from "./CodexBlockingQuestion";
 import { emptyActivity, showActivity, updateActivity, type ActivityUpdate } from "../lib/composer-activity";
 import type { ComposerLinkTarget } from "../lib/composer-links";
 import { liveExchange, observeReply, queueTurn, reconcileTurns, visibleLiveRows, type LiveTurn, type Sent } from "../lib/composer-live";
@@ -33,10 +41,11 @@ import type { PrepareChange } from "./QueueFinalAnswer";
 import { visibleQueueChat } from "../lib/prompt-queue";
 import { beforeClear, conversationTurns, withChatNotices, type ChatNotice, type ChatImage, type ChatMessage as Message } from "../lib/composer-turns";
 import ComposerTurnRail from "./ComposerTurnRail";
-import { displayMessage, mergeMessages } from "../lib/composer-images";
+import { displayMessage, groupActivity, mergeMessages } from "../lib/composer-images";
+import { indexGallery, mediaScope, seedGallery, type Gallery, type IndexPage } from "../lib/composer-image-index";
 import { ChatImageProvider, ChatThumbnails } from "./ComposerChatImages";
 
-interface Batch { status?: "missing" | "empty" | "available"; cursor: string | null; reset: boolean; truncated?: boolean; backgroundRunning?: boolean; messages: Message[]; activity?: ActivityUpdate[] }
+interface Batch { gallery?: Gallery; status?: "missing" | "empty" | "available"; cursor: string | null; reset: boolean; truncated?: boolean; backgroundRunning?: boolean; messages: Message[]; activity?: ActivityUpdate[] }
 export type { Sent };
 
 interface SaveTarget { terminalId: string; disabledReason: string }
@@ -88,7 +97,7 @@ const Turn = memo(function Turn({ row, links, save }: { row: Message; links: Com
       </span>
     </div>;
   }
-  return <article data-ctx-surface="composer-chat" data-ctx-label={row.text} className={"mc-" + row.role + (row.phase === "final" ? " mc-final" : "")}>
+  return <article data-work-id={row.id} data-ctx-surface="composer-chat" data-ctx-label={row.text} className={"mc-" + row.role + (row.phase === "final" ? " mc-final" : "")}>
     {row.images?.length ? <ChatThumbnails images={row.images} caption={row.role === "image" ? row.text : undefined}/> : null}
     {row.role === "image" ? null : row.role === "assistant" ?
       <ComposerReply row={row} target={links}/> :
@@ -99,22 +108,20 @@ const Turn = memo(function Turn({ row, links, save }: { row: Message; links: Com
   </article>;
 });
 
-function groupCommands(rows: Message[]) {
-  const groups: Message[][] = [];
-  for (const row of rows) {
-    const last = groups[groups.length - 1];
-    if (row.role === "command" && last?.[0].role === "command") last.push(row);
-    else groups.push([row]);
-  }
-  return groups;
-}
-
 type ChatProps = ComposerTarget & {
   workingDir: string;
   serverId?: string;
   expectTranscript?: boolean;
   hasHistory?: boolean;
   commandOpen?: boolean;
+  workBlocked: boolean;
+  draftPending: boolean;
+  manager?: ManagerRequest;
+  toolsCommand?: string;
+  manage: (selected?: string) => void;
+  closeManager: () => void;
+  controlsEnabled: boolean;
+  onControls: (name: string, terminal?: boolean) => void;
   openHistory?: () => void;
   visible: boolean;
   screen: Screen;
@@ -127,6 +134,7 @@ type ChatProps = ComposerTarget & {
   setShowImages: (show: boolean) => void;
   setSent: (sent: null) => void;
   openTerminal: () => void;
+  resumeLiveQuestion: () => void;
   queue: QueueController;
   modelPending: boolean;
   observeModelWork: (working: boolean) => void;
@@ -137,8 +145,8 @@ type ChatProps = ComposerTarget & {
 
 export default function ComposerChat({ sessionId, terminalType, backend, workingDir, terminalId, serverId,
   screen, read, write, sent, sentImages, showImages, setShowImages, onImageCount,
-  setSent, visible, openTerminal, state, queue, prepareChange, modelPending, observeModelWork, expectTranscript = false,
-  hasHistory = false, openHistory, notifyChat, captureBrief, commandOpen }: ChatProps) {
+  setSent, visible, openTerminal, resumeLiveQuestion, state, queue, prepareChange, modelPending, observeModelWork, expectTranscript = false,
+  hasHistory = false, openHistory, notifyChat, captureBrief, commandOpen, workBlocked, draftPending, manager, manage, closeManager, onControls, controlsEnabled, toolsCommand }: ChatProps) {
   const expectHistory = expectTranscript || hasHistory;
   const saveStatus = useChatSaveStatus(terminalId);
   const save = useMemo(() => saveStatus === undefined ? undefined : { terminalId, disabledReason: saveStatus },
@@ -154,14 +162,29 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     setNotices(previous => [...previous.slice(-39), { at: rows.length, text }]);
   }, [rows.length]);
   const [olderImages, setOlderImages] = useState<Message[]>([]);
+  const [indexedImages, setIndexedImages] = useState<Message[]>([]);
   const target = useMemo(() => ({
     cli: terminalType, backend, sessionId, distro: getCachedDistro(),
     projectPath: backend === "wsl" ? toWslPath(workingDir) : workingDir,
   }), [terminalType, backend, sessionId, workingDir]);
+  const [indexRequest, setIndexRequest] = useState<{ target: typeof target }>();
+  useEffect(() => {
+    if (!visible || !state.ready || indexRequest?.target !== target || !sessionId || backend === "ssh") return;
+    let cancelled = false;
+    void indexGallery(mediaScope(target), cursor => invoke<IndexPage>("composer_chat_read", {
+      ...target, allImages: true, cursor,
+    }), () => cancelled, (history, complete) => {
+      if (cancelled) return;
+      setIndexedImages(history);
+      if (complete) setIndexRequest(undefined);
+    }).catch(() => { if (!cancelled) setIndexRequest(undefined); });
+    return () => { cancelled = true; };
+  }, [indexRequest, target, visible, state.ready, sessionId, backend]);
   const links = useMemo(() => ({
     workingDir: target.projectPath, backend, serverId, distro: target.distro,
   }), [target, backend, serverId]);
   const [busy, setBusy] = useState(false);
+  const [trackWork, setTrackWork] = useState(false);
   const [activity, setActivity] = useState(emptyActivity);
   const [backgroundRunning, setBackgroundRunning] = useState(false);
   const [settledAnswer, setSettledAnswer] = useState<Message>();
@@ -186,8 +209,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
   const codexCard = dialog.kind === "codex-queued" || dialog.kind === "codex-question" || dialog.kind === "codex-review"
     ? dialog : undefined;
   const signature = JSON.stringify(dialog);
-  const terminal = useRef(openTerminal);
-  terminal.current = openTerminal;
+  const form = dialog.kind === "codex-form" || dialog.kind === "codex-confirm" ? dialog : undefined;
 
   useLayoutEffect(() => {
     const old = previous.current;
@@ -203,6 +225,8 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     setSettledAnswer(undefined);
     setActivity(emptyActivity());
     setOlderImages([]);
+    setIndexedImages([]);
+    setIndexRequest(undefined);
     // A first verified id belongs to this very turn. Any other switch
     // invalidates optimistic state, even in a reused React component.
     if (!cleared && !old.target.sessionId && target.sessionId && old.terminalId === terminalId &&
@@ -221,7 +245,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
   useLayoutEffect(() => {
     if (!sent || lastSent.current === sent || (sent.sessionId && sent.sessionId !== sessionId)) return;
     lastSent.current = sent;
-    setActivity(old => old.ended ? emptyActivity() : old);
+    setActivity(old => old.ended && !old.agents.length ? { ...emptyActivity(), recent: old.recent } : old);
     lastFrame.current = screen;
     terminalUsed.current = false;
     const before = liveExchange(terminalType, screen.lines, sent.text) ?? liveExchange(terminalType, screen.lines);
@@ -265,12 +289,6 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     return () => { mounted.current = false; };
   }, [visible]);
   useEffect(() => {
-    if (!visible || commandOpen || state.permissionBusy || terminalType === "agy" || codexCard || dialog.kind === "none" || (screen.bottom && dialog.kind === "question")) return;
-    // Allow a partial TUI redraw to finish before handing off to Terminal.
-    const timer = setTimeout(() => terminal.current(), 450);
-    return () => clearTimeout(timer);
-  }, [visible, commandOpen, dialog.kind, !!codexCard, screen.bottom, terminalType, state.permissionBusy]);
-  useEffect(() => {
     if (!visible) return;
     const tick = () => setBusy(isTerminalActive(terminalId) ||
       (!!lastSent.current && Date.now() - lastSent.current.at < 3000));
@@ -298,7 +316,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
       setActivity(emptyActivity());
       return;
     }
-    if (!visible && !queueActive && !modelPending) return;
+    if (!visible && !queueActive && !trackWork && !modelPending) return;
     if (!sessionId || backend === "ssh") {
       if (!expectHistory) return;
       const timer = window.setTimeout(() => setStatus("missing"), backend === "ssh" ? 0 : 2500);
@@ -326,6 +344,10 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
           const live = !initial && !batch.reset && !catchingUp && visible && state.chat && !document.hidden && follow.current;
           catchingUp = document.hidden;
           cursor.current = batch.cursor;
+          if (batch.reset) {
+            setIndexedImages(batch.gallery ? seedGallery(mediaScope(target), batch.gallery) : []);
+            setIndexRequest(batch.truncated && !batch.gallery ? { target } : undefined);
+          }
           // A background job can start without producing a visible chat row.
           if (batch.backgroundRunning != null || initial || batch.reset) setBackgroundRunning(!!batch.backgroundRunning);
           // Completion can be the only update in this batch.
@@ -341,17 +363,11 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
             const tail = displayed.current[displayed.current.length - 1];
             const preview = tail?.role === "assistant" && tail === livePreview.current ? tail.text : undefined;
             setRows(old => mergeChatBatch(batch.reset ? [] : old, batch.messages, live, preview).slice(-400));
-            const images = batch.messages.filter(row => row.images?.length);
+            // Use the same image-only shape as gallery replay. Outer Codex
+            // exec calls aren't present in this index, only their image events.
+            const images = batch.messages.filter(row => row.images?.length).map(row => ({ ...row, text: "" }));
             if (batch.reset || images.length) {
               setOlderImages(old => mergeMessages(batch.reset ? [] : old, images));
-            }
-            if (batch.truncated) {
-              void invoke<Message[]>("composer_chat_read", { ...target, allImages: true }).then(history => {
-                if (!stale() && Array.isArray(history)) {
-                  const earlier = mergeMessages([], history);
-                  setOlderImages(old => mergeMessages(earlier, old));
-                }
-              }).catch(() => {});
             }
           }
         }
@@ -367,7 +383,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     };
     void poll();
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [visible, state.chat, sessionId, backend, target, attempt, expectHistory, observeQueue, queueActive, replayTurn, state.ready, modelPending]);
+  }, [visible, state.chat, sessionId, backend, target, attempt, expectHistory, observeQueue, queueActive, replayTurn, state.ready, trackWork, modelPending]);
 
   function retry() {
     generation.current++;
@@ -409,12 +425,13 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
   // The screen can look idle while a tool is running. Forward only live
   // transcript state here. The switch itself always re-reads the editor.
   useLayoutEffect(() => {
-    observeModelWork(agy ? backgroundRunning : activity.live && hasOpenWork(activity, false, false));
+    observeModelWork(backgroundRunning || (activity.live && (activity.jobs.length > 0 ||
+      (agy ? activity.agents.length > 0 : hasOpenWork(activity, false, false)))));
     return () => observeModelWork(false);
   }, [observeModelWork, agy, backgroundRunning, activity]);
   const rendered = useMemo(() => visibleQueueChat(
     agy ? agyDisplayRows(timeline, confirmed) : responseRows(timeline, openWork), queue.run?.id, queueAnchor,
-  ).map(row => displayMessage(row, sentImages)),
+  ).map(row => displayMessage(visibleWorkRow(row), sentImages)),
     [agy, timeline, confirmed, openWork, sentImages, queue.run?.id, queueAnchor]);
   useLayoutEffect(() => {
     displayed.current = rendered.filter(row => row !== queueAnchor);
@@ -423,11 +440,11 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     livePreview.current = preview && preview === timeline[timeline.length - 1] && tail?.text === preview.text
       ? tail : undefined;
   }, [rendered, liveTurns, queueAnchor, timeline]);
-  const groups = useMemo(() => groupCommands(rendered), [rendered]);
+  const groups = useMemo(() => groupActivity(rendered), [rendered]);
   const turns = useMemo(() => conversationTurns(rendered), [rendered]);
   const mediaRows = useMemo(() => [
-    ...olderImages, ...rendered, { role: "user" as const, text: "", images: sentImages },
-  ], [olderImages, rendered, sentImages]);
+    ...indexedImages, ...olderImages, ...rendered, { role: "user" as const, text: "", images: sentImages },
+  ], [indexedImages, olderImages, rendered, sentImages]);
   const started = rows.length > 0 || currentTurns.length > 0 || activity.agents.length > 0 || !!activity.steps?.length;
   const waiting = currentTurns.some(turn => !turn.reply);
   const recovering = (expectHistory || (!!sessionId && status === "error")) && !rendered.some(row => row.role === "user" || row.role === "assistant");
@@ -444,6 +461,23 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     : openWork || showActivity(activity, busy, working, waiting, final));
   const steps = terminalType === "agy" && showingWork && (liveSteps || running)
     ? checklist(activity.steps, liveSteps) : undefined;
+  const work = useWorkPause({
+    terminalId, terminalType, state, backend, serverId, sessionId, workingDir, visible, read, write, rows,
+    // A report opened from the source project does not own the worktree session.
+    queue: queue.away || queue.run?.workspace?.dropped ? { ...queue, run: null } : queue,
+    ready: status === "ready", blocked: workBlocked, draftPending,
+    checkTranscript: async () => {
+      const before = cursor.current;
+      if (!before || !sessionId || !state.isCurrent()) return false;
+      const batch = await invoke<Batch>("composer_chat_read", {...target, cursor:before}).catch(() => null);
+      return !!batch?.cursor && !batch.reset && !batch.messages.length && !batch.activity?.length &&
+        !batch.backgroundRunning && state.isCurrent() && cursor.current === before;
+    },
+    running: running || (visible && (working || dialog.kind !== "none")),
+    inventory: workCounts(activity.agents.length,activity.jobs.length,backgroundRunning),
+    workers: backgroundRunning || !!activity.agents.length || !!activity.jobs.length || queue.turnWorking,
+  });
+  useEffect(() => { setTrackWork(work.tracking); }, [work.tracking]);
   const action = running && codexCard && !working ? "Waiting for your answer"
     : running ? progressLabel(progress, activity.agents.length, currentTurn?.reply?.phase === "progress") : "";
   useLayoutEffect(() => {
@@ -465,20 +499,38 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
       const live = await read();
       if (!mounted.current || !state.isCurrent()) return;
       if (!live.bottom || JSON.stringify(inspectDialog(live.lines, terminalType)) !== signature) {
-        if (terminalType !== "agy") openTerminal();
         return;
       }
       const keys = index < 0 && dialog.allowsSkip ? "\x1b" : chooseKeys(dialog, index);
       if (!keys) return;
-      write(keys);
-      setAnswered(signature);
-    } catch { if (mounted.current && terminalType !== "agy") openTerminal(); }
+      if (await write(keys)) setAnswered(signature);
+    } catch { /* Leave the card in Chat for review. */ }
     finally { answering.current = false; }
   }
   useEffect(() => { setAnswered(""); }, [signature]);
 
+  // A dialog that needs the user's attention must never sit behind the manager.
+  useEffect(() => {
+    if ((manager || toolsCommand) && (dialog.kind !== "none" || !visible || !state.ready)) closeManager();
+  }, [manager, toolsCommand, dialog.kind, visible, state.ready, closeManager]);
+
+  function jumpToWork(anchor: string) {
+    const log = list.current;
+    if (!log) return;
+    const node = anchor === "session" ? Array.from(log.querySelectorAll<HTMLElement>(".mc-user")).pop()
+      : Array.from(log.querySelectorAll<HTMLElement>("[data-work-id]")).find(el => el.dataset.workId === anchor);
+    closeManager();
+    if (!node) return;
+    const group = node.closest("details");
+    if (group) group.open = true;
+    const detail = node.querySelector("details");
+    if (detail) detail.open = true;
+    follow.current = false;
+    log.scrollTop += node.getBoundingClientRect().top - log.getBoundingClientRect().top - 12;
+  }
+
   const dashboard = queue.run && <QueueDashboard key={queue.run.id} queue={queue} state={state} openTerminal={openTerminal}
-    links={links} prepare={prepareChange} steps={steps} action={action} agents={activity.agents.length}/>;
+    links={links} prepare={prepareChange} steps={steps} action={action} agents={activity.agents.length} manage={manage}/>;
   return <ChatImageProvider {...{ target, terminalId, showImages, setShowImages, onImageCount, visible }} rows={mediaRows}>
   <section className="mc-chat" data-ctx-surface="composer-chat" hidden={!state.chat}>
     <div className="mc-history">
@@ -489,7 +541,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
             if (row === queueAnchor) return dashboard;
             if (row.role === "command" && (group.length > 1 || row.action === "command")) {
               const summary = commandSummary(group, progress.pending, running);
-              return <details key={row.id ?? i} className="mc-commands">
+              return <details key={row.id ?? i} className="mc-commands" data-work-id={group.length === 1 ? row.id : undefined}>
                 <summary><LuSquareTerminal/><span>{summary.label}</span>
                   {summary.preview && <span className="mc-command-preview">{summary.preview}</span>}
                   <LuChevronDown/></summary>
@@ -525,10 +577,32 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
       <ComposerTurnRail log={list} follow={follow} turns={turns} visible={visible}/>
     </div>
     {steps && !queueActive && <ComposerSteps list={steps}/>}
-    {running && !queueActive && <ComposerActivity cli={terminalType} activity={activity} links={links}
-      sentAt={currentTurn?.request.at} preview={currentTurn?.reply?.text}/>}
-    {visible && state.ready && codexCard && <CodexQuestions key={sessionId ?? terminalId}
-      card={screen.bottom ? codexCard : {kind:"codex-review"}} hints={activity.questions}
+    {visible && !queueActive && !work.view.queue && work.view.phase !== "idle" && work.view.phase !== "running" &&
+      <div className="mc-work-state" role="status">
+        <strong>{work.view.phase === "paused" ? "Paused" : work.view.phase === "review" ? "Check work" :
+          work.view.phase === "resuming" ? "Resuming…" : "Pausing…"}</strong>
+        <span>{work.view.phase === "paused" ? "Handoff saved" : work.view.detail}</span>
+        {work.view.phase === "paused" && <button type="button" disabled={!work.view.canResume} onClick={work.resume}>Resume</button>}
+        {work.view.phase === "review" && <button type="button" onClick={work.dismiss}>{work.recheck ? "Check again" : "Dismiss"}</button>}
+        <button type="button" onClick={showWork}>All panes</button>
+      </div>}
+    {running && !queueActive && work.view.phase === "running" && <ComposerActivity cli={terminalType} activity={activity} links={links}
+      pause={work.pause} canPause={work.view.canPause} pauseHint={work.view.detail}
+      sentAt={currentTurn?.request.at} preview={currentTurn?.reply?.text} onManage={manage}/>}
+    {visible && state.ready && form && screen.bottom && <CodexBlockingQuestion key={sessionId ?? terminalId}
+      card={form} current={() => mounted.current && state.isCurrent() && !state.isPasting() && !state.permissionBusy}
+      {...{read,write,openTerminal,terminalId,backend,serverId}}/>}
+    {visible && state.ready && !commandOpen && !state.permissionBusy && terminalType !== "agy" &&
+      (dialog.kind === "terminal" || (!screen.bottom && (form || codexCard || dialog.kind === "question"))) &&
+      <section className="mc-ask mc-ask-pending" data-mc-popup aria-label="Review CLI prompt">
+        <LuMessageCircleQuestion size={15}/>
+        <span role="status">{!screen.bottom ? "The terminal is scrolled away from the live prompt."
+          : "The CLI is waiting for input. This dialog needs manual review."}</span>
+        {!screen.bottom && <button type="button" onClick={resumeLiveQuestion}>Return to live prompt</button>}
+        <button type="button" onClick={openTerminal}>Review in Terminal</button>
+      </section>}
+    {visible && state.ready && codexCard && screen.bottom && <CodexQuestions key={sessionId ?? terminalId}
+      card={codexCard} hints={activity.questions}
       current={() => mounted.current && state.isCurrent() && !state.isPasting() && !state.permissionBusy}
       {...{read,write,openTerminal,terminalId,backend,serverId}}/>}
     {visible && terminalType === "agy" && dialog.kind !== "none" && (!screen.bottom || dialog.kind !== "question") &&
@@ -547,5 +621,15 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
       {dialog.allowsSkip && <footer><button onClick={() => void answer(-1)}>Skip</button></footer>}
     </div>}
   </section>
+  {manager && visible && state.ready && dialog.kind === "none" && isAiCli(terminalType) &&
+    <ComposerAgentManager request={manager} cli={terminalType} rows={rendered} onClose={closeManager}
+      onJump={jumpToWork} sentAt={currentTurn?.request.at}
+      {...{ activity, running, action, steps, onControls, controlsEnabled }}/>}
+  {toolsCommand && visible && state.ready && dialog.kind === "none" && isAiCli(terminalType) &&
+    <ComposerTools key={JSON.stringify([terminalId, sessionId, backend, serverId, workingDir, target.distro])}
+      command={toolsCommand} cli={terminalType} backend={serverId ? "ssh" : backend} serverId={serverId}
+      terminalId={terminalId} projectPath={target.projectPath} mode={state.permission}
+      rows={rendered} enabled={controlsEnabled} onClose={closeManager}
+      onProvider={command => onControls(command, true)}/>}
   </ChatImageProvider>;
 }

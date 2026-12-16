@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { LuHand, LuShieldAlert, LuShieldCheck } from "react-icons/lu";
+import { LuHand, LuShieldAlert, LuShieldCheck, LuSlidersHorizontal } from "react-icons/lu";
 import { confirmAction } from "../lib/prompt-modal";
 import { getTerminalActions } from "../lib/terminal-actions";
 import type { PermissionMode } from "../lib/composer-permissions";
@@ -79,7 +79,7 @@ export async function choosePermission(target: PermissionTarget, mode: Permissio
       onError("Wait for the agent to finish and clear any terminal draft before changing permissions.");
     } else if (result === "review") {
       onError("Check the permissions in Terminal. Your conversation is still open.");
-      target.openTerminal();
+      if (target.terminalType !== "codex") target.openTerminal();
     } else if (result === "unavailable") {
       if (mode !== "check") await restartWithPermission(target, mode, anchor);
     } else if (result !== "cancelled") {
@@ -92,7 +92,7 @@ export async function choosePermission(target: PermissionTarget, mode: Permissio
   }
 }
 
-export default function ComposerPermissions(props: PermissionTarget) {
+export default function ComposerPermissions(props: PermissionTarget & { onTools: () => void }) {
   const { terminalType, state } = props;
   const box = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -150,6 +150,10 @@ export default function ComposerPermissions(props: PermissionTarget) {
           <span aria-hidden="true"/><Icon size={14}/>{choice.label}
         </button>
       )}
+      <button type="button" className="mc-access-link" role="menuitem" onClick={() => {
+        setOpen(false);
+        props.onTools();
+      }}><span/><LuSlidersHorizontal size={14}/>Tools &amp; access</button>
     </div>}
   </div>;
 }

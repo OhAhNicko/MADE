@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { LuArrowDown, LuArrowUp, LuCheck, LuChevronRight, LuFileDiff, LuPencil, LuRefreshCw, LuSearch, LuTerminal, LuX } from "react-icons/lu";
 import { type ChatCommand, commandOutput, menuKeys } from "../lib/composer-commands";
 import type { Screen } from "../hooks/useComposerScreen";
@@ -130,6 +130,36 @@ function LiveCommand({ command, cli, screen, read, write, current, onTerminal }:
   </section>;
 }
 
+export function CommandDialog({ panel, title, icon, kind, onClose, children }: {
+  panel: RefObject<HTMLDivElement | null>; title: string; icon: ReactNode; kind: string; onClose: () => void; children: ReactNode;
+}) {
+  useEffect(() => {
+    const input = panel.current?.querySelector("input");
+    const focus = input ?? panel.current?.querySelector("pre") ?? panel.current;
+    focus?.focus({ preventScroll: true });
+    input?.select();
+  }, []);
+  return <div className="mc-command-shade" data-ctx-surface="composer-chat" data-ctx-label={title}
+    onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
+    <div className="mc-command-panel" data-kind={kind} data-mc-popup ref={panel} tabIndex={-1}
+      role="dialog" aria-label={title} onKeyDown={event => {
+        event.stopPropagation();
+        if (event.key === "Escape") { event.preventDefault(); onClose(); }
+        if (event.key === "Tab") {
+          const nodes = Array.from(event.currentTarget.querySelectorAll<HTMLElement>("button:enabled,input,select,[tabindex='0']"));
+          const i = nodes.indexOf(document.activeElement as HTMLElement);
+          if (i < 0 || (event.shiftKey ? i === 0 : i === nodes.length - 1)) {
+            event.preventDefault();
+            nodes[event.shiftKey ? nodes.length - 1 : 0]?.focus();
+          }
+        }
+      }}>
+      <header>{icon}<strong>{title}</strong><button aria-label="Close" onClick={onClose}><LuX/></button></header>
+      {children}
+    </div>
+  </div>;
+}
+
 export default function ComposerCommandPanel(props: Props) {
   const { command, fields, commands, onClose, onSelect } = props;
   const panel = useRef<HTMLDivElement>(null);
@@ -140,29 +170,8 @@ export default function ComposerCommandPanel(props: Props) {
   const title = rename ? "Rename session" : command.action === "diff" ? "Working tree changes"
     : command.action === "help" ? "Commands" : command.action === "status" ? "Session details" : "/" + command.name;
   const Icon = rename ? LuPencil : command.action === "diff" ? LuFileDiff : LuTerminal;
-  useEffect(() => {
-    const input = panel.current?.querySelector("input");
-    const focus = input ?? panel.current?.querySelector("pre") ?? panel.current;
-    focus?.focus({ preventScroll: true });
-    input?.select();
-  }, []);
   useEffect(() => { panel.current?.querySelector('[aria-current=true]')?.scrollIntoView({ block: "nearest" }); }, [cursor]);
-  return <div className="mc-command-shade" data-ctx-surface="composer-chat" data-ctx-label={title}
-    onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
-    <div className="mc-command-panel" data-kind={command.action} ref={panel} tabIndex={-1}
-      role="dialog" aria-label={title} onKeyDown={event => {
-        event.stopPropagation();
-        if (event.key === "Escape") { event.preventDefault(); onClose(); }
-        if (event.key === "Tab") {
-          const nodes = Array.from(event.currentTarget.querySelectorAll<HTMLElement>("button:enabled,input,[tabindex='0']"));
-          const i = nodes.indexOf(document.activeElement as HTMLElement);
-          if (i < 0 || (event.shiftKey ? i === 0 : i === nodes.length - 1)) {
-            event.preventDefault();
-            nodes[event.shiftKey ? nodes.length - 1 : 0]?.focus();
-          }
-        }
-      }}>
-      <header><Icon/><strong>{title}</strong><button aria-label="Close" onClick={onClose}><LuX/></button></header>
+  return <CommandDialog panel={panel} title={title} icon={<Icon/>} kind={command.action} onClose={onClose}>
       {rename && <form onSubmit={event => { event.preventDefault(); if (text.trim()) onSelect("/rename " + text.trim(), true); }}>
         <input aria-label="Session name" value={text} placeholder="Session name" onChange={event => setText(event.target.value)}/>
         <footer><button type="button" onClick={onClose}>Cancel</button>
@@ -186,6 +195,5 @@ export default function ComposerCommandPanel(props: Props) {
         </button>)}{!filtered.length && <p>No matching commands.</p>}</nav>
       </>}
       {command.action === "live" && <LiveCommand {...props}/>}
-    </div>
-  </div>;
+    </CommandDialog>;
 }

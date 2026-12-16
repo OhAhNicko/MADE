@@ -5,6 +5,10 @@ import type { ActivityUpdate } from "../lib/composer-activity";
 import { queueWatch } from "../lib/queue-watch";
 import { isTerminalActive } from "../lib/terminal-activity";
 import { inspectDialog } from "../lib/composer-dialog";
+import { sessionBinding, validSessionId } from "../lib/session-ownership";
+import { paneSessionScope } from "../lib/session-dedup";
+import { recoveredQueues } from "../lib/work-recovery";
+import { liveBinding } from "../lib/session-probe";
 import { loginPrompt } from "../lib/cli-login";
 import { allowsPromptList } from "../lib/composer-permissions";
 import { sessionPermission } from "../lib/session-permissions";
@@ -42,11 +46,19 @@ export interface QueueTarget extends Pick<ComposerTarget, "terminalType" | "term
   onSubmit: (text: string) => void;
 }
 
+function pauseBinding(pane: QueueTarget, run: PromptQueue) {
+  if (!validSessionId(run.sessionId) || run.sessionId !== pane.sessionId || pane.serverId || pane.backend === "ssh") return;
+  return sessionBinding(paneSessionScope(pane.terminalType, pane.workingDir, pane.backend, pane.serverId),run.sessionId);
+}
+
 function previous(target: QueueTarget) {
   try {
-    return checkpoints(target.scope).find(({ pane, run, runningIn }) => !runningIn &&
-      (run.workspace?.isolated ? !run.workspace.dropped && sameProjectFolder(target.workingDir,run.workspace.path)
-        : run.sessionId && target.sessionId ? run.sessionId === target.sessionId : pane === target.terminalId))?.run ?? null;
+    const entries = checkpoints(target.scope).filter(({run,runningIn}) => !runningIn &&
+      (!run.workspace?.isolated || (!run.workspace.dropped && sameProjectFolder(target.workingDir,run.workspace.path))));
+    const paused = entries.find(({run}) => run.pausedSession && run.pausedSession === pauseBinding(target,run) &&
+      recoveredQueues.get(run.pausedSession) === run.id);
+    return paused?.run ?? entries.find(({pane,run}) =>
+      run.workspace?.isolated || (run.sessionId && target.sessionId ? run.sessionId === target.sessionId : pane === target.terminalId))?.run ?? null;
   } catch { return null; }
 }
 
@@ -67,6 +79,7 @@ export function usePromptQueue(target: QueueTarget) {
   const [run, setRun] = useState<PromptQueue | null>(() => previous(target));
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
+  const [workingTurn, setWorkingTurn] = useState<string>();
   const current = useRef(run);
   const watch = useRef(queueWatch());
   const latest = useRef(target);
@@ -79,6 +92,7 @@ export function usePromptQueue(target: QueueTarget) {
   const banner = useRef<string | undefined>(undefined);
   const alive = useRef(false);
   const active = activeQueue(run);
+  const automatic = useRef(true);
   const power = useQueueAwake(active && run.awake ? run.id : undefined);
 
   // The driver only reads committed React props. Every asynchronous boundary
@@ -88,6 +102,8 @@ export function usePromptQueue(target: QueueTarget) {
     alive.current = true;
     watch.current = queueWatch();
     localTurn.current = reconnect.current = undefined;
+    setWorkingTurn(undefined);
+    automatic.current = true;
     const saved = previous(latest.current);
     current.current = saved;
     setRun(saved);
@@ -133,6 +149,11 @@ export function usePromptQueue(target: QueueTarget) {
 
   useLayoutEffect(() => {
     const value = current.current;
+    if (sessionId && automatic.current && !activeQueue(value)) {
+      const matched = previous(latest.current);
+      if (matched?.pausedSession && matched.pausedSession === pauseBinding(latest.current,matched) &&
+          matched.id !== value?.id) { current.current = matched; setRun(matched); }
+    }
     if (!value) return;
     if (activeQueue(value) && (!binding.current() || !allowsPromptList(state.permission)
         || (value.sessionId && sessionId !== value.sessionId)
@@ -154,6 +175,9 @@ export function usePromptQueue(target: QueueTarget) {
     const sameProcess = (localTurn.current === receipt(value) || !!value.checkpoint ||
       (!!value.pauseRequested && !value.sent)) && binding.current();
     watch.current.observe(value, latest.current.terminalType, rows, reset, activity, backgroundRunning, Date.now(), sameProcess);
+    // The model picker also needs to know about a live turn without a
+    // spinner, including after an unexpected loss of queue ownership.
+    setWorkingTurn(watch.current.working(value) ? receipt(value) : undefined);
     if (!value.sent || !rows.length) return;
     // Providers sometimes record an error as a public final answer instead
     // of drawing a separate terminal banner. Only accept it after our echo.
@@ -229,7 +253,8 @@ export function usePromptQueue(target: QueueTarget) {
           }
         }
         notify(io, waitingAlert(true, now));
-        setNotice("Waiting for your response in the terminal");
+        setNotice(io.state.chat && dialog.kind.startsWith("codex-")
+          ? "Waiting for your response in Chat" : "Waiting for your response in the terminal");
         return;
       }
       waitingAlert(false, now);
@@ -250,7 +275,8 @@ export function usePromptQueue(target: QueueTarget) {
       if (value.pauseRequested && !value.sent) {
         // A public result or handoff was saved. Don't release ownership
         // while a tool is still running or the editor has not returned.
-        if (!working && idleQueueEditor(cli, frame)) commit(savedPause(value), true);
+        const settled = !working && !io.busy() && !io.state.isPasting() && idleQueueEditor(cli,frame);
+        if (watch.current.idleFor(value,settled,now) >= 3000) commit(savedPause(value,pauseBinding(io,value)), true);
         else setNotice(working ? "Waiting for the agent to stop…" : "Waiting for an empty terminal input. Check Terminal.");
         return;
       }
@@ -274,11 +300,16 @@ export function usePromptQueue(target: QueueTarget) {
           if (!valid() || current.current !== value) return;
           preference = { note, mode: defaults?.queuedMessages };
         }
-        if (note && io.sessionId && io.backend !== "ssh" && !io.busy() && !io.state.isPasting() && canSteer(cli, frame, preference?.mode)) {
+        if (note && io.sessionId && io.backend !== "ssh" && !io.busy() && !io.state.isPasting() && canSteer(cli, frame, preference?.mode, !!stopping)) {
           if (stopping) {
-            const same = () => valid() && !!current.current?.pauseRequested && !!current.current.sent &&
+            const binding = pauseBinding(io,value);
+            if (!binding || liveBinding(io.terminalId) !== binding) {
+              setNotice("Waiting for the CLI to verify the original conversation.");
+              return;
+            }
+            const same = () => valid() && liveBinding(io.terminalId) === binding && !!current.current?.pauseRequested && !!current.current.sent &&
               receipt(current.current) === receipt(value);
-            const result = await steer(cli, note, { current: same, read: io.read, write: io.write }, preference?.mode);
+            const result = await steer(cli, note, { current: same, read: io.read, write: io.write }, preference?.mode, true);
             if (!same()) return;
             pauseStatus = result === "sent" ? "Asked the agent to stop at a safe point. Waiting for confirmation…"
               : result === "review" ? "Check Terminal for an unsent pause request. Waiting for this turn to finish…"
@@ -427,7 +458,7 @@ export function usePromptQueue(target: QueueTarget) {
       if (result === "sent" || updated.received) {
         io.onSubmit(value.prompts[queueItem(value)] ?? "Prompt list · Final verification");
       } else if (updated.pauseRequested && (result === "busy" || result === "failed")) {
-        commit(savedPause(attachNotes(value, updated.notes)), true);
+        commit(requestPause(attachNotes(value, updated.notes),pauseBinding(io,value)), true);
       } else if (result === "busy" || deferred) {
         commit(attachNotes(value, updated.notes));
       } else if (result === "failed") {
@@ -461,6 +492,7 @@ export function usePromptQueue(target: QueueTarget) {
       setError("This list is already running in another pane.");
       return false;
     }
+    automatic.current = false;
     binding.current = state.isCurrent;
     return commit(next);
   }
@@ -480,6 +512,7 @@ export function usePromptQueue(target: QueueTarget) {
       if (candidate.sent) reconnect.current = receipt(candidate);
       if (!arm({ ...candidate, sessionId })) setError("Check the new pane and its Auto or Full access setting before resuming.");
     } else {
+      automatic.current = false;
       current.current = candidate;
       setRun(candidate);
       setError("");
@@ -492,6 +525,7 @@ export function usePromptQueue(target: QueueTarget) {
     preview: workspace.preview, requestChanges: workspace.requestChanges, away: workspace.away,
     projectDirectory: run?.workspace?.isolated ? run.workspace.root : target.workingDir,
     replayTurn: active && run.sent && reconnect.current === receipt(run) ? reconnect.current : undefined,
+    turnWorking: !!run?.sent && run.sessionId === sessionId && workingTurn === receipt(run) && binding.current(),
     addNote: (text: string, item?: number) => {
       const saved = current.current;
       if (!activeQueue(saved) || saved.id !== run?.id || !binding.current()
@@ -503,9 +537,11 @@ export function usePromptQueue(target: QueueTarget) {
     pause: () => {
       const saved = current.current;
       if (activeQueue(saved) && !saved.pauseRequested)
-        commit(startingCheckpoint.current === saved.id ? { ...saved, pauseRequested:true } : requestPause(saved), true);
+        commit(startingCheckpoint.current === saved.id ? { ...saved, pauseRequested:true } :
+          requestPause(saved,pauseBinding(latest.current,saved),watch.current.inventory(saved)), true);
     },
-    differentConversation: !!run && !workspace.away && requiresConversationChoice(run, sessionId),
+    differentConversation: !!run && !workspace.away && (requiresConversationChoice(run, sessionId) ||
+      (!!run.pausedSession && run.pausedSession !== pauseBinding(target,run))),
     resume: (confirmed = false) => {
       const saved = current.current;
       if (!saved || saved.ended || saved !== run || latest.current.sessionId !== sessionId || !state.isCurrent()) return false;
@@ -513,7 +549,21 @@ export function usePromptQueue(target: QueueTarget) {
         void workspace.open().catch(e => setError(String(e)));
         return false;
       }
-      if (requiresConversationChoice(saved, sessionId) && !confirmed) return false;
+      if ((requiresConversationChoice(saved, sessionId) ||
+          (saved.pausedSession && saved.pausedSession !== pauseBinding(latest.current,saved))) && !confirmed) return false;
+      if (saved.pausedSession && !confirmed) {
+        if (liveBinding(terminalId) !== saved.pausedSession) {
+          setNotice("Waiting for this CLI to confirm its conversation.");
+          return false;
+        }
+        try {
+          const stored = savedRuns().find(item => item.run.id === saved.id);
+          if (!stored || stored.runningIn || JSON.stringify(stored.run) !== JSON.stringify(saved)) {
+            setError("The saved prompt list changed. Reopen it before resuming.");
+            return false;
+          }
+        } catch { setError("Could not verify the saved prompt list."); return false; }
+      }
       const next = resumeQueue(saved, sessionId, Date.now(), confirmed);
       reconnect.current = next.sent && (localTurn.current !== receipt(next) || !binding.current())
         ? receipt(next) : undefined;
@@ -532,6 +582,7 @@ export function usePromptQueue(target: QueueTarget) {
           saved = entry.run;
         } catch { setError("Could not read the saved run."); return; }
       }
+      automatic.current = false;
       current.current = saved;
       setRun(saved);
       setError("");

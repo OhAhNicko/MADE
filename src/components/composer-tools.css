@@ -1,0 +1,51 @@
+.mc-surface .mc-permission-menu button.mc-access-link {
+  border-top: 1px solid #393939; margin-top: 4px; padding-top: 8px; border-radius: 0 0 7px 7px;
+}
+.mc-command-panel[data-kind=access] {
+  container-type: inline-size; width: min(100%, 724px); height: min(100%, 544px);
+}
+.mc-access-host, .mc-access-tabs { display: flex; flex: none; align-items: center; margin: 0 12px; }
+.mc-access-host { justify-content: space-between; gap: 8px; padding: 5px 0; color: #b7b7b7; font-size: .94em; }
+.mc-access-host span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.mc-access-tabs { gap: 2px; padding: 3px; border-radius: 9px; background: #101010; }
+.mc-access-tabs button { flex: 1; padding-inline: 3px; color: #b8b8b8; font-weight: 550; }
+.mc-access-tabs button[aria-pressed=true] { color: #fafafa; }
+.mc-access-warning { padding: 4px 14px 10px; font-size: .92em; color: #ffb5af; }
+.mc-access-grid, .mc-access-list, .mc-access-preview, .mc-access-empty {
+  border-top: 1px solid #303030; min-height: 0; flex: 1; overflow: auto; overflow-wrap: anywhere;
+}
+.mc-access-grid {
+  display: grid; grid-template-columns: minmax(160px, 33%) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+.mc-access-grid nav { padding-top: 8px; border-right: 1px solid #303030; }
+.mc-access-grid nav button { padding: 10px; gap: 9px; }
+.mc-access-grid nav span { flex: 1; }
+.mc-access-grid nav strong { display: block; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.mc-access-grid nav small { margin-top: 2px; font-size: .88em; }
+.mc-access-grid section { overflow-y: auto; padding: 16px 18px; color: #bcbcbc; }
+.mc-access-grid h3, .mc-access-preview h3 { font-weight: 600; font-size: 1.28em; color: #eee; margin: 5px 0 6px; }
+.mc-access-grid h4 { margin: 16px 0 6px; color: #eee; font-weight: 550; }
+.mc-access-meta { color: #aaa; font-size: .92em; }
+.mc-access-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0; }
+.mc-access-actions button { background: #2a2a2a; color: #eee; }
+.mc-access-row { display: flex; justify-content: space-between; gap: 10px; align-items: center; padding: 9px 3px; }
+.mc-access-row + .mc-access-row { border-top: 1px solid #2c2c2c; }
+.mc-access-row small { display: block; font-size: .93em; color: #aaa; }
+.mc-access-row button { max-width: 55%; text-transform: capitalize; }
+.mc-access-list { padding: 4px 14px; }
+.mc-access-preview { padding: 18px; }
+.mc-access-preview > svg { width: 22px; height: 22px; color: #addbc4; }
+.mc-access-preview p { padding: 6px 0; }
+.mc-access-path { color: #aaa; margin-block: 4px; }
+.mc-command-panel[data-kind=access] > footer { border-top: 1px solid #303030; }
+.mc-command-panel[data-kind=access] button.primary svg { color: inherit; }
+@container (max-width: 480px) {
+  .mc-access-grid { grid-template-columns: minmax(0, 1fr); grid-template-rows: 36% minmax(0, 1fr); }
+  .mc-access-grid nav { border-right: none; border-bottom: 1px solid #303030; }
+  .mc-access-grid section { padding: 10px 14px; }
+}
+@container (max-width: 280px) {
+  .mc-access-tabs { display: grid; grid-template-columns: 1fr 1fr; }
+  .mc-access-row { flex-wrap: wrap; gap: 4px; }
+}

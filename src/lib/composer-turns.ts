@@ -3,6 +3,7 @@
 export interface ChatImage {
   path?: string;
   source?: [number, number, number];
+  revision?: string;
   sourceSession?: string;
   localPath?: string;
   capture?: boolean;
@@ -15,6 +16,8 @@ export interface ChatMessage {
   /** One local reveal per live update. Never stored in the transcript. */
   reveal?: { from: number };
   images?: ChatImage[];
+  /** A Codex exec wrapper reports the viewed path and image bytes under separate IDs. */
+  codexView?: "nested" | "output";
   text: string;
   id?: string;
   output?: string;

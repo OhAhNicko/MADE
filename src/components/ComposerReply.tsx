@@ -20,7 +20,7 @@ function ReplyLink({ link, children, preview }: { link: ComposerLink; children: 
       event.stopPropagation();
       openComposerLink(link, event.ctrlKey || event.metaKey);
     }}>
-    {path ? <ReplyImage key={path} path={path}>{caption}</ReplyImage> : caption}
+    {path ? <ReplyImage key={path} path={path}>{children}</ReplyImage> : caption}
   </a>;
 }
 

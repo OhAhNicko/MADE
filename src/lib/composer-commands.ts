@@ -5,7 +5,7 @@ import { editorInput, emptyInput, type QueueWriter } from "./queue-transport.ts"
 import { inspectDialog } from "./composer-dialog.ts";
 import { loginPrompt } from "./cli-login.ts";
 
-export type CommandPanel = "rename" | "diff" | "help" | "status" | "live";
+export type CommandPanel = "rename" | "diff" | "help" | "status" | "live" | "agents" | "tools" | "references";
 export type ChatCommand = {
   name: string;
   argument: string;
@@ -20,11 +20,17 @@ export function chatCommand(cli: TerminalType, text: string, skills: SlashComman
   const name = match[1].toLowerCase();
   const argument = match[2]?.trim() ?? "";
   if (skills.some(skill => skill.name === name) || !SLASH_COMMANDS[cli]?.some(item => item.name === name)) return;
+  if ((!argument && ["agents", "tasks", "list-agents", "subagents", "ps", "workflows"].includes(name)) ||
+      (cli === "agy" && name === "swarm" && argument === "board")) return { name, argument, action: "agents" };
+  if (cli === "agy" && name === "swarm") return;
   if (["btw", "init", "insights", "pr-comments", "security-review", "antigravity-guide"].includes(name) ||
       (cli === "claude" && ["review", "doctor"].includes(name)) ||
       (cli === "agy" && name === "model" && /\S+\s+\S/.test(argument)) ||
       (argument && ["plan", "review"].includes(name))) return;
   if (!argument) {
+    if (["skills", "mention", "plugin", "plugins", "add-dir", "presets"].includes(name))
+      return { name, argument, action: "references" };
+    if (["mcp", "hooks", "apps", "sandbox"].includes(name)) return { name, argument, action: "tools" };
     if (name === "model" || name === "permissions" || name === "diff" || name === "rename" || name === "help")
       return { name, argument, action: name };
     if (["status", "usage", "context", "cost", "stats", "quota", "pwd"].includes(name)) return { name, argument, action: "status" };
@@ -70,7 +76,8 @@ interface Transport {
 export async function sendCommand(cli: TerminalType, text: string,
   { current, write, read, pause = ms => new Promise(resolve => setTimeout(resolve, ms)) }: Transport,
 ): Promise<CommandResult> {
-  const running = cli === "codex" && text.startsWith("/rename ");
+  const running = (cli === "codex" && (text.startsWith("/rename ") || ["/agents", "/subagents", "/ps"].includes(text))) ||
+    ((cli === "claude" || cli === "agy") && text === "/tasks") || (cli === "agy" && (text === "/agents" || text === "/swarm board"));
   const before = await read().catch(() => null);
   if (!current()) return { status: "cancelled" };
   if (!before || !available(cli, before, running) || !emptyInput(cli, editorInput(cli, before, running, running)))

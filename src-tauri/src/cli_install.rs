@@ -51,6 +51,7 @@ use tauri::ipc::Channel;
 
 pub(crate) mod agy_models;
 pub(crate) mod model_catalog;
+pub(crate) mod tools;
 
 /// Hard ceiling for one install step. A cold `npm install -g` on a slow remote
 /// box is minutes, not seconds; anything past this is wedged, not slow.

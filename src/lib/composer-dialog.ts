@@ -1,10 +1,12 @@
 import type { TerminalType } from "../types";
 import { agyApproval, type AgyApproval } from "./agy-approval.ts";
 import { codexCard, type CodexCard } from "./codex-questions.ts";
+import { blockingCard, type BlockingCard } from "./codex-blocking.ts";
 
 /** Never answer a question or approval from a transcript or scrollback. */
 type Dialog =
   | CodexCard
+  | BlockingCard
   | AgyApproval
   | { kind: "none" }
   | { kind: "terminal" }
@@ -19,7 +21,7 @@ const multiple = /(?:\[[ xX✓]?\]|☑|☐|multi[- ]?select|select (?:all|multip
 
 export function inspectDialog(lines: string[], cli?: TerminalType): Dialog {
   if (cli === "codex") {
-    const card = codexCard(lines);
+    const card = blockingCard(lines) ?? codexCard(lines);
     if (card) return card;
   }
   if (cli === "agy") {

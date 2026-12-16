@@ -289,23 +289,44 @@ pub(super) fn summaries(cli: &str, backend: &str, project: &str, distro: Option<
     }).collect()
 }
 
-/// Recovery only: the tail can consist entirely of a large image, metadata
-/// or tool calls. Keep the last public messages and their real file offsets.
-pub(super) fn older_turns(cli: &str, path: &Path, size: u64) -> io::Result<Vec<Value>> {
-    let mut rows = std::collections::VecDeque::new();
-    let mut batch = Vec::new();
-    scan(File::open(path)?, size, |event, offset, n| {
-        batch.clear();
-        super::parse_public(cli, event, &mut batch);
-        super::mark_images(&mut batch, offset, n);
-        for row in batch.drain(..) {
-            if matches!(row["role"].as_str(), Some("assistant" | "user")) {
-                if rows.len() == super::KEEP { rows.pop_front(); }
-                rows.push_back(row);
+/// Recovery only. Read backwards by block until we have the most recent
+/// public turns. Keep a split record for the next block and never parse a
+/// partial record at the end of the search range.
+pub(super) fn older_turns(cli: &str, path: &Path, before: u64) -> io::Result<Vec<Value>> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = File::open(path)?;
+    let mut end = before;
+    let mut fragment = Vec::new();
+    let mut rows = Vec::new();
+    while end > 0 && rows.is_empty() {
+        let start = end.saturating_sub(1024 * 1024);
+        file.seek(SeekFrom::Start(start))?;
+        let mut block = vec![0; (end - start) as usize];
+        file.read_exact(&mut block)?;
+        block.append(&mut fragment);
+        let cut = if start == 0 { 0 } else {
+            block.iter().position(|&b| b == b'\n').map_or(block.len(), |i| i + 1)
+        };
+        let mut offset = start + cut as u64;
+        for record in block[cut..].split_inclusive(|&b| b == b'\n') {
+            if record.last() == Some(&b'\n') && record.len() as u64 <= RECORD_LIMIT {
+                if let Ok(event) = serde_json::from_slice::<Value>(record) {
+                    let mut batch = Vec::new();
+                    super::parse_public(cli, &event, &mut batch);
+                    super::mark_images(&mut batch, offset, record.len());
+                    rows.extend(batch.into_iter().filter(|r| matches!(r["role"].as_str(), Some("assistant" | "user"))));
+                }
             }
+            offset += record.len() as u64;
         }
-    })?;
-    Ok(rows.into())
+        // At most one record spans the left edge. For an oversize one keep
+        // a partial prefix without a newline so it cannot become a row.
+        block.truncate(cut.min(RECORD_LIMIT as usize));
+        fragment = block;
+        end = start;
+    }
+    rows.drain(..rows.len().saturating_sub(super::KEEP / 2));
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -415,6 +436,23 @@ mod tests {
         fs::remove_file(path).unwrap();
         fs::remove_file(full).unwrap();
         for p in dir.ancestors().take_while(|p| p.starts_with(&root)) { fs::remove_dir(p).unwrap(); }
+    }
+
+    #[test]
+    fn recovery_finds_text_across_a_large_split_record() {
+        let root = scratch();
+        let path = root.join("session.jsonl");
+        let text = json!({"type":"event_msg","payload":{"type":"user_message","message":"visible"}});
+        let ignored = json!({"type":"response_item","payload":{"type":"reasoning","private":"x".repeat(1_100_000)}});
+        let body = format!("{text}\n{ignored}\n");
+        fs::write(&path, &body).unwrap();
+        for end in [text.to_string().len()+1, body.len()-7, body.len()] {
+            let rows = older_turns("codex", &path, end as u64).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["text"], "visible");
+        }
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 
     #[test]

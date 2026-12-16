@@ -1,5 +1,6 @@
 import { inReview, interruptedWork, queueProgress, type PromptQueue } from "./prompt-queue.ts";
 import { listError } from "./prompt-list.ts";
+import { validCounts } from "./work-handoff.ts";
 import { verifiedSuite } from "./queue-evidence.ts";
 import { validWorkspace, sameProjectFolder } from "./prompt-git.ts";
 
@@ -46,10 +47,14 @@ function validRef(ref: { id: string; version: number }) {
   return typeof ref?.id === "string" && !!ref.id && Number.isSafeInteger(ref.version) && ref.version > 0;
 }
 
-function valid({ run, pane }: Checkpoint) {
+export function validQueueCheckpoint({ run, pane }: Checkpoint) {
   return typeof pane === "string" && run && /^[a-f0-9-]{36}$/.test(run.id)
     && (run.sessionId === undefined || typeof run.sessionId === "string")
+    && (run.pausedSession === undefined || (typeof run.pausedSession === "string" && !!run.sessionId &&
+      run.pausedSession.endsWith(":" + run.sessionId) && !!run.paused && !run.sent && !run.ended &&
+      !run.checkpoint && run.workspace?.activeItem == null))
     && (run.sourceSessionId === undefined || typeof run.sourceSessionId === "string")
+    && (run.pauseCounts === undefined || validCounts(run.pauseCounts))
     && (run.pauseRequested === undefined || typeof run.pauseRequested === "boolean")
     && (run.pauseReceipt === undefined || (typeof run.pauseReceipt === "string" && /^MQ-[a-f0-9]{8}-\d+-\d+$/.test(run.pauseReceipt)))
     && (run.handoff === undefined || (typeof run.handoff === "string" && run.handoff.length <= 4000 && !listError(run.handoff)))
@@ -110,7 +115,7 @@ export function checkpoints(scope: string, storage: Storage = localStorage) {
     if (!key || (!key.startsWith(prefix(scope)) && key !== linked)) continue;
     try {
       const row = JSON.parse(storage.getItem(key) ?? "null") as Checkpoint;
-      if (!row || !valid(row)) continue;
+      if (!row || !validQueueCheckpoint(row)) continue;
       const ws = row.run.workspace;
       const home = ws?.isolated ? withPath(scope,ws.root) : scope;
       if (key !== prefix(home) + row.run.id ||

@@ -3,11 +3,12 @@
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 mod activity;
+mod image_index;
 mod history;
 pub(crate) use history::{claude_project_dir, session_root};
 
@@ -138,9 +139,9 @@ fn call(out: &mut Vec<Value>, id: &Value, name: &Value, args: &Value) {
     out.push(entry);
 }
 
-fn result(out: &mut Vec<Value>, id: &Value, body: &Value, failed: bool) {
+fn result(out: &mut Vec<Value>, id: &Value, body: &Value, failed: bool, bytes: bool) {
     let Some(id) = id.as_str() else { return };
-    let images = part_images(body);
+    let images = part_images(body, bytes);
     if !images.is_empty() {
         image_activity(out, &Value::String(id.to_owned()), false, images);
         return;
@@ -175,7 +176,7 @@ fn local_image(value: &Value) -> Option<Value> {
     .then(|| json!({"path":path}))
 }
 
-fn embedded(data: &str, media: Option<&str>) -> Option<Value> {
+fn embedded(data: &str, media: Option<&str>, bytes: bool) -> Option<Value> {
     let (mime, payload) = if let Some(uri) = data.strip_prefix("data:") {
         uri.split_once(";base64,")?
     } else {
@@ -203,26 +204,34 @@ fn embedded(data: &str, media: Option<&str>) -> Option<Value> {
     {
         return None;
     }
+    if !bytes {
+        // Keep the slot without allocating another copy of a multi-MB data URI.
+        // A content fingerprint prevents a rewritten slot reusing an old thumbnail.
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        data.hash(&mut hash);
+        return Some(json!({"dataUri":null, "revision":format!("{:x}", hash.finish())}));
+    }
     Some(json!({"dataUri":format!("data:{mime};base64,{payload}")}))
 }
 
-fn part_image(part: &Value) -> Option<Value> {
+fn part_image(part: &Value, bytes: bool) -> Option<Value> {
     if part["thought"] == true {
         return None;
     }
     if let Some(inline) = part.get("inlineData") {
-        return embedded(inline["data"].as_str()?, Some(inline["mimeType"].as_str()?));
+        return embedded(inline["data"].as_str()?, Some(inline["mimeType"].as_str()?), bytes);
     }
     match part["type"].as_str()? {
         "local_image" => local_image(&part["path"]),
         "image" if part["source"]["type"] == "base64" => {
             let src = &part["source"];
-            embedded(src["data"].as_str()?, Some(src["media_type"].as_str()?))
+            embedded(src["data"].as_str()?, Some(src["media_type"].as_str()?), bytes)
         }
         "image" | "input_image" | "output_image" => {
             let uri = part["image_url"].as_str()?;
             if uri.starts_with("data:") {
-                embedded(uri, None)
+                embedded(uri, None, bytes)
             } else {
                 local_image(&part["image_url"])
             }
@@ -231,10 +240,10 @@ fn part_image(part: &Value) -> Option<Value> {
     }
 }
 
-fn part_images(body: &Value) -> Vec<Value> {
+fn part_images(body: &Value, bytes: bool) -> Vec<Value> {
     match body.as_array() {
-        Some(parts) => parts.iter().filter_map(part_image).collect(),
-        None => part_image(body).into_iter().collect(),
+        Some(parts) => parts.iter().filter_map(|part| part_image(part, bytes)).collect(),
+        None => part_image(body, bytes).into_iter().collect(),
     }
 }
 
@@ -250,7 +259,7 @@ fn image_activity(out: &mut Vec<Value>, id: &Value, generated: bool, images: Vec
     out.push(json!({"role":"image", "id":id.as_str(), "text":label, "images":images}));
 }
 
-fn generation(out: &mut Vec<Value>, p: &Value) {
+fn generation(out: &mut Vec<Value>, p: &Value, bytes: bool) {
     if matches!(
         p["status"].as_str(),
         Some("failed" | "cancelled" | "canceled" | "in_progress")
@@ -262,7 +271,7 @@ fn generation(out: &mut Vec<Value>, p: &Value) {
         .get("saved_path")
         .or_else(|| p.get("savedPath"))
         .and_then(local_image);
-    let inline = p["result"].as_str().and_then(|s| embedded(s, None));
+    let inline = p["result"].as_str().and_then(|s| embedded(s, None, bytes));
     if let Some(mut image) = inline.or_else(|| path.clone()) {
         if let Some(p) = path {
             image["path"] = p["path"].clone();
@@ -326,12 +335,16 @@ fn codex_user(out: &mut Vec<Value>, body: &Value, images: Vec<Value>) {
     user_message(out, body, images);
 }
 
-fn codex(out: &mut Vec<Value>, row: &Value) {
+#[cfg(test)]
+fn codex(out: &mut Vec<Value>, row: &Value) { codex_record(out, row, true); }
+
+fn codex_record(out: &mut Vec<Value>, row: &Value, bytes: bool) {
     // The internal summary can look exactly like a normal assistant reply.
     if row["metadata"]["compaction_output"] == true {
         return;
     }
     let p = &row["payload"];
+    let start = out.len();
     match (row["type"].as_str(), p["type"].as_str()) {
         (Some("compacted"), _) if p.is_object() => { context_compacted(out); }
         (Some("event_msg"), Some("context_compacted")) => { context_compacted(out); }
@@ -341,7 +354,7 @@ fn codex(out: &mut Vec<Value>, row: &Value) {
                 .into_iter()
                 .flatten()
                 .filter_map(|v| v.as_str().filter(|s| s.starts_with("data:")))
-                .filter_map(|s| embedded(s, None))
+                .filter_map(|s| embedded(s, None, bytes))
                 .collect();
             images.extend(
                 p["local_images"]
@@ -361,7 +374,7 @@ fn codex(out: &mut Vec<Value>, row: &Value) {
             match item["type"].as_str() {
                 Some("ContextCompaction") => { context_compacted(out); }
                 Some("UserMessage") => {
-                    codex_user(out, &item["content"], part_images(&item["content"]))
+                    codex_user(out, &item["content"], part_images(&item["content"], bytes))
                 }
                 Some("ImageView") => image_activity(
                     out,
@@ -369,9 +382,9 @@ fn codex(out: &mut Vec<Value>, row: &Value) {
                     false,
                     local_image(&item["path"]).into_iter().collect(),
                 ),
-                Some("ImageGeneration") => generation(out, item),
+                Some("ImageGeneration") => generation(out, item, bytes),
                 Some("Extension") if item["kind"] == "image_gen.generation" => {
-                    generation(out, item)
+                    generation(out, item, bytes)
                 }
                 _ => {}
             }
@@ -383,7 +396,7 @@ fn codex(out: &mut Vec<Value>, row: &Value) {
             local_image(&p["path"]).into_iter().collect(),
         ),
         (Some("event_msg"), Some("image_generation_end"))
-        | (Some("response_item"), Some("image_generation_call")) => generation(out, p),
+        | (Some("response_item"), Some("image_generation_call")) => generation(out, p, bytes),
         (Some("response_item"), Some("message"))
             if p["role"] == "assistant" && p["phase"] != "analysis" =>
         {
@@ -396,7 +409,7 @@ fn codex(out: &mut Vec<Value>, row: &Value) {
                 _ => None,
             };
             assistant_message(out, &p["content"], phase);
-            image_activity(out, &p["id"], true, part_images(&p["content"]));
+            image_activity(out, &p["id"], true, part_images(&p["content"], bytes));
         }
         (Some("response_item"), Some("function_call" | "custom_tool_call")) => {
             if matches!(p["name"].as_str(), Some("request_user_input_async" | "message_user.request_user_input_async")) {
@@ -413,13 +426,27 @@ fn codex(out: &mut Vec<Value>, row: &Value) {
             );
         }
         (Some("response_item"), Some("function_call_output" | "custom_tool_call_output")) => {
-            result(out, &p["call_id"], &p["output"], p["is_error"] == true || p["status"] == "failed");
+            result(out, &p["call_id"], &p["output"], p["is_error"] == true || p["status"] == "failed", bytes);
         }
         _ => {}
     }
+
+    // Codex code mode gives the inner view_image its own exec-UUID.
+    // The outer tool returns the bytes using a different call ID. Keep
+    // this distinction even in the gallery, where text is stripped.
+    if let Some(view) = out.get_mut(start).filter(|v| v["role"] == "image" && v["text"] == "Viewed image") {
+        if p["type"] == "custom_tool_call_output" {
+            view["codexView"] = json!("output");
+        } else if view["id"].as_str().and_then(|id| id.strip_prefix("exec-")).is_some_and(valid_id) {
+            view["codexView"] = json!("nested");
+        }
+    }
 }
 
-fn claude(out: &mut Vec<Value>, row: &Value) {
+#[cfg(test)]
+fn claude(out: &mut Vec<Value>, row: &Value) { claude_record(out, row, true); }
+
+fn claude_record(out: &mut Vec<Value>, row: &Value, bytes: bool) {
     if row["isMeta"] == true || row["isSidechain"] == true || row["isCompactSummary"] == true {
         return;
     }
@@ -460,7 +487,7 @@ fn claude(out: &mut Vec<Value>, row: &Value) {
         _ => None,
     };
     if role == "user" {
-        user_message(out, body, part_images(body));
+        user_message(out, body, part_images(body, bytes));
     }
     if let Some(parts) = body.as_array() {
         for p in parts {
@@ -469,10 +496,10 @@ fn claude(out: &mut Vec<Value>, row: &Value) {
                     assistant_message(out, &p["text"], phase)
                 }
                 Some("image") if role == "assistant" => {
-                    image_activity(out, &Value::Null, true, part_images(p))
+                    image_activity(out, &Value::Null, true, part_images(p, bytes))
                 }
                 Some("tool_use") => call(out, &p["id"], &p["name"], &p["input"]),
-                Some("tool_result") => result(out, &p["tool_use_id"], &p["content"], p["is_error"] == true),
+                Some("tool_result") => result(out, &p["tool_use_id"], &p["content"], p["is_error"] == true, bytes),
                 _ => {}
             }
         }
@@ -576,14 +603,18 @@ fn parse_record(cli: &str, bytes: &[u8], out: &mut Vec<Value>) {
     let Ok(row) = serde_json::from_slice::<Value>(bytes) else {
         return;
     };
-    parse_public(cli, &row, out);
+    parse_with_images(cli, &row, out, true);
 }
 
 fn parse_public(cli: &str, row: &Value, out: &mut Vec<Value>) {
+    parse_with_images(cli, row, out, false);
+}
+
+fn parse_with_images(cli: &str, row: &Value, out: &mut Vec<Value>, bytes: bool) {
     let start = out.len();
     match cli {
-        "codex" => codex(out, row),
-        "claude" => claude(out, row),
+        "codex" => codex_record(out, row, bytes),
+        "claude" => claude_record(out, row, bytes),
         "agy" => agy(out, row),
         _ => {}
     }
@@ -656,12 +687,12 @@ fn agy_input(row: &Value) -> Option<u64> {
     row["input_tokens"].as_u64()?.checked_add(row["cache_read_tokens"].as_u64()?)
 }
 
-fn agy_job(row: &Value) -> Option<(u64, bool)> {
+fn agy_job(row: &Value) -> Option<(u64, &str, &'static str)> {
     use std::hash::{Hash, Hasher};
-    let (id, started) = match (row["type"].as_str()?, row["source"].as_str()?, row["status"].as_str()?) {
+    let (id, state) = match (row["type"].as_str()?, row["source"].as_str()?, row["status"].as_str()?) {
         ("GENERIC", "MODEL", "RUNNING") => {
             let line = row["content"].as_str()?.lines().nth(1)?;
-            (line.strip_prefix("Tool is running as a background task with task id: ")?, true)
+            (line.strip_prefix("Tool is running as a background task with task id: ")?, "running")
         }
         ("SYSTEM_MESSAGE", "SYSTEM", "DONE") => {
             // Only the envelope identifies the sender. A command's stdout
@@ -674,7 +705,7 @@ fn agy_job(row: &Value) -> Option<(u64, bool)> {
             if !matches!(status, "finished with result:" | "was canceled with result:") {
                 return None;
             }
-            (sender, false)
+            (sender, if status.starts_with("was canceled") { "cancelled" } else { "finished" })
         }
         _ => return None,
     };
@@ -685,7 +716,7 @@ fn agy_job(row: &Value) -> Option<(u64, bool)> {
     }
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     id.hash(&mut hash);
-    Some((hash.finish(), started))
+    Some((hash.finish(), slug, state))
 }
 
 impl Poll {
@@ -710,8 +741,12 @@ impl Poll {
         }
 
         if cli == "agy" {
-            if let Some((id, started)) = agy_job(row) {
-                if started { self.jobs.insert(id); } else { self.jobs.remove(&id); }
+            if let Some((id, slug, state)) = agy_job(row) {
+                let changed = if state == "running" { self.jobs.insert(id) } else { self.jobs.remove(&id) };
+                if changed {
+                    self.activity.push(json!({"kind":"job","id":format!("{id:x}"),
+                        "name":slug,"state":state,"at":activity::timestamp(row)}));
+                }
             }
         }
         let start = out.len();
@@ -762,42 +797,16 @@ fn lines(
     consumed
 }
 
-// When history is truncated, include images older than the rolling chat window.
-// Keep only media rows and read one record at a time.
+#[cfg(test)]
 fn gallery(cli: &str, path: &Path) -> Result<Value, String> {
-    let file = File::open(path).map_err(|e| e.to_string())?;
+    let mut cursor = String::new();
     let mut rows = vec![];
-    let mut reader = std::io::BufReader::new(file);
-    let mut offset = 0;
-    let mut line = Vec::new();
     loop {
-        line.clear();
-        let n = reader
-            .by_ref()
-            .take(RECORD_LIMIT)
-            .read_until(b'\n', &mut line)
-            .map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        if line.last() != Some(&b'\n') {
-            offset += n as u64 + reader.skip_until(b'\n').map_err(|e| e.to_string())? as u64;
-            continue;
-        }
-        let mut chunk = vec![];
-        lines(cli, &line, offset, false, &mut chunk, None);
-        rows.extend(chunk.into_iter().filter(|row| row["images"].is_array()));
-        offset += n as u64;
+        let page = image_index::page(cli, path, &cursor).map_err(|e| e.to_string())?;
+        rows.extend_from_slice(page["rows"].as_array().unwrap());
+        if page["complete"] == true { return Ok(Value::Array(rows)); }
+        cursor = page["cursor"].as_str().unwrap().to_string();
     }
-    // Older image metadata is for the filmstrip alone. Never ship
-    // old prompts or tool outputs as part of the gallery index.
-    for row in &mut rows {
-        row["text"] = Value::String(String::new());
-        if let Some(fields) = row.as_object_mut() {
-            fields.remove("output");
-        }
-    }
-    Ok(Value::Array(rows))
 }
 
 fn read_chat(cli: &str, path: &Path, previous: &str) -> Result<Value, String> {
@@ -848,7 +857,7 @@ fn read_chat(cli: &str, path: &Path, previous: &str) -> Result<Value, String> {
         file.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
     }
     let mut bytes = Vec::new();
-    file.take(size - start)
+    (&mut file).take(size - start)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     let committed = start + lines(cli, &bytes, start, partial, &mut rows, Some(&mut poll));
@@ -856,14 +865,30 @@ fn read_chat(cli: &str, path: &Path, previous: &str) -> Result<Value, String> {
     let jobs = poll.jobs.iter().map(|id| format!("{id:x}")).collect::<Vec<_>>().join(",");
     let cursor = format!("{committed}:{}:{boundary}:{jobs}{suffix}", poll.latest);
     let truncated = rows.len() > KEEP || (reset && size > TAIL);
-    if rows.len() > KEEP {
-        rows.drain(..rows.len() - KEEP);
-    }
-    if reset && truncated && !rows.iter().any(|r| matches!(r["role"].as_str(), Some("assistant" | "user"))) {
-        let mut previous = history::older_turns(cli, path, size).map_err(|e| e.to_string())?;
-        rows.truncate(KEEP.saturating_sub(previous.len()));
+    let is_turn = |r: &Value| matches!(r["role"].as_str(), Some("assistant" | "user"));
+    let cut = rows.len().saturating_sub(KEEP);
+    // When the whole file fit in this read, use the references already
+    // parsed above. Never scan it again merely because text rows were capped.
+    let gallery = if reset && start == 0 && cut > 0 {
+        image_index::checkpoint(&mut file, &meta, path, committed).ok().map(|cursor| {
+            let entries: Vec<_> = rows.iter().filter_map(image_index::media_row).collect();
+            json!({"cursor":cursor,"rows":entries})
+        })
+    } else { None };
+    if reset && truncated && !rows[cut..].iter().any(is_turn) {
+        // Preserve the most recent text we already parsed, even if a single
+        // burst of tools evicted it. Never throw away the newest media rows.
+        let mut previous: Vec<_> = rows.drain(..cut).filter(is_turn).rev().take(KEEP / 2).collect();
+        previous.reverse();
+        if previous.is_empty() && start > 0 {
+            previous = history::older_turns(cli, path, start).map_err(|e| e.to_string())?;
+        }
+        let excess = (previous.len() + rows.len()).saturating_sub(KEEP);
+        rows.drain(..excess);
         previous.extend(rows);
         rows = previous;
+    } else {
+        rows.drain(..cut);
     }
     let status = if reset && rows.iter().all(|row| row["role"] == "complete" || row["role"] == "continuation") {
         "empty"
@@ -871,7 +896,7 @@ fn read_chat(cli: &str, path: &Path, previous: &str) -> Result<Value, String> {
         "available"
     };
     Ok(json!({"cursor":cursor,"status":status,
-        "reset":reset,"truncated":truncated,"messages":rows,"activity":poll.activity,
+        "reset":reset,"truncated":truncated,"gallery":gallery,"messages":rows,"activity":poll.activity,
         "backgroundRunning":!poll.jobs.is_empty()}))
 }
 
@@ -919,7 +944,7 @@ pub async fn composer_chat_read(
             return read_image(&cli, &path, reference);
         }
         if all_images == Some(true) {
-            return gallery(&cli, &path);
+            return image_index::page(&cli, &path, cursor.as_deref().unwrap_or("")).map_err(|e| e.to_string());
         }
         read_chat(&cli, &path, cursor.as_deref().unwrap_or(""))
     })
@@ -1417,14 +1442,19 @@ secret = "private"
         };
         let started = append(vec![start("render-frame"), start("test-suite")]);
         assert_eq!(started["backgroundRunning"], true);
+        assert_eq!(started["activity"][0]["name"], "render-frame");
+        assert_eq!(started["activity"][1]["state"], "running");
         let update = append(vec![answer("First report")]);
         assert_eq!(update["messages"][0]["phase"], "progress");
         let later = append(vec![notice("render-frame", "finished with result:"),
             notice("test-suite", "still running"), answer("Second report")]);
         assert_eq!(later["backgroundRunning"], true);
+        assert_eq!(later["activity"][0]["id"], started["activity"][0]["id"]);
+        assert_eq!(later["activity"][0]["state"], "finished");
         assert_eq!(later["messages"][2]["phase"], "progress");
         let done = append(vec![notice("test-suite", "was canceled with result:"), answer("Actual answer")]);
         assert_eq!(done["backgroundRunning"], false);
+        assert_eq!(done["activity"][0]["state"], "cancelled");
         assert_eq!(done["messages"][0], json!({"role":"continuation","text":""}));
         assert_eq!(done["messages"][1]["phase"], "candidate");
         drop(file);
@@ -1526,6 +1556,31 @@ secret = "private"
             gallery("codex", &path).unwrap().as_array().unwrap().len(),
             4
         );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn codex_nested_view_and_outer_output_keep_their_origin_across_polls() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("made-view-{}.jsonl", uuid::Uuid::new_v4()));
+        let mut file = File::create(&path).unwrap();
+        let view = json!({"type":"event_msg","payload":{"type":"item_completed","item":{
+            "type":"ImageView","id":"exec-12345678-9abc-4def-8123-456789abcdef","path":"/tmp/test.png"}}});
+        let output = json!({"type":"response_item","payload":{"type":"custom_tool_call_output",
+            "call_id":"call_outer","output":[{"type":"input_image","image_url":"data:image/png;base64,QUJD"}]}});
+        writeln!(file, "{view}").unwrap();
+        let first = read_chat("codex", &path, "").unwrap();
+        assert_eq!(first["messages"][0]["codexView"], "nested");
+        writeln!(file, "{output}").unwrap();
+        let last = read_chat("codex", &path, first["cursor"].as_str().unwrap()).unwrap();
+        assert_eq!(last["messages"][0]["codexView"], "output");
+        let source = serde_json::from_value(last["messages"][0]["images"][0]["source"].clone()).unwrap();
+        assert_eq!(read_image("codex", &path, source).unwrap(), "data:image/png;base64,QUJD");
+        let gallery = gallery("codex", &path).unwrap();
+        assert_eq!(gallery[0]["codexView"], "nested");
+        assert_eq!(gallery[1]["codexView"], "output");
+        assert!(!gallery.to_string().contains("base64"));
+        drop(file);
         std::fs::remove_file(path).unwrap();
     }
 

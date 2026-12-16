@@ -122,6 +122,7 @@ export function watchSessionTitle(
   report?: (sample: AgyReading) => void,
   resumeId?: string,
   onPending?: (prefix: string, switching: boolean) => void,
+  onCurrentTitle?: (id: string) => void,
 ) {
   let bound = resumeId;
   let first = resumeId?.toLowerCase();
@@ -182,6 +183,7 @@ export function watchSessionTitle(
       if (stopped) return;
       const prefix = read(bytes);
       if (prefix && bound && bound.toLowerCase().startsWith(prefix)) {
+        onCurrentTitle?.(bound);
         reading = undefined;
         if (current) {
           // A pending switch was reverted. Restore the verified binding

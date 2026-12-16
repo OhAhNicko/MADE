@@ -161,3 +161,37 @@ test("image replies fail closed on stale questions, file errors and altered or c
   }
   assert.throws(() => answerWithImages("x".repeat(4096),paths));
 });
+
+test("a partial Codex window can select real presets without assuming the Other input is visible",async()=>{
+  const clipped=frame(...header,"", "  Choose a layout","", "  › 2. Compact", "       in split panes", "",
+    "  enter submit   ⌃] skip", "  option 2/3   ⇧→ main prompt");
+  const card=parse(clipped);
+  assert.deepEqual(card.window,{first:2,total:3,hasOther:false});
+  assert.deepEqual(card.options,["Compact in split panes"]);
+  const a=io(clipped);
+  assert.ok(!await sendQuestionAction(card,{text:"My own answer"},a));
+  assert.ok(!await sendQuestionAction(card,{index:0},{...a,attach:assert.fail}));
+  assert.ok(await sendQuestionAction(card,{index:0},a));
+  assert.deepEqual(a.keys,["2"]);
+  const b=io(clipped);
+  assert.ok(await sendQuestionAction(card,"down",b));
+  assert.deepEqual(b.keys,["\x1b[B"]);
+  const other=frame(...header,"", "  Choose a layout","", "  › 3. Other", "",
+    "  enter submit   ⌃] skip", "  option 3/3   ⇧→ main prompt");
+  assert.ok(parse(other).window.hasOther);
+  const c=io(other,frame(...other.lines.map(s=>s.replace("Other","Custom"))));
+  assert.ok(await sendQuestionAction(parse(other),{text:"Custom"},c));
+  assert.deepEqual(c.keys,["\x1b[200~Custom\x1b[201~","\r"]);
+});
+
+test("a history search and a clipped queued question never accept editor input",async()=>{
+  for(const f of [frame(...header,"","  A very long question that fills the terminal"),
+    frame(...first(2,"old").lines.flatMap(s=>s.includes("3. old")?[s,"       reverse-i-search: o  enter accept · esc"]: [s]))]){
+    assert.equal(parse(f).kind,"codex-review");
+    assert.equal(idleQueueEditor("codex",f),false);
+    const a=io(f);
+    assert.equal(await sendQuestionAction(parse(f),"accept",a),false);
+    assert.deepEqual(a.keys,[]);
+  }
+  assert.equal(codexCard([...header,"A past question","─────","› Ask Codex to do anything","─────"]),undefined);
+});

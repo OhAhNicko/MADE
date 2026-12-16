@@ -1,9 +1,11 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { LuChevronDown } from "react-icons/lu";
+import { showWork } from "../lib/work-registry";
+import { LuChevronDown, LuChevronRight, LuUsersRound, LuPause, LuPanelsTopLeft } from "react-icons/lu";
 import { elapsedLabel, type PaneActivity } from "../lib/composer-activity";
 import { AI_CLI_LABEL, isAiCli } from "../lib/cli-catalog";
 import type { TerminalType } from "../types";
 import type { ComposerLinkTarget } from "../lib/composer-links";
+import { workerKey } from "../lib/composer-agents";
 import { LinkedText } from "./ComposerReply";
 
 interface Props {
@@ -12,9 +14,13 @@ interface Props {
   sentAt?: number;
   preview?: string;
   links: ComposerLinkTarget;
+  onManage: (key?: string) => void;
+  pause: () => void;
+  canPause: boolean;
+  pauseHint?: string;
 }
 
-export default function ComposerActivity({ cli, activity, sentAt, preview, links }: Props) {
+export default function ComposerActivity({ cli, activity, sentAt, preview, links, onManage, pause, canPause, pauseHint }: Props) {
   const [open, setOpen] = useState(false);
   const [firstSeen] = useState(Date.now);
   const [now, setNow] = useState(firstSeen);
@@ -60,13 +66,26 @@ export default function ComposerActivity({ cli, activity, sentAt, preview, links
     {open && <div id={id} role="region" aria-label="Running in this pane"
       className="mc-work-list" tabIndex={0} data-mc-popup>
       <ul>{workers.map(worker => <li key={worker.id}>
-        <span className="mc-work-indicator" aria-hidden="true"/>
-        <strong dir="auto" title={worker.name}>{worker.name}</strong>
-        <span className="mc-work-time">{elapsedLabel(worker.startedAt, now)}</span>
+        <button type="button" onClick={() => {
+          setOpen(false);
+          onManage(activity.agents.length ? workerKey(worker) : "session");
+        }}>
+          <span className="mc-work-indicator" aria-hidden="true"/>
+          <strong dir="auto" title={worker.name}>{worker.name}</strong>
+          <span className="mc-work-time">{elapsedLabel(worker.startedAt, now)}</span>
+          <LuChevronRight size={12} aria-hidden="true"/>
+        </button>
       </li>)}</ul>
       {!activity.agents.length && preview && <div className="mc-work-preview">
         <LinkedText text={preview} target={links}/>
       </div>}
+      <footer>
+        <button type="button" disabled={!canPause} data-tooltip={canPause ? "Pause this conversation at a safe point" : pauseHint || "Waiting for a verified conversation"}
+          onClick={() => { setOpen(false); pause(); }}><LuPause size={14}/>Pause</button>
+        <button type="button" onClick={() => { setOpen(false); showWork(); }}><LuPanelsTopLeft size={14}/>All panes</button>
+        <button type="button" onClick={() => { setOpen(false); onManage(); }}>
+        <LuUsersRound size={14} aria-hidden="true"/>Manage
+      </button></footer>
     </div>}
   </div>;
 }

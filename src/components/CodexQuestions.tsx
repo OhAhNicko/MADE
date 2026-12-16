@@ -1,141 +1,67 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent } from "react";
-import { LuChevronLeft, LuChevronRight, LuMessageCircleQuestion, LuPencil, LuSquareTerminal } from "react-icons/lu";
-import { answerWithImages, questionButtonLabel, questionKey, sendQuestionAction, type CodexCard, type QuestionAction } from "../lib/codex-questions";
-import { prepareImagePaths, type ImageTarget } from "../lib/prompt-image-delivery";
-import { pastedImageFiles, readPastedImage } from "../lib/prompt-image-paste";
-import { promptImage, type PromptImage } from "../lib/prompt-images";
+import { useEffect } from "react";
+import { LuArrowDown, LuArrowUp, LuChevronLeft, LuChevronRight, LuMessageCircleQuestion, LuPencil, LuSquareTerminal } from "react-icons/lu";
+import { questionButtonLabel, questionKey, sendQuestionAction, type CodexCard, type QuestionAction } from "../lib/codex-questions";
+import { useCodexAnswer, type AnswerTarget } from "../hooks/useCodexAnswer";
 import PromptImages from "./PromptImages";
 import type { QuestionHint } from "../lib/composer-activity";
-import type { Screen } from "../hooks/useComposerScreen";
-import type { QueueWriter } from "../lib/queue-transport";
 
-interface Props extends ImageTarget {
+interface Props extends AnswerTarget {
   card: CodexCard;
   hints?: QuestionHint[];
-  read: () => Promise<Screen>;
-  write: QueueWriter;
-  current: () => boolean;
-  openTerminal: () => void;
 }
-
-type Draft = { text: string; images: PromptImage[] };
 
 /** Only the visible pane's live question editor can authorize a key.
  * Transcript hints are for presentation, never a source of key presses. */
-export default function CodexQuestions({card, hints, read, write, current, openTerminal, terminalId, backend, serverId}: Props) {
-  const [drafts, setDrafts] = useState<Record<string, Draft>>({});
-  const [error, setError] = useState("");
-  const [pasting, setPasting] = useState(false);
-  const [sending, setSending] = useState(false);
-  const [review, setReview] = useState(false);
-  const attempt = useRef(0);
-  const locked = useRef(false);
+export default function CodexQuestions(props: Props) {
+  const {card, hints, current, openTerminal, terminalId, backend, serverId} = props;
   const identity = card.kind === "codex-question" ? questionKey(card)
     : card.kind === "codex-queued" ? "queued-" + card.count : card.kind;
-  const draft = drafts[identity] ?? { text: "", images: [] };
+  // Scrolling can change the visible choices without changing the question.
+  const key = card.kind === "codex-question" && card.window
+    ? JSON.stringify([card.title, card.page, card.count, card.window.total]) : identity;
+  const { act, retry, draft, update, error, busy, review, pasteImages, options } = useCodexAnswer<QuestionAction>(
+    identity, key, props, (action, io) => sendQuestionAction(card, action, io),
+  );
   const { text, images } = draft;
-  const busy = pasting || sending;
-  useLayoutEffect(() => { setDrafts({}); }, [terminalId, backend, serverId]);
-  useLayoutEffect(() => {
-    locked.current = false;
-    setPasting(false);
-    setError("");
-    setSending(false);
-    setReview(false);
-    return () => { attempt.current++; };
-  }, [identity, terminalId, backend, serverId]);
-
-  function update(change: Partial<Draft>) {
-    setError("");
-    setDrafts(previous => ({...previous, [identity]: {...(previous[identity] ?? draft), ...change}}));
-  }
-
-  async function pasteImages(event: ClipboardEvent) {
-    const files = pastedImageFiles(event.clipboardData);
-    if (!files.length) return;
-    event.preventDefault();
-    event.stopPropagation();
-    if (locked.current || !current()) return;
-    locked.current = true;
-    const token = ++attempt.current;
-    setPasting(true);
-    setError("");
-    try {
-      const merged = new Map(images.map(image => [image.id, image]));
-      for (const file of files) {
-        const image = await promptImage(await readPastedImage(file));
-        if (token !== attempt.current || !current()) return;
-        merged.set(image.id, image);
-      }
-      update({images: Array.from(merged.values())});
-    } catch (e) {
-      if (token === attempt.current) setError(e instanceof Error ? e.message : "Could not paste this image.");
-    } finally {
-      if (token === attempt.current) {
-        locked.current = false;
-        setPasting(false);
-      }
-    }
-  }
-
-  async function act(action: QuestionAction) {
-    if (locked.current) return;
-    locked.current = true;
-    const token = ++attempt.current;
-    setSending(true);
-    setError("");
-    const valid = () => token === attempt.current && current();
-    // Keep images in memory while navigating questions. Create files only
-    // after an explicit answer and a successful live question check.
-    let preparationError = "";
-    const attach = images.length ? async (answer: string) => {
-      try {
-        const paths = await prepareImagePaths(images, {terminalId, backend, serverId}, valid);
-        if (paths && valid()) return answerWithImages(answer, paths);
-      } catch (e) {
-        preparationError = e instanceof Error ? e.message : "Could not prepare the images. Try again.";
-      }
-    } : undefined;
-    const sent = await sendQuestionAction(card, action, {read, write, current: valid, attach}).catch(() => false);
-    if (token !== attempt.current) return;
-    if (preparationError) {
-      setError(preparationError);
-      locked.current = false;
-      setSending(false);
-      return;
-    }
-    if (sent && typeof action === "object") update({text: "", images: []});
-    // Keep an answered card locked until the CLI redraws. A missing redraw
-    // must not cause another Enter or an automatic retry.
-    if (!sent) setReview(true);
-    else window.setTimeout(() => { if (token === attempt.current) setReview(true); }, 2000);
-  }
 
   useEffect(() => {
     if (card.kind !== "codex-queued") return;
     // Expand once to reveal the native choices and suspend the CLI countdown.
     // Wait out any pending paste, and re-read the screen before Shift+Left.
-    const timer = window.setTimeout(() => void act("open"), 160);
+    let remaining = 20;
+    function openWhenReady() {
+      if (!current() && --remaining > 0) timer = window.setTimeout(openWhenReady, 100);
+      else void act("open");
+    }
+    let timer = window.setTimeout(openWhenReady, 160);
     return () => window.clearTimeout(timer);
   }, [identity, terminalId, backend, serverId]);
 
   const terminal = <button type="button" aria-label="Review in Terminal" data-tooltip="Review in Terminal"
     onClick={openTerminal}><LuSquareTerminal size={15}/></button>;
-  if (card.kind !== "codex-question" || review || (card.draft && !sending)) {
+  if (card.kind !== "codex-question" || review) {
     const pending = card.kind === "codex-queued" && !review;
     return <section className="mc-ask mc-ask-pending" data-mc-popup aria-label="Codex questions">
       <LuMessageCircleQuestion size={15}/>
       <span role="status">{pending
         ? (hints?.length === card.count ? hints[0].title : "Opening Codex questions…")
-        : "Check the current question in Terminal."}</span>
-      <button type="button" onClick={openTerminal}>Review in Terminal</button>
+        : review ? "Codex didn’t confirm the change. Check the current question."
+          : "Waiting for a complete question. Widen the pane if the options are cut off."}</span>
+      {review && <button type="button" onClick={() => {
+        retry();
+        if (card.kind === "codex-queued") void act("open");
+      }}>Check again</button>}
+      {terminal}
     </section>;
   }
 
   const filled = !!text.trim() || !!images.length;
-  const submit = () => void act(filled ? {text} : "skip");
+  const submit = () => void act(card.draft ? "accept" : filled ? {text} : "skip");
+  const offset = (card.window?.first ?? 1) - 1;
+  const showInput = !card.window || card.window.hasOther;
+  const editable = showInput && !card.draft;
   return <section className="mc-ask" data-mc-popup aria-label="Codex question" aria-busy={busy}
-    data-prompt-image-target="" data-terminal-id={terminalId} onPaste={pasteImages}
+    data-prompt-image-target={editable ? "" : undefined} data-terminal-id={terminalId} onPaste={editable ? pasteImages : undefined}
     data-ctx-surface="composer-chat" data-ctx-label={card.title} onKeyDown={e => e.stopPropagation()}>
     <header>
       <LuMessageCircleQuestion size={15}/>
@@ -149,15 +75,25 @@ export default function CodexQuestions({card, hints, read, write, current, openT
       </div>}
       {terminal}
     </header>
-    <div className="mc-ask-options">
+    {card.window && <div className="mc-form-more">
+      <span>Option {offset + card.selected + 1} of {card.window.total}</span>
+      <button type="button" aria-label="Scroll options up" disabled={busy || !!card.draft}
+        onClick={() => void act("up")}><LuArrowUp/></button>
+      <button type="button" aria-label="Scroll options down" disabled={busy || !!card.draft}
+        onClick={() => void act("down")}><LuArrowDown/></button>
+    </div>}
+    <div className="mc-ask-options" ref={options}>
       {card.options.map((label,i) => {
         const recommended = /\s*\(recommended\)\s*$/i;
-        return <button key={i} type="button" disabled={busy} onClick={() => void act({index:i})}>
-          <span>{i+1}</span><strong dir="auto">{label.replace(recommended, "")}
+        return <button key={i} type="button" disabled={busy || !!card.draft || (!showInput && !!images.length)} onClick={() => void act({index:i})}>
+          <span>{offset+i+1}</span><strong dir="auto">{label.replace(recommended, "")}
             {recommended.test(label) && <small>Recommended</small>}</strong>
         </button>;
       })}
-      <label>
+      {card.draft ? <div className="mc-form-meta">Current answer in Codex
+        <div dir="auto" className="mc-form-draft">{card.draft}</div>
+      </div> :
+        showInput && <label>
         <LuPencil size={14}/>
         <input aria-label="Type your answer" placeholder="Type an answer or paste an image" value={text} readOnly={busy}
           maxLength={4096} autoComplete="off" dir="auto"
@@ -168,15 +104,16 @@ export default function CodexQuestions({card, hints, read, write, current, openT
               submit();
             }
           }}/>
-      </label>
+      </label>}
     </div>
-    <PromptImages images={images} disabled={busy} onRemove={id => update({images: images.filter(image => image.id !== id)})}/>
+    <PromptImages images={card.draft ? undefined : images} disabled={busy} onRemove={id => update({images: images.filter(image => image.id !== id)})}/>
     <footer>
-      {error ? <span className="mc-ask-image-note" role="alert">{error}</span> : !!images.length &&
+      {error ? <span className="mc-ask-image-note" role="alert">{error}</span> : !card.draft && !showInput && filled ?
+        <span className="mc-ask-image-note">Scroll to the answer field to submit your draft.</span> : !card.draft && !!images.length &&
         <span className="mc-ask-image-note">{backend === "ssh" || serverId
           ? "Images upload to this SSH host when you reply." : "Your reply will include image paths."}</span>}
-      <button type="button" disabled={busy} onClick={submit} data-filled={filled || undefined}>
-        {questionButtonLabel(card, text, !!images.length)}
+      <button type="button" disabled={busy || (!showInput && filled && !card.draft)} onClick={submit} data-filled={filled || !!card.draft || undefined}>
+        {card.draft ? "Submit existing answer" : questionButtonLabel(card, text, !!images.length)}
       </button>
     </footer>
   </section>;

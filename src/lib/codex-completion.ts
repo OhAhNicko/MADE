@@ -4,8 +4,8 @@ import type { PaneActivity } from "./composer-activity";
 /** Actual work takes precedence over a provisional answer. The activity
  * badge alone stays lit for several seconds after the last output. */
 export function hasOpenWork(activity: PaneActivity, working: boolean, waitingForInput: boolean) {
-  return working || waitingForInput || activity.agents.length > 0 ||
-    (activity.live && !activity.ended && activity.startedAt != null);
+  return working || waitingForInput || (activity.live &&
+    (activity.agents.length > 0 || (!activity.ended && activity.startedAt != null)));
 }
 
 /** Apply the same rule to the heading, Copy action and elapsed clock.

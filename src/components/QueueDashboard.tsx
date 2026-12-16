@@ -1,3 +1,4 @@
+import { showWork } from "../lib/work-registry";
 import { memo, useEffect, useMemo, useState } from "react";
 import { LuCheck, LuChevronDown, LuCircle, LuCircleAlert, LuCircleCheck, LuDownload, LuCopy, LuImage, LuLoaderCircle, LuMessageSquare, LuPause, LuPlay, LuTrash2, LuUndo2, LuX } from "react-icons/lu";
 import type { Checklist } from "../lib/agy-steps";
@@ -25,11 +26,12 @@ interface Props {
   steps?: Checklist;
   action: string;
   agents: number;
+  manage: () => void;
   links: ComposerLinkTarget;
   prepare: PrepareChange;
 }
 
-export default function QueueDashboard({ queue, state, openTerminal, steps, action, agents, links, prepare }: Props) {
+export default function QueueDashboard({ queue, state, openTerminal, steps, action, agents, links, prepare, manage }: Props) {
   const { run, active, notice, error, power } = queue;
   const [now, setNow] = useState(Date.now);
   const [message, setMessage] = useState("");
@@ -193,7 +195,9 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
     <footer>
       {resumable && <button className="mq-resume" disabled={(!queue.away && !permitted) || changes.busy}
         onClick={resume}><LuPlay/>{queue.away ? "Open worktree" : "Resume"}</button>}
+      {active && <button type="button" onClick={() => manage()}>Agent Manager</button>}
       {active && <small>{[agents ? `${agents} active helpers` : run.team && "Team requested", power].filter(Boolean).join(" · ")}</small>}
+      {!run.ended && !changes.space?.dropped && <button type="button" onClick={showWork}>All panes</button>}
       {!run.ended && !changes.space?.dropped && <button onClick={openTerminal}>Terminal</button>}
       {(!active || run.results.length > 0) && <>
         <button aria-label="Copy report" data-tooltip="Copy report" onClick={() => exportReport(true)}><LuCopy/></button>

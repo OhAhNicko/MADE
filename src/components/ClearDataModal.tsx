@@ -4,6 +4,8 @@ import { CATALOG_PREFIX } from "../lib/composer-catalog";
 import { useModal } from "../store/modalCoordinationSlice";
 import { MODAL_BACKDROP, MODAL_MAX_HEIGHT } from "../lib/modal-layout";
 import { library } from "../lib/prompt-library";
+import { clearChatMedia } from "../lib/composer-image-index";
+import { clearWorkPauses } from "../lib/work-checkpoint";
 
 const PERSIST_KEY = "made-storage";
 
@@ -92,6 +94,12 @@ const CATEGORIES: Category[] = [
       "defaultAgentsMdPath",
     ],
     rawKeys: ["made-devtools-pinned"],
+  },
+  {
+    id: "chat-images",
+    label: "Chat image cache",
+    description: "Image locations and small previews. Original files stay intact.",
+    stateKeys: [],
   },
   {
     id: "history",
@@ -231,6 +239,8 @@ export default function ClearDataModal({ onClose }: ClearDataModalProps) {
     setWiping(true);
     setWipeError("");
     try {
+      if (selected.has("workspace")) await clearWorkPauses();
+      if (selected.has("chat-images")) await clearChatMedia();
       if (selected.has("history")) await library.clearSent();
       if (selected.has("prompts")) await library.clearItems();
       wipeSelected(selected);

@@ -33,8 +33,9 @@ export function markerRanges(text: string) {
 }
 
 // Mouse selections, arrow keys and range replacements cannot split a pill.
-export function snapSelection(text: string, start: number, end: number, direction = 0) {
-  for (const { from, to } of markerRanges(text)) {
+export function snapSelection(text: string, start: number, end: number, direction = 0,
+  references: readonly { from: number; to: number }[] = []) {
+  for (const { from, to } of [...markerRanges(text), ...references]) {
     if (start === end && start > from && start < to) {
       const pos = direction ? (direction < 0 ? from : to) : (start - from < to - start ? from : to);
       return { start: pos, end: pos };
@@ -53,8 +54,7 @@ function insertAtCaret(text: string, start: number, end: number, items: string[]
   return { text: before + suffix, caret: suffix.startsWith(" ") ? before.length + 1 : before.length };
 }
 
-export function removeMarker(text: string, token: string, caret: number) {
-  const at = text.indexOf(token);
+export function removeMarker(text: string, token: string, caret: number, at = text.indexOf(token)) {
   if (at === -1) return { text, caret };
   const end = at + token.length;
   const to = text[end] === " " ? end + 1 : end;

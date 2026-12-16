@@ -13,8 +13,8 @@ import { queueWatch } from "../src/lib/queue-watch.ts";
 const initial = () => newQueue(["Fix search", "Add shortcuts"], {team:false, awake:true}, "session", 100);
 const start = (run = initial(), at = 200) => acknowledgeQueue(dispatchTurn(run, at));
 const complete = {role:"complete", text:""};
-const handoff = "Parser finished. Test the search field with a keyboard.";
-const stopped = run => ({role:"assistant", phase:"candidate", text:receipt(run) + " PAUSED\nHandoff: " + handoff});
+const handoff = "Parser finished. Test the search field with a keyboard.\nRestart: none";
+const stopped = run => ({role:"assistant", phase:"candidate", text:receipt(run) + " PAUSED\nHandoff: " + handoff + "\n" + receipt(run) + " STOPPED"});
 const done = run => ({role:"assistant", phase:"final", text:receipt(run) +
   " DONE\nResult: Updated.\nChecks: 3 passed\nTest: 1. Try it.\nDecision: none"});
 
@@ -208,6 +208,6 @@ test("live pause instructions need an empty working editor and a verified echo b
     assert.equal(changed.writes.length, 1);
   }
   assert.ok(!canSteer("claude", frame("❯", "esc to interrupt")));
-  const reply = liveQueueReply(run, "agy", frame(receipt(run) + " PAUSED", "Handoff: " + handoff, rule, ">", rule));
+  const reply = liveQueueReply(run, "agy", frame(receipt(run) + " PAUSED", ...("Handoff: " + handoff).split("\n"), receipt(run)+" STOPPED", rule, ">", rule));
   assert.equal(observeQueue(run, [reply], 300, "agy").handoff, handoff);
 });
