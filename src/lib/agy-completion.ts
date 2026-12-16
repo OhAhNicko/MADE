@@ -1,5 +1,6 @@
 import type { ChatMessage } from "./composer-turns";
 import { editorText } from "./composer-control.ts";
+import { hasWorkingMarker } from "./terminal-activity.ts";
 import type { Screen } from "../hooks/useComposerScreen";
 
 // A CLI status row can survive after "esc to cancel" disappears. Only
@@ -7,9 +8,7 @@ import type { Screen } from "../hooks/useComposerScreen";
 export function agyEditorState(screen: Screen, background: boolean) {
   if (background) return "working";
   if (!screen.bottom) return "unknown";
-  const tail = screen.lines.map(line => line.trim()).filter(Boolean).slice(-14);
-  if (tail.some(line => /\besc to cancel\b/i.test(line) ||
-      /^[●◦○]\s+\[\d\d:\d\d:\d\d\].+\brunning$/i.test(line))) return "working";
+  if (hasWorkingMarker("agy", screen.lines)) return "working";
   return editorText("agy", screen) === undefined ? "unknown" : "idle";
 }
 

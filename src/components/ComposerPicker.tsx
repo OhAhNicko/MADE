@@ -1,4 +1,5 @@
-import { changeLive, type ChangeKind } from "../lib/composer-control";
+import { changeLive, modelChangeBlock, type ChangeKind } from "../lib/composer-control";
+import { queueOwners } from "../lib/queue-checkpoints";
 import { activeAgyModel, agyLabel, agySelection, agyVariant, matchesAgyChoice, type AgyEntry } from "../lib/agy-models";
 import { AI_CLI_LABEL, cliTarget, isAiCli } from "../lib/cli-availability";
 import { modelCatalog, type ModelList } from "../lib/composer-catalog";
@@ -36,7 +37,8 @@ interface PickerProps extends ComposerTarget {
   isTabActive: boolean;
   read: () => Promise<Screen>;
   write: (keys: string) => void;
-  blocked: boolean;
+  screen: Screen;
+  blocked?: string;
   onBusy: (busy: boolean) => void;
   onChange: (text: string) => void;
   onError: (message: string) => void;
@@ -136,11 +138,11 @@ function PickerLabel({ name, effort }: { name: string; effort?: string }) {
 }
 
 export default function ComposerPicker({ terminalId, terminalType: cli, backend, sessionId, context, state,
-  liveModel, liveFast, serverId, isTabActive, read, write, blocked, onBusy, onChange, onError }: PickerProps) {
+  liveModel, liveFast, serverId, isTabActive, read, write, screen, blocked, onBusy, onChange, onError }: PickerProps) {
   const box = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const [filter, setFilter] = useState("");
-  const { models, cached, loading, retry } = usePickerModels(cli, backend, serverId, open,
+  const { models, cached, loading, retry } = usePickerModels(cli, backend, serverId, open && state.ready,
     isTabActive && state.chat, state.ready);
   const label = useRef<HTMLButtonElement>(null);
   const observed = useRef(liveModel);
@@ -189,13 +191,17 @@ export default function ComposerPicker({ terminalId, terminalType: cli, backend,
     return () => window.removeEventListener("pointerdown", dismiss, true);
   }, [open]);
 
-  // A refresh can change what a slider index means mid-gesture.
+  // Browsing never writes to the PTY. Keep the menu interactive while a
+  // paused list's current turn finishes, and unlock it on the next idle frame.
+  const reason = !state.ready ? "Waiting for the terminal to start…"
+    : blocked ?? (open ? modelChangeBlock(cli, screen) : undefined);
+  // A refresh or a new turn can invalidate a pending slider gesture.
   const effortScope = JSON.stringify([current?.id, options]);
   useLayoutEffect(() => {
     dragging.current = false;
     setEffort("");
     return () => clearTimeout(keyTimer.current);
-  }, [open, effortScope]);
+  }, [open, effortScope, reason, isTabActive, state.chat, sessionId]);
 
   function finish(pick: Selection) {
     setConfirmed(pick);
@@ -230,7 +236,7 @@ export default function ComposerPicker({ terminalId, terminalType: cli, backend,
   }, [cli, confirmed, liveModel?.id, liveModel?.effort, liveFast]);
 
   async function commit(model: ComposerModel, kind: ChangeKind, selected?: string) {
-    if (changing.current || !state.isCurrent() || blocked || state.isPasting()) return;
+    if (changing.current || !state.isCurrent() || reason || state.isPasting() || queueOwners.has(terminalId)) return;
     clearTimeout(keyTimer.current);
     const nextFast = !!model.fast && (kind === "speed" ? !fast : fast);
     const variant = cli === "agy" ? agySelection(model, selected) : undefined;
@@ -251,7 +257,8 @@ export default function ComposerPicker({ terminalId, terminalType: cli, backend,
     setEffort("");
     onError("");
     const target = getTerminalActions(terminalId);
-    const valid = () => !!box.current?.isConnected && state.isCurrent() && getTerminalActions(terminalId) === target;
+    const valid = () => !!box.current?.isConnected && state.isCurrent() && getTerminalActions(terminalId) === target
+      && !queueOwners.has(terminalId);
     changing.current = true;
     onBusy(true);
     try {
@@ -260,6 +267,7 @@ export default function ComposerPicker({ terminalId, terminalType: cli, backend,
       }, { read, write, observed: () => observed.current,
         current: () => valid() && !!box.current?.getClientRects().length });
       if (!valid() || result === "cancelled") return;
+      if (typeof result === "object") { onError(result.blocked); return; }
       if (result === "applied") { finish(pick); return; }
       if (result === "rejected") {
         onError("The CLI rejected this setting. Check Terminal for details.");
@@ -297,7 +305,7 @@ export default function ComposerPicker({ terminalId, terminalType: cli, backend,
 
   return <div ref={box} className="mc-picker">
     <button ref={label} data-mc-command="model" className="mc-model" aria-label="Choose model" aria-expanded={open}
-      disabled={!state.ready || blocked} aria-busy={changing.current}
+      aria-haspopup="dialog" aria-busy={changing.current}
       data-tooltip={[modelName, effortName(activeEffort || "")].filter(Boolean).join(" · ")}
       onClick={() => {
         setOpen(!open); setFilter(""); setHighlight(0); setEffort(""); dragging.current = false;
@@ -325,13 +333,14 @@ export default function ComposerPicker({ terminalId, terminalType: cli, backend,
             box.current?.querySelectorAll(".mc-models button")[next]?.scrollIntoView({ block: "nearest" });
           }
         }}/></label>
+      {reason && <div className="mc-model-lock" role="status">{reason}</div>}
       <div className="mc-models" aria-busy={loading}>
-        {shown.map((m, i) => <button key={m.id} onPointerMove={() => setHighlight(i)}
+        {shown.map((m, i) => <button key={m.id} disabled={!!reason} onPointerMove={() => setHighlight(i)}
           aria-current={current?.id === m.id} className={highlight === i ? "highlight" : ""} onClick={() => select(m)}>
           {m.name}{current?.id === m.id && <LuCheck size={14}/>}
         </button>)}
         {!shown.length && (loading ? <p role="status">Reading CLI models…</p>
-          : custom ? <button onClick={() => select(customModel)}>Use {filter}</button>
+          : custom ? <button disabled={!!reason} onClick={() => select(customModel)}>Use {filter}</button>
           : !models.length ? <>
             <p role="status">Couldn’t load {provider} models. Check sign-in or enter an exact model ID.</p>
             <button onClick={retry}>Retry</button>
@@ -343,7 +352,7 @@ export default function ComposerPicker({ terminalId, terminalType: cli, backend,
         {options.length > 1 && (
           <div className="mc-rail" style={{ "--level": (100 * options.indexOf(level) / Math.max(1, options.length - 1)) + "%" } as React.CSSProperties}>
             {options.map(o => <i key={o}/>)}
-            <input aria-label="Reasoning effort" type="range" min={0} max={options.length - 1}
+            <input aria-label="Reasoning effort" type="range" min={0} max={options.length - 1} disabled={!!reason}
               value={options.indexOf(level)} aria-valuetext={level}
               onPointerDown={e => {
                 dragging.current = true;
@@ -369,7 +378,7 @@ export default function ComposerPicker({ terminalId, terminalType: cli, backend,
           aria-label="Refresh models" data-tooltip={cached ? "Showing saved models. Retry the CLI lookup."
             : "Current model missing from the list. Refresh Codex models."}
           onClick={retry}><LuRefreshCw size={13}/></button>}
-        {current?.fast && <button aria-pressed={fast} data-tooltip="Fast mode may cost more"
+        {current?.fast && <button disabled={!!reason} aria-pressed={fast} data-tooltip="Fast mode may cost more"
           onClick={() => void commit(current, "speed")}><LuZap size={12}/> Fast</button>}
       </div>
     </div>}

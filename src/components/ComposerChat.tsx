@@ -139,7 +139,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
   const saveStatus = useChatSaveStatus(terminalId);
   const save = useMemo(() => saveStatus === undefined ? undefined : { terminalId, disabledReason: saveStatus },
     [terminalId, saveStatus]);
-  const { active: queueActive, observe: observeQueue } = queue;
+  const { active: queueActive, observe: observeQueue, replayTurn } = queue;
   const [rows, setRows] = useState<Message[]>([]);
   const [archive, setArchive] = useState<Message[]>([]);
   const [notices, setNotices] = useState<ChatNotice[]>([]);
@@ -280,6 +280,11 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
   }, [terminalId, visible, state.ready, hasHistory, attempt]);
 
   useEffect(() => {
+    // On a replacement process the latest report may have been read before
+    // the user selected this checkpoint. Replay it once before recovery.
+    if (replayTurn) cursor.current = null;
+  }, [replayTurn]);
+  useEffect(() => {
     if (!state.ready) {
       // A model or permission restart can reuse the same verified id.
       // Keep the transcript but discard the previous process's activity.
@@ -323,11 +328,11 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
             const now = Date.now();
             setActivity(old => updateActivity(old, batch.activity ?? [], initial || batch.reset, now));
           }
+          observeQueue(batch.messages, sessionId, initial || batch.reset, batch.activity, batch.backgroundRunning);
           if (batch.status === "empty" || (!batch.messages.length && (initial || batch.reset))) {
             setStatus("empty");
           } else if (batch.messages.length) {
             setStatus("ready");
-            observeQueue(batch.messages, sessionId, initial || batch.reset);
             const tail = displayed.current[displayed.current.length - 1];
             const preview = tail?.role === "assistant" && tail === livePreview.current ? tail.text : undefined;
             setRows(old => mergeChatBatch(batch.reset ? [] : old, batch.messages, live, preview).slice(-400));
@@ -357,7 +362,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     };
     void poll();
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [visible, state.chat, sessionId, backend, target, attempt, expectHistory, observeQueue, queueActive, state.ready]);
+  }, [visible, state.chat, sessionId, backend, target, attempt, expectHistory, observeQueue, queueActive, replayTurn, state.ready]);
 
   function retry() {
     generation.current++;
@@ -514,7 +519,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     {visible && state.ready && codexCard && <CodexQuestions key={sessionId ?? terminalId}
       card={screen.bottom ? codexCard : {kind:"codex-review"}} hints={activity.questions}
       current={() => mounted.current && state.isCurrent() && !state.isPasting() && !state.permissionBusy}
-      {...{read,write,openTerminal}}/>}
+      {...{read,write,openTerminal,terminalId,backend,serverId}}/>}
     {visible && terminalType === "agy" && dialog.kind !== "none" && (!screen.bottom || dialog.kind !== "question") &&
       <ComposerApproval key={dialog.kind === "approval" ? JSON.stringify([dialog.command, dialog.reason, dialog.options, screen.bottom]) : "review"}
         prompt={screen.bottom && dialog.kind === "approval" ? dialog : undefined}

@@ -33,7 +33,8 @@ export function trackPromptRun(sink: Sink, target: Destination, previous: Prompt
     const reported = result && result !== previous.results[item];
     const first = !previous.deliveries?.[item] && next.deliveries?.[item];
     const received = first || (previous.sent && !previous.received && (next.received || reported));
-    if (received) {
+    const rejoined = previous.paused && activeQueue(next) && next.received && next.sent === previous.sent;
+    if (received || rejoined) {
       if (first) {
         void sink.record({ ...destination(target), id: next.id + ":" + item,
           at: first, text: previous.prompts[item], source: "list", ref: ref ?? undefined }).catch(() => {});

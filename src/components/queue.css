@@ -67,6 +67,10 @@
   font: inherit; line-height: 1.5; color: var(--mc-ink); background: transparent; outline: none;
 }
 .mq-note-field textarea::placeholder { color: var(--mc-dim); }
+.mq-note-timing { display: block; margin: 5px 2px 0; line-height: 1.4; }
+@container (max-width: 380px) {
+  .mq-note-field button span { display: none; }
+}
 .mc-surface .mc-chat .mq .mq-note-field button { flex: none; gap: 3px; border-radius: 6px; }
 .mc-surface .mc-chat .mq .mq-note-field button:not(:disabled) { background: #e5e5e5; color: #191919; }
 .mc-surface .mc-chat .mq .mq-note-field button:hover:not(:disabled) { background: white; }

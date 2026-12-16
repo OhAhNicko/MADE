@@ -59,7 +59,8 @@ export function promptMenu(ctx: RowCtx): MenuGroup[] {
     case "builder":
       return [
         { id: "target", items: [
-          item("edit", "Edit prompt…", "rename"),
+          item("togglePreview", ctx.data.ctxPreview === "editing" ? "Done editing"
+            : ctx.data.ctxPreview === "expanded" ? "Collapse prompt" : "Expand prompt"),
           item("attachImage", "Add image from gallery…"),
           item("copy", "Copy prompt", "copy"),
           item("up", "Move up", undefined, ctx.data.ctxFirst === "1" ? "Already first" : undefined),

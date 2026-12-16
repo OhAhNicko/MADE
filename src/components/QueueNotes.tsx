@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { LuArrowUp } from "react-icons/lu";
 import type { QueueController } from "../hooks/usePromptQueue";
 import { activeQueue, queueItem, type PromptQueue } from "../lib/prompt-queue";
@@ -45,15 +45,18 @@ export function PromptClarification({ item, run, notes, addNote }: {
 }) {
   const [draft, setDraft] = useState("");
   const [error, setError] = useState("");
+  const timing = useId();
   // Keep the row mounted across pause/resume so unfinished text survives.
-  if (!activeQueue(run)) {
+  if (!activeQueue(run) || run.pauseRequested) {
     return notes?.length ? <div className="mq-clarification"><QueueNotes notes={notes}/></div> : null;
   }
   const number = item + 1;
   const current = queueItem(run) === item;
-  const action = current ? "Send note" : run.results[item] ? "Queue follow-up" : "Queue note";
-  const hint = current ? "Clarify this task before the agent moves on"
-    : run.results[item] ? "Revisit this prompt after the current task" : "Include when this prompt starts";
+  const revisit = !current && !!run.results[item];
+  const action = current ? "Send note" : revisit ? "Request update" : "Add note";
+  const hint = current ? "The agent will use your note before moving on."
+    : revisit ? "The agent will revisit this task after the current one."
+    : "The agent will see your note when this task starts.";
   const disabled = !draft.trim();
 
   function submit() {
@@ -73,8 +76,8 @@ export function PromptClarification({ item, run, notes, addNote }: {
   return <div className="mq-clarification">
     <QueueNotes notes={notes}/>
     <div className="mq-note-field">
-      <textarea rows={1} value={draft} aria-label={"Clarification for prompt " + number}
-        placeholder={"Clarify prompt " + number + " only…"}
+      <textarea rows={1} value={draft} aria-label={"Note for prompt " + number} aria-describedby={timing}
+        placeholder={revisit ? "What should change?" : "Add a note for this task…"}
         onChange={event => { setDraft(event.target.value); setError(""); }}
         onKeyDown={event => {
           event.stopPropagation();
@@ -88,9 +91,10 @@ export function PromptClarification({ item, run, notes, addNote }: {
         }}/>
       <button type="button" aria-label={action + " for prompt " + number} data-tooltip={hint}
         onClick={submit} disabled={disabled}>
-        <LuArrowUp/>{current ? "Send" : "Queue"}{!disabled && " · #" + number}
+        <LuArrowUp/><span>{action}</span>
       </button>
     </div>
+    <small id={timing} className="mq-note-timing">{hint}</small>
     {error && <div role="alert" className="mq-problem">{error}</div>}
   </div>;
 }

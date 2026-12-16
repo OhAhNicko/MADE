@@ -32,18 +32,24 @@ test("right-click uses the exact prompt and pane, including when a second panel 
   assert.equal(received.length, 1);
 });
 
-test("builder moves respect boundaries and stay separate from library edits", t => {
+test("builder previews do not start an edit and moves respect boundaries", t => {
   const received = [];
   registerSurfaceActions("prompts:library:one", {edit: () => assert.fail()});
   registerSurfaceActions("prompts:builder:one", {
-    edit: id => received.push(id), up: () => assert.fail(), down: id => received.push(id)
+    togglePreview: id => received.push(id), up: () => assert.fail(), down: id => received.push(id)
   });
   t.after(() => { unregisterSurfaceActions("prompts:builder:one"); unregisterSurfaceActions("prompts:library:one"); });
   const ctx = row("builder", "one", "stable-row");
   ctx.data.ctxFirst = "1";
   assert.ok(get(ctx,"up").unavailable.reason);
   get(ctx,"up").run();
-  get(ctx,"edit").run();
+  assert.equal(get(ctx,"edit"), undefined);
+  assert.equal(get(ctx,"togglePreview").label, "Expand prompt");
+  get(ctx,"togglePreview").run();
+  ctx.data.ctxPreview = "expanded";
+  assert.equal(get(ctx,"togglePreview").label, "Collapse prompt");
+  ctx.data.ctxPreview = "editing";
+  assert.equal(get(ctx,"togglePreview").label, "Done editing");
   get(ctx,"down").run();
   assert.deepEqual(received, ["stable-row","stable-row"]);
   ctx.data.ctxLast = "1";

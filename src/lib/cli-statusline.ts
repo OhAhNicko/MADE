@@ -84,7 +84,7 @@ export function codexFooter(lines: string[]) {
   // occupy six or more rows after the editable prompt.
   const footer = lines.slice(Math.max(0, end - 10), end).map(line => line.trim());
   let prompt = footer.length - 1;
-  while (prompt >= 0 && !/^[›❯>]/.test(footer[prompt])) prompt--;
+  while (prompt >= 0 && !/^[›»❯>]/.test(footer[prompt])) prompt--;
   // Ignore prompt text and transcript prose containing percentage examples.
   const status = footer.slice(prompt < 0 ? -1 : prompt + 1)
     .filter(line => line && !/^[─━═-]+$/.test(line) && !/^Earlier messages available\b/i.test(line))

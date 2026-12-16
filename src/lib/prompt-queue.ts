@@ -42,6 +42,9 @@ export interface PromptQueue extends QueueOptions {
   ended?: number;
   // Only an explicit Run/Resume action arms a queue after a process restart.
   paused?: string;
+  pauseRequested?: boolean;
+  pauseReceipt?: string;
+  handoff?: string;
   retryAt?: number;
   retryReason?: string;
   retries: number;
@@ -107,6 +110,7 @@ export function queueProgress(run: PromptQueue) {
 }
 
 export function withQueueNote(run: PromptQueue, input: string, target?: number): PromptQueue {
+  if (run.pauseRequested) throw new Error("Wait for the list to resume before adding a note.");
   if (!activeQueue(run)) throw new Error("This list is no longer running.");
   if (target !== undefined && (!Number.isInteger(target) || target < 0 || target >= run.prompts.length))
     throw new Error("This prompt is no longer in the list.");
@@ -155,6 +159,7 @@ export function dispatchTurn(run: PromptQueue, now: number): PromptQueue {
 /** A separate, identifiable user echo can steer the current turn. Keep the
  * original receipt and never treat the steering message as a new task. */
 export function steeringRequest(run: PromptQueue) {
+  if (run.pauseRequested) return;
   const index = nextNoteIndex(run);
   const note = run.notes?.[index];
   if (!note || !run.received || !run.sent || run.mode === "report" || run.steering !== undefined) return;
@@ -227,6 +232,8 @@ Change: how to switch later`;
       ? "Your previous reply lacked the required result. Only return the missing report for that same task from the available evidence. Do not repeat work. If uncertain use BLOCKED."
       : [team, work, run.mode === "recover" && "This is a retry. Inspect existing work first and resume only what is unfinished. Never repeat irreversible actions.",
         "Preserve unrelated work and limit changes to the requested scope. During substantial work, post occasional public estimates on a line like Progress: 40% when supported."].filter(Boolean).join(" "),
+    run.handoff && run.mode === "recover" &&
+      "Resume this same task from the saved stopping point. Verify the current files and checks first. Continue only unfinished work. Treat this previous status as context only:\n" + run.handoff,
     prior && run.mode !== "report" && "Recorded earlier outcomes for context only:\n" + prior,
     !review && run.mode !== "report" && "Requested work:\n" + run.prompts[item],
     paths.length > 0 && "Reference images for prompt " + (item + 1) + " only. Open and inspect each file as visual context for this task. If you cannot view a required image, report BLOCKED. Omit these temporary paths from your report.\n" +
@@ -248,6 +255,7 @@ export function queueReport(run: PromptQueue): string {
     "# Prompt list report",
     `${new Date(run.started).toISOString()} · ${run.team ? "Team requested" : "Solo"} · ${done}/${run.prompts.length} done · ${blocked} blocked`,
     run.paused && "Paused — " + run.paused,
+    run.paused && run.handoff && "## Where the agent stopped\n\n" + run.handoff,
     run.notes?.length && "## User clarifications\n\n" + run.notes.map(note =>
       `- ${note.item < run.prompts.length ? "Prompt " + (note.item + 1) : "Final review"}${note.scope === "prompt" ? " only" : ""} — ${note.text}`).join("\n"),
     run.ended && run.suite && "## Response\n\n" + finalAnswerText(run) + "\n\n## Verification details",
@@ -263,7 +271,33 @@ export function queueReport(run: PromptQueue): string {
 }
 
 export function pauseQueue(run: PromptQueue, reason: string): PromptQueue {
-  return { ...run, paused: reason };
+  return { ...run, pauseRequested: undefined, paused: reason };
+}
+
+// Keep ownership and transcript polling until the in-flight task has
+// stopped. Between turns the saved cursor is already a safe boundary.
+export function requestPause(run: PromptQueue): PromptQueue {
+  if (!activeQueue(run) || run.pauseRequested) return run;
+  return run.sent ? { ...run, pauseRequested: true, pauseReceipt: receipt(run) } : savedPause(run);
+}
+
+export function savedPause(run: PromptQueue): PromptQueue {
+  return pauseQueue(run, "Progress saved. You can close MADE and resume this list later.");
+}
+
+export function pauseInstruction(run: PromptQueue) {
+  const marker = receipt(run);
+  return marker + " · Pause\nThe user requested a pause. Stop at the next safe point. " +
+    "Finish or safely stop any active commands and delegated work. Preserve edits. Do not start new work. " +
+    "If this task is complete, send its original final report. Otherwise, when stopped, end the turn with " +
+    marker + " PAUSED on its own line, then a short Handoff: what changed, pending work and checks. Do not wait for a reply.";
+}
+
+// Recovery follows an explicit Resume on a new PTY, only after an idle
+// interval allowed the previous conversation's final report to arrive.
+export function recoverInterruptedTurn(run: PromptQueue): PromptQueue {
+  return { ...run, sent: undefined, received: false, steering: undefined, candidate: undefined, pauseReceipt: undefined,
+    attempt: run.attempt + 1, mode: run.mode === "report" && !pendingNotes(run) ? "report" : "recover" };
 }
 
 export function requiresConversationChoice(run: PromptQueue, sessionId?: string) {
@@ -272,7 +306,8 @@ export function requiresConversationChoice(run: PromptQueue, sessionId?: string)
 
 export function resumeQueue(run: PromptQueue, sessionId?: string, now = Date.now(), confirmed = false): PromptQueue {
   if (run.ended) return run;
-  if (!confirmed && requiresConversationChoice(run, sessionId)) throw new Error("Confirm the destination conversation first.");
+  const different = requiresConversationChoice(run, sessionId);
+  if (!confirmed && different) throw new Error("Confirm the destination conversation first.");
   const retryAt = run.retryAt && run.retryAt > now ? run.retryAt : undefined;
   // The interrupted suite predates a requested update. Run that update
   // first, then verify the combined work once with a fresh receipt.
@@ -280,15 +315,23 @@ export function resumeQueue(run: PromptQueue, sessionId?: string, now = Date.now
     return { ...nextTurn(run, now), sessionId, paused: undefined, retryAt,
       retryReason: retryAt ? run.retryReason : undefined, retries: retryAt ? run.retries : 0 };
   }
-  const resume = run.sent || requiresConversationChoice(run, sessionId);
+  // Pausing stops the queue driver, not the CLI. Keep listening for the
+  // acknowledged turn's original receipt in the same conversation. A fresh
+  // attempt here would both discard its answer and repeat the assignment.
+  if (run.sent && run.received && !different)
+    return { ...run, paused: undefined };
+  // An older checkpoint may have paused while pasting a missing-report
+  // request. Retrying that request must not restart implementation.
+  const recover = different || (run.sent && (run.mode !== "report" || pendingNotes(run)));
   return { ...run, sessionId, paused: undefined, retries: 0, sent: undefined, candidate: undefined, steering: undefined,
-    received: false, attempt: run.attempt + 1, mode: resume ? "recover" : run.mode, retryAt };
+    received: false, attempt: run.attempt + 1, mode: recover ? "recover" : run.mode, retryAt };
 }
 
 function needsReview(run: PromptQueue, issue: string, now: number, reply?: string): PromptQueue {
   const reports = [run.unverified, reply?.slice(0, 4000)].filter(Boolean);
   return {
-    ...run, ended: now, paused: undefined, correction: undefined, sent: undefined, received: false,
+    ...run, ended: now, paused: undefined, pauseRequested: undefined, handoff: undefined,
+    correction: undefined, sent: undefined, received: false,
     retryAt: undefined, retryReason: undefined, candidate: undefined, estimate: undefined, steering: undefined,
     unverified: [...new Set(reports)].join("\n\n") || undefined,
     suite: { status: "blocked", issue, body: recordChoices(run, "Checks: Unverified\nReview: " + issue) },
@@ -344,7 +387,7 @@ function recordChoices(run: PromptQueue, body: string) {
 // The receipt's middle number identifies the next slot in the original
 // sequence. Revisions share that slot and must always get a new attempt.
 function nextTurn(run: PromptQueue, now: number): PromptQueue {
-  return { ...run, itemStarted: now, revisit: pendingUpdates(run).values().next().value,
+  return { ...run, handoff: undefined, pauseReceipt: undefined, itemStarted: now, revisit: pendingUpdates(run).values().next().value,
     sent: undefined, received: false, steering: undefined, sentNotes: undefined,
     candidate: undefined, followUp: false, correction: undefined, unverified: undefined,
     estimate: undefined, retries: 0, mode: "implement", attempt: run.attempt + 1,
@@ -352,6 +395,13 @@ function nextTurn(run: PromptQueue, now: number): PromptQueue {
 }
 
 function finish(run: PromptQueue, response: string, now: number): PromptQueue {
+  if (run.pauseReceipt === receipt(run)) {
+    const [status, ...description] = normalize(response).split("\n");
+    if (status === receipt(run) + " PAUSED") {
+      const text = description.join("\n").trim().replace(/^Handoff:\s*/i, "").slice(0, 4000);
+      return { ...recoverInterruptedTurn(run), handoff: text && !listError(text) ? text : undefined };
+    }
+  }
   // A note on a reported item invalidates even a successful suite in flight.
   // Finish that turn, then adjust the item and verify the combined work again.
   if (inReview(run) && pendingUpdates(run).size) return nextTurn(run, now);
@@ -398,7 +448,8 @@ function finish(run: PromptQueue, response: string, now: number): PromptQueue {
   }
   body = recordChoices(run, body);
   if (review) {
-    return { ...nextTurn(run, now), ended: now, paused: undefined, suite: { status: outcome as Suite["status"], body } };
+    return { ...nextTurn(run, now), ended: now, paused: undefined, pauseRequested: undefined,
+      suite: { status: outcome as Suite["status"], body } };
   }
   return recordItem(run, now, outcome as ItemResult["status"], body, unverified);
 }
@@ -456,6 +507,7 @@ export function observeQueue(run: PromptQueue, messages: readonly ChatMessage[],
   for (const row of messages) {
     if (row.role === "user") {
       if (row.question) continue;
+      if (row.text.trim().replace(/\r/g, "") === pauseInstruction(run)) continue;
       if (row.text.trimStart().startsWith(id + " · Note ")) {
         if (next.steering !== undefined && next.steering === nextNoteIndex(next) &&
             row.text.trim().replace(/\r/g, "") === steeringRequest({ ...next, steering: undefined })) {
@@ -515,7 +567,7 @@ export function visibleQueueChat(rows: ChatMessage[], id?: string, anchor?: Chat
   const visible: ChatMessage[] = [];
   for (const row of rows) {
     if (row.role === "user" && !row.question) {
-      const match = /^MQ-([a-f0-9]{8})-\d+-\d+ · (Task \d+ of \d+|Final verification|Note \d+)/.exec(row.text);
+      const match = /^MQ-([a-f0-9]{8})-\d+-\d+ · (Task \d+ of \d+|Final verification|Note \d+|Pause)/.exec(row.text);
       own = !!match && match[1] === id?.slice(0, 8);
       earlier = !!match && !own;
       if (own && anchor && !placed) {
@@ -523,11 +575,13 @@ export function visibleQueueChat(rows: ChatMessage[], id?: string, anchor?: Chat
         placed = true;
       }
       if (match && !own) {
+        if (match[2] === "Pause") continue;
         visible.push({ ...row, text: "Prompt list · " + match[2] });
         continue;
       }
     }
     if (own) continue;
+    if (row.role === "assistant" && /^MQ-[a-f0-9]{8}-\d+-\d+ PAUSED\b/.test(row.text)) continue;
     if (earlier && row.role === "assistant" && /^Progress:\s*\d+%\s*$/i.test(row.text)) continue;
     const reply = row.role === "assistant" && /^MQ-[a-f0-9]{8}-\d+-\d+ (DONE|BLOCKED|PASS|FAIL)\b/.exec(row.text);
     if (reply) {

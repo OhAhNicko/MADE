@@ -22,7 +22,7 @@
  */
 
 import type { TerminalType } from "../types";
-import { cleanOutput } from "./pty-text";
+import { cleanOutput } from "./pty-text.ts";
 
 const AI_TYPES: ReadonlySet<TerminalType> = new Set(["claude", "codex", "agy"]);
 
@@ -145,10 +145,13 @@ const WORKING_MARKERS: Partial<Record<TerminalType, RegExp[]>> = {
 /** The live composer sees full frames, including a spinner during a quiet
  * tool call. Use the same CLI signals as the pane's activity detector. */
 export function hasWorkingMarker(type: TerminalType, lines: string[]): boolean {
-  let end = lines.length;
-  while (end && !lines[end - 1].trim()) end--;
-  const tail = lines.slice(Math.max(0, end - 14), end).join(" ");
-  return WORKING_MARKERS[type]?.some(marker => marker.test(tail)) ?? false;
+  // A wrapped status footer, a background command and blank padding can
+  // put the live spinner well above an otherwise empty prompt.
+  const tail = lines.map(line => line.trim()).filter(Boolean).slice(-18);
+  if (type === "agy" && tail.slice(-14).some(line =>
+    /^[●◦○]\s+\[\d\d:\d\d:\d\d\].+\brunning$/i.test(line))) return true;
+  const text = tail.join(" ");
+  return WORKING_MARKERS[type]?.some(marker => marker.test(text)) ?? false;
 }
 
 export function recordTerminalWrite(terminalId: string): void {

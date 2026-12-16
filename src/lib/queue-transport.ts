@@ -1,8 +1,9 @@
 import type { TerminalType } from "../types";
 import { inspectDialog } from "./composer-dialog.ts";
-import { editorText } from "./composer-control.ts";
+import { editorText, editorWorking as queueWorking, emptyInput } from "./composer-control.ts";
 import { loginPrompt } from "./cli-login.ts";
 import { liveExchange } from "./composer-live.ts";
+import { hasWorkingMarker } from "./terminal-activity.ts";
 import type { ModelDefaults } from "./composer-models";
 import { receipt, retryQueue, pauseQueue, type PromptQueue } from "./prompt-queue.ts";
 
@@ -15,23 +16,19 @@ interface Transport {
   delay?: (ms: number) => Promise<void>;
 }
 
+export { queueWorking, emptyInput };
+
 function safeFrame(cli: TerminalType, frame: Frame) {
   return frame.bottom && inspectDialog(frame.lines, cli).kind === "none"
     && !loginPrompt(cli, frame.lines, true)
-    && !/esc to (?:interrupt|cancel)|ctrl\+b to run in background|[↓↑]\s*[\d.,]+k?\s*tokens/i.test(frame.lines.slice(-8).join(" "));
+    && !queueWorking(cli, frame);
 }
-
-// Neon truncates its suggestion to fit narrow panes. Only accept prefixes
-// of known placeholders, and only if a truncation indicator is present.
-const hints = [
-  "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
-  "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
-  "Ask anything", "Ask Antigravity",
-];
 
 export const codexFooterRow = /^(?:gpt-[\w.-]+\b.*(?:\bcontext\b|\d+% left)|\? for shortcuts\b)/i;
 
 export function editorInput(cli: TerminalType, frame: Frame, steering = false, allowRunning = false) {
+  // The unbordered editor fallback must not override a working marker.
+  if (!steering && !allowRunning && queueWorking(cli, frame)) return;
   const ordinary = editorText(cli, frame, allowRunning);
   if (ordinary !== undefined) return ordinary;
   const lines = frame.lines.map(s => s.trim());
@@ -57,18 +54,6 @@ export function editorInput(cli: TerminalType, frame: Frame, steering = false, a
 export function idleQueueEditor(cli: TerminalType, frame: Frame) {
   if (!safeFrame(cli, frame)) return false;
   return emptyInput(cli, editorInput(cli, frame));
-}
-
-export function emptyInput(cli: TerminalType, text?: string) {
-  if (text === undefined) return false;
-  if (!text) return true;
-  if (cli === "codex") return ["Ask Codex to do anything", "Explain this codebase",
-    "Find and fix a bug in @filename", "Implement {feature}", "Summarize recent commits",
-    "Write tests for @filename", "Improve documentation in @filename"].includes(text);
-  if (cli === "claude") return /^Try "[^"]+"$/.test(text);
-  if (cli !== "agy") return false;
-  const prefix = text.replace(/(?:\.{3}|…)$/, "");
-  return hints.includes(text) || (prefix !== text && prefix.length >= 9 && hints.some(hint => hint.startsWith(prefix)));
 }
 
 const compact = (value: string) => value.replace(/\s+/g, "");
@@ -129,10 +114,11 @@ export async function steer(cli: TerminalType, text: string,
 
 /** Some remote panes only expose the live editor. A matching echo alone
  * could still be a draft. Require an active generation in the same frame. */
-export function workingReceipt(run: PromptQueue, frame: Frame) {
+export function workingReceipt(run: PromptQueue, frame: Frame, cli?: TerminalType) {
   const marker = receipt(run) + " ";
   return frame.bottom && frame.lines.some(line => line.includes(marker))
-    && frame.lines.slice(-8).some(line => /esc to (?:interrupt|cancel)|ctrl\+b to run in background/i.test(line));
+    && (cli ? hasWorkingMarker(cli, frame.lines) : frame.lines.slice(-18).some(line =>
+      /esc to (?:interrupt|cancel)|ctrl\+b to run in background/i.test(line)));
 }
 
 /** An IPC write finishing only means bytes were written. Require a live
@@ -171,8 +157,10 @@ export function liveQueueReply(run: PromptQueue, cli: TerminalType, frame: Frame
   while (end >= 0 && !(/^[─━═]{3,}$/u.test(lines[end]) && /^>(?:\s|$)/.test(lines[end + 1]))) end--;
   if (end < 0) return;
   for (let i = end - 1; i >= 0; i--) {
-    if (!lines[i].startsWith(marker) || !/^(?:DONE|BLOCKED|PASS|FAIL)$/.test(lines[i].slice(marker.length))) continue;
+    if (!lines[i].startsWith(marker) || !/^(?:DONE|BLOCKED|PASS|FAIL|PAUSED)$/.test(lines[i].slice(marker.length))) continue;
     const body = lines.slice(i, end).join("\n").split("\n┃ Auto is now the default agent mode")[0];
+    if (run.pauseRequested && lines[i] === marker + "PAUSED" && /^Handoff:/m.test(body))
+      return { role: "assistant" as const, phase: "final" as const, text: body.trim() };
     if (!/^Checks:/m.test(body) || !/^(?:Review|Result):/m.test(body)) return;
     return { role: "assistant" as const, phase: "final" as const, text: body.trim() };
   }

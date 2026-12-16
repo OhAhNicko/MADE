@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { changeCommand, changeLive, changeResult, editorText } from "../src/lib/composer-control.ts";
+import { changeCommand, changeLive, changeResult, editorText, modelChangeBlock } from "../src/lib/composer-control.ts";
 import { beforeClear, conversationTurns, withChatNotices } from "../src/lib/composer-turns.ts";
 import { mergeMessages, imageKey } from "../src/lib/composer-images.ts";
 import { codexFooter } from "../src/lib/cli-statusline.ts";
@@ -58,13 +58,33 @@ test("Claude and Antigravity require a matching acknowledgement", async () => {
   assert.equal(changeResult("agy", sonnet, [], ["Invalid model \"sonnet\""]), "rejected");
 });
 
+test("the paused list's double-chevron Codex footer keeps the current model across drafts and wrapped hints", async () => {
+  const screen = (value, model, ...hints) => frame(rule, "» " + value, rule,
+    model + " · Context 73% left · demo · main · Context 27%", "used · weekly 30% left · Standard", ...hints);
+  const initial = "GPT-6.3-Astra ultra";
+  const pasted = screen("[Pasted Content 1562 chars]", initial, "tab to queue message");
+  const footer = codexFooter(pasted.lines);
+  assert.deepEqual(footer.model, {id:"GPT-6.3-Astra",effort:"ultra"});
+  assert.equal(footer.percentLeft,73);
+  assert.equal(footer.rateLimitWeekly,70);
+  assert.match(modelChangeBlock("codex",pasted), /finishes this turn/);
+  assert.match(modelChangeBlock("codex",screen("[Pasted Content 1562 chars]",initial)), /draft/);
+  const ready = screen("Ask Codex to do anything",initial,"? for shortcuts");
+  assert.equal(modelChangeBlock("codex",ready),undefined);
+  const io = driver([ready,screen(command,initial),screen("", "GPT-6.3-Astra medium", "? for shortcuts")]);
+  assert.equal(await changeLive("codex",codex,io),"applied");
+  assert.deepEqual(io.writes, ["\x1b[200~"+command+"\x1b[201~", "\r"]);
+});
+
 test("busy dialogs, another draft and stale processes never receive automatic Enter", async () => {
   for (const before of [prompt(undefined, ["Working (2s · esc to interrupt)"]), prompt("Unsent draft"), { ...prompt(), bottom: false }, frame("› 1. Yes", "2. No", "Enter to confirm")]) {
     const io = driver([before]);
-    assert.equal(await changeLive("codex", codex, io), "unsupported");
+    const result = await changeLive("codex", codex, io);
+    assert.ok(result.blocked);
     assert.deepEqual(io.writes, []);
   }
-  for (const interrupted of [prompt(command + "x"), frame("Allow this command? [y/N]"), frame("› Yes", "No")]) {
+  for (const interrupted of [prompt(command + "x"), frame("Allow this command? [y/N]"), frame("› Yes", "No"),
+    frame(rule, "» " + command, rule, "tab to queue message")]) {
     const io = driver([prompt(), interrupted]);
     assert.equal(await changeLive("codex", codex, io), "review");
     assert.equal(io.writes.length, 1);

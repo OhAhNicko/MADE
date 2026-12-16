@@ -6,7 +6,7 @@ import "./prompt-images.css";
 
 interface Props {
   images?: PromptImage[];
-  number: number;
+  number?: number;
   disabled?: boolean;
   onRemove?: (id: string) => void;
 }
@@ -28,7 +28,7 @@ function Thumbnail({ image, label, disabled, onRemove }: {
       {url && <img src={url} alt={label} loading="lazy" draggable={false}/>}
     </button>
     {onRemove && <button className="mp-shot-remove" type="button" aria-label={"Remove " + label}
-      disabled={disabled} data-tooltip="Remove from this prompt" onClick={() => onRemove(image.id)}>
+      disabled={disabled} data-tooltip="Remove image" onClick={() => onRemove(image.id)}>
       <LuX aria-hidden size={12}/>
     </button>}
   </div>;
@@ -36,9 +36,10 @@ function Thumbnail({ image, label, disabled, onRemove }: {
 
 export default function PromptImages({images, number, disabled, onRemove}: Props) {
   if (!images?.length) return null;
-  return <div className="mp-shots" role="group" aria-label={"Images for prompt " + number}>
+  const target = number === undefined ? "this answer" : "prompt " + number;
+  return <div className="mp-shots" role="group" aria-label={"Images for " + target}>
     {images.map((image, i) => <Thumbnail key={image.id} image={image}
-      label={`image ${i+1} for prompt ${number}`} disabled={disabled} onRemove={onRemove}/>)}
+      label={`image ${i+1} for ${target}`} disabled={disabled} onRemove={onRemove}/>)}
   </div>;
 }
 

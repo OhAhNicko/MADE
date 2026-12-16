@@ -132,9 +132,9 @@ test("pause, resume, live steering and report retries keep the original history 
   const original = x.sent;
   await x.step(pauseQueue(x.run, "Manual"));
   assert.deepEqual(x.status(), ["sent", undefined, "sent"]);
+  const accepted = x.run.sent;
   await x.step(resumeQueue(x.run, target.sessionId));
-  await x.send();
-  await x.observe(x.echo());
+  assert.equal(x.run.sent, accepted);
   assert.deepEqual(x.status(), ["working", undefined, "working"]);
   await x.step(withQueueNote(x.run, "Select on focus.", 0));
   const text = steeringRequest(x.run);

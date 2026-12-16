@@ -4,6 +4,7 @@ import { inspectDialog } from "./composer-dialog.ts";
 import { loginPrompt } from "./cli-login.ts";
 import { matchesAgyChoice } from "./agy-models.ts";
 import { codexFooter } from "./cli-statusline.ts";
+import { hasWorkingMarker } from "./terminal-activity.ts";
 import { validSlug, type ModelChoice } from "./composer-models.ts";
 
 export type ChangeKind = "model" | "effort" | "speed";
@@ -60,11 +61,45 @@ export function editorText(cli: TerminalType, screen: Screen, allowRunning = fal
   }
 }
 
-function idle(cli: TerminalType, screen: Screen) {
-  const value = editorText(cli, screen);
-  return value !== undefined && (!value || (cli === "codex" && value === "Ask Codex to do anything")
-    || (cli === "claude" && /^Try "[^"]+"$/.test(value))
-    || (cli === "agy" && /^Ask (?:anything|Antigravity).*$/i.test(value)));
+export function editorWorking(cli: TerminalType, frame: Screen) {
+  if (hasWorkingMarker(cli, frame.lines)) return true;
+  // Keep the conservative cross-provider checks for mixed status lines.
+  if (/esc to (?:interrupt|cancel)|ctrl\+b to run in background|[↓↑]\s*[\d.,]+k?\s*tokens/i.test(frame.lines.slice(-18).join(" ")))
+    return true;
+  // Codex can redraw the spinner and the editor on different frames.
+  return cli === "codex" && frame.lines.filter(line => line.trim()).slice(-3)
+    .some(line => /^\s*(?:tab to queue(?: message)?|enter to steer)\b/i.test(line));
+}
+
+// Neon truncates its suggestion to fit narrow panes. Only accept prefixes
+// of known placeholders, and only if a truncation indicator is present.
+const hints = [
+  "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+  "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+  "Ask anything", "Ask Antigravity",
+];
+
+export function emptyInput(cli: TerminalType, text?: string) {
+  if (text === undefined) return false;
+  if (!text) return true;
+  if (cli === "codex") return ["Ask Codex to do anything", "Explain this codebase",
+    "Find and fix a bug in @filename", "Implement {feature}", "Summarize recent commits",
+    "Write tests for @filename", "Improve documentation in @filename"].includes(text);
+  if (cli === "claude") return /^Try "[^"]+"$/.test(text);
+  if (cli !== "agy") return false;
+  const prefix = text.replace(/(?:\.{3}|…)$/, "");
+  return hints.includes(text) || (prefix !== text && prefix.length >= 9 && hints.some(hint => hint.startsWith(prefix)));
+}
+
+/** Browsing is always safe. Keep a temporary lock on changes separate
+ * from a CLI that genuinely does not support a live switch. */
+export function modelChangeBlock(cli: TerminalType, screen: Screen) {
+  if (!screen.bottom) return "Scroll to the bottom of Terminal to change models.";
+  if (inspectDialog(screen.lines, cli).kind !== "none" || loginPrompt(cli, screen.lines, true))
+    return "Finish the open terminal prompt to change models.";
+  if (editorWorking(cli, screen)) return "You can change models when the agent finishes this turn.";
+  const text = editorText(cli, screen);
+  if (text !== undefined && !emptyInput(cli, text)) return "Check the unsent draft in Terminal before changing models.";
 }
 
 // Only new CLI acknowledgments count. Ignore earlier successes retained on
@@ -111,7 +146,7 @@ export function changeResult(cli: TerminalType, change: ModelChange, before: str
   if (added(new RegExp("^" + prefix + phrase + "\\s+[\u0060'\"]?(?:claude )?" + escaped + "(?=\\s|$|[.:\u0060'\"])", "gm"))) return "applied";
 }
 
-type Result = "applied" | "rejected" | "unsupported" | "review" | "cancelled";
+type Result = "applied" | "rejected" | "unsupported" | "review" | "cancelled" | { blocked: string };
 interface Transport {
   current: () => boolean;
   write: (keys: string) => void;
@@ -125,18 +160,20 @@ interface Transport {
 export async function changeLive(cli: TerminalType, change: ModelChange,
   { current, write, read, observed, pause = ms => new Promise(resolve => setTimeout(resolve, ms)) }: Transport): Promise<Result> {
   const command = changeCommand(cli, change);
-  if (!command) return "unsupported";
   const initial = observed?.();
   const before = await read().catch(() => null);
   if (!current()) return "cancelled";
-  if (!before || !idle(cli, before)) return "unsupported";
+  if (!before) return "review";
+  const blocked = modelChangeBlock(cli, before);
+  if (blocked) return { blocked };
+  if (!command || editorText(cli, before) === undefined) return "unsupported";
   write("\x1b[200~" + command + "\x1b[201~");
   for (let i = 0; i < 10; i++) {
     await pause(i === 0 && cli === "claude" ? 160 : 75);
     if (!current()) return "cancelled";
     const frame = await read().catch(() => null);
     if (!current()) return "cancelled";
-    if (!frame || inspectDialog(frame.lines, cli).kind !== "none") return "review";
+    if (!frame || editorWorking(cli, frame) || inspectDialog(frame.lines, cli).kind !== "none") return "review";
     if (editorText(cli, frame) !== command) continue;
     write("\r");
     for (let step = 0; step < 32; step++) {

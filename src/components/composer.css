@@ -197,13 +197,15 @@
   position: absolute; right: min(12cqw, 80px); bottom: 36px; z-index: 30;
   display: flex; flex-direction: column; width: min(416px, 100% - min(12cqw, 80px));
   /* Keep the search field still while filtering. Only the list scrolls. */
-  height: min(calc(var(--mc-model-count) * 36px + 78px), 100cqh - 85px);
+  max-height: calc(100cqh - 85px);
   border: 1px solid #313131; border-radius: 10px;
   background: #0c0c0c; box-shadow: 0 15px 40px #0006; overflow: hidden;
 }
 .mc-model-dialog label { display: flex; gap: 8px; align-items: center; padding: 0 11px; height: 36px; flex-shrink: 0; border-bottom: 1px solid #242424; color: var(--mc-dim); }
 .mc-model-dialog label input { flex: 1; min-width: 0; color: #eee; outline: none; background: transparent; }
-.mc-models { flex: 1; min-height: 0; overflow: auto; scrollbar-color: #444 transparent; scrollbar-width: thin; }
+.mc-model-lock { padding: 7px 11px; color: #bfbfbf; font-size: calc(12px * var(--mc-scale)); line-height: 1.4; background: #222; }
+.mc-model-dialog :is(button,input):disabled { opacity: .58; cursor: default; }
+.mc-models { height: calc(var(--mc-model-count) * 36px); min-height: 0; overflow: auto; scrollbar-color: #444 transparent; scrollbar-width: thin; }
 .mc-surface .mc-models button {
   display: flex; width: 100%; justify-content: space-between; padding: 0 11px; height: 36px; border-radius: 0; font-weight: 550; text-align: left;
 }

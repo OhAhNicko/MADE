@@ -5,13 +5,14 @@ import type { QueueController } from "../hooks/usePromptQueue";
 import type { ComposerState } from "../hooks/useMadeComposer";
 import { elapsedLabel } from "../lib/composer-activity";
 import { allowsPromptList } from "../lib/composer-permissions";
-import { heading, inReview, queueItem, queueProgress, queueReport, type ItemResult } from "../lib/prompt-queue";
+import { heading, inReview, pendingNotes, queueItem, queueProgress, queueReport, type ItemResult } from "../lib/prompt-queue";
 import { describeSuite, describeTask } from "../lib/queue-report";
 import type { ComposerLinkTarget } from "../lib/composer-links";
 import ComposerReply, { CopyMessage } from "./ComposerReply";
 import QueueFinalAnswer, { type PrepareChange } from "./QueueFinalAnswer";
 import { groupNotes, PromptClarification, QueueNotes } from "./QueueNotes";
 import { RunImages } from "./PromptImages";
+import { PromptSummary } from "./PromptListTitle";
 import { saveMarkdown } from "../lib/queue-markdown";
 import { confirmAction } from "../lib/prompt-modal";
 import "./queue.css";
@@ -44,16 +45,18 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
   }, [run?.id, active]);
   if (!run) return null;
   const review = inReview(run);
-  const waiting = !!run.retryAt && run.retryAt > now;
+  const pausing = active && !!run.pauseRequested;
+  const waiting = active && !pausing && !!run.retryAt && run.retryAt > now;
   const { updates, done, blocked } = queueProgress(run);
   const permitted = state.ready && allowsPromptList(state.permission);
-  const stage = waiting ? "Waiting" : !run.sent ? "Queued" : !run.received ? "Sending…"
+  const stage = pausing ? "Pausing" : waiting ? "Waiting" : !run.sent ? "Queued" : !run.received ? "Sending…"
     : run.mode === "report" ? "Reporting" : run.followUp || run.revisit !== undefined ? "Applying notes" : steps ? `${steps.done}/${steps.total} steps`
     : run.estimate != null ? `~${run.estimate}%` : "Working";
-  const activity = active && run.received && !notice && !waiting && (steps?.action || (action !== "Working…" && action));
+  const status = error || run.paused || notice || (pausing && "Progress saved. Wait for the agent to stop before closing MADE.");
+  const activity = active && run.received && !status && !waiting && (steps?.action || (action !== "Working…" && action));
   const runName = "prompt-report-" + run.id.slice(0, 8) + ".md";
   const title = run.ended ? (blocked || run.suite?.status !== "pass" ? "Needs review" : "Complete")
-    : run.paused ? "Paused" : review ? "Final tests" : "Prompt list";
+    : pausing ? "Pausing" : run.paused ? "Paused" : review ? "Final tests" : "Prompt list";
   async function exportReport(copy: boolean) {
     setMessage("");
     try {
@@ -77,9 +80,11 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
           (run?.sent ? " Check that the earlier turn has stopped." : ""),
         confirmLabel: "Resume here",
       })) return;
-    } else if (run?.sent && !await confirmAction({
+    } else if (run?.sent && !run.received && !await confirmAction({
       title: "Resume the unfinished turn?",
-      detail: "Check that the agent has stopped. MADE will ask it to inspect existing work and continue only the unfinished item.",
+      detail: run.mode === "report" && !pendingNotes(run)
+        ? "Check that the agent has finished and the input is empty. MADE will ask only for the missing report."
+        : "Check that the agent has stopped. MADE will ask it to inspect existing work and continue only the unfinished item.",
       confirmLabel: "Resume",
     })) return;
     queue.resume(queue.differentConversation);
@@ -90,7 +95,8 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
       <strong>{title}</strong>
       <span>{done}/{run.prompts.length} done{blocked ? ` · ${blocked} blocked` : ""}</span>
       <time>{elapsedLabel(run.started, run.ended ?? now)}</time>
-      {active ? <button aria-label="Pause queue" data-tooltip="Pause after this turn" onClick={queue.pause}><LuPause/></button>
+      {active ? <button aria-label="Pause queue" disabled={pausing}
+        data-tooltip={pausing ? "Waiting for the agent to stop" : "Pause at the next safe point"} onClick={queue.pause}><LuPause/></button>
         : <button aria-label="Dismiss checklist" data-tooltip="Keep in saved runs" onClick={() => queue.select(null)}><LuX/></button>}
     </header>
     <div className="mq-items">
@@ -110,11 +116,11 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
               return next;
             });
           } : undefined}>
-          <summary>
+          <PromptSummary text={text} number={i + 1}>
             {result?.status === "done" ? <LuCircleCheck className="mq-done" aria-label="Done"/> :
               result ? <LuCircleAlert className="mq-problem" aria-label="Blocked"/> :
               working ? <LuLoaderCircle className="mq-spin" aria-hidden/> : <LuCircle aria-label="Pending"/>}
-            <span title={text}>{heading(text)}</span>
+            <span>{heading(text)}</span>
             {!!imageIds?.length && <small className="mq-note-count" aria-label={imageIds.length + (imageIds.length === 1 ? " image" : " images")}>
               <LuImage aria-hidden/>{imageIds.length}
             </small>}
@@ -124,7 +130,7 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
             <small>{result ? (result.status === "blocked" ? "Blocked" : result.duration < 1000 ? "<1s" : elapsedLabel(0, result.duration))
               : current ? (active ? stage : "Paused") : updating ? "Update queued" : ""}</small>
             <LuChevronDown className="mq-chevron"/>
-          </summary>
+          </PromptSummary>
           <PromptDetail text={text} result={run.results[i]} links={links} runId={run.id} item={i}
             imageIds={expanded.has(i) ? imageIds : undefined}/>
           <PromptClarification item={i} run={run} notes={notes} addNote={queue.addNote}/>
@@ -150,12 +156,18 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
     <QueueNotes notes={general}/>
     <div role="status" aria-live="polite">
       {activity && <p>{activity}</p>}
-      {(run.paused || notice || error) && <p>{error || run.paused || notice}</p>}
+      {status && <p>{status}</p>}
       {waiting && <p>{run.retryReason} · Retry {run.retries}/{run.correction ? 1 : 2} at {new Date(run.retryAt!).toLocaleString()}</p>}
       {run.paused && queue.differentConversation && <p>Original conversation not verified. Resuming here requires confirmation.</p>}
       {run.paused && !permitted && <p>{!state.ready ? "Waiting for the agent to start." : "Choose Auto or Full access in Permissions before resuming."}</p>}
       {message && <p>{message}</p>}
     </div>
+    {run.paused && run.handoff && <div className="mq-notes">
+      <div data-ctx-surface="composer-chat" data-ctx-label={run.handoff}>
+        <small>Where the agent stopped</small>
+        <div>{run.handoff}</div>
+      </div>
+    </div>}
     {run.paused && run.unverified && <details>
       <summary>Unverified reply <LuChevronDown className="mq-chevron"/></summary>
       <div className="mq-detail">{run.unverified}</div>

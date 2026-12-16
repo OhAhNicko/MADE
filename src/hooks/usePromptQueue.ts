@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ComposerTarget } from "../components/ComposerPicker";
 import type { ChatMessage } from "../lib/composer-turns";
+import type { ActivityUpdate } from "../lib/composer-activity";
+import { queueWatch } from "../lib/queue-watch";
+import { isTerminalActive } from "../lib/terminal-activity";
 import { inspectDialog } from "../lib/composer-dialog";
 import { loginPrompt } from "../lib/cli-login";
 import { allowsPromptList } from "../lib/composer-permissions";
@@ -9,9 +12,10 @@ import { readDefaults } from "../lib/composer-launch";
 import type { ModelDefaults } from "../lib/composer-models";
 import { checkpoints, forgetQueue, publishQueue, runningPane, saveQueue, watchQueues } from "../lib/queue-checkpoints";
 import { acknowledgeQueue, activeQueue, attachNotes, blockMissingImages, dispatchTurn, missingQueueReply, newQueue, nextNoteIndex, observeQueue, pauseQueue, queueItem,
-  queueRequest, queueReplay, receipt, requiresConversationChoice, resumeQueue, retryQueue, steeringRequest, turnImages, withQueueNote,
+  pauseInstruction, queueRequest, queueReplay, receipt, recoverInterruptedTurn, requestPause, requiresConversationChoice,
+  resumeQueue, retryQueue, savedPause, steeringRequest, turnImages, withQueueNote,
   type PromptQueue, type QueueOptions } from "../lib/prompt-queue";
-import { canSteer, deliver, failureBanner, idleQueueEditor, liveQueueReply, recoverFailure, steer, workingReceipt,
+import { canSteer, deliver, failureBanner, idleQueueEditor, liveQueueReply, queueWorking, recoverFailure, steer, workingReceipt,
   type Frame, type QueueWriter } from "../lib/queue-transport";
 import { useQueueAwake } from "./useQueueAwake";
 import { addPaneNotification } from "../lib/pane-notifications";
@@ -56,9 +60,15 @@ export function usePromptQueue(target: Target) {
   const [run, setRun] = useState<PromptQueue | null>(() => previous(target));
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
+  const [workingTurn, setWorkingTurn] = useState<string>();
   const current = useRef(run);
+  const watch = useRef(queueWatch());
   const latest = useRef(target);
   const binding = useRef(state.isCurrent);
+  // Only a dispatch in this process can prove that a saved receipt belongs
+  // to the current PTY. Session ids survive an application restart.
+  const localTurn = useRef<string | undefined>(undefined);
+  const reconnect = useRef<string | undefined>(undefined);
   const banner = useRef<string | undefined>(undefined);
   const alive = useRef(false);
   const active = activeQueue(run);
@@ -69,6 +79,9 @@ export function usePromptQueue(target: Target) {
   useLayoutEffect(() => { latest.current = target; });
   useLayoutEffect(() => {
     alive.current = true;
+    watch.current = queueWatch();
+    localTurn.current = reconnect.current = undefined;
+    setWorkingTurn(undefined);
     const saved = previous(latest.current);
     current.current = saved;
     setRun(saved);
@@ -121,14 +134,20 @@ export function usePromptQueue(target: Target) {
     }
   }, [commit, state.isCurrent, state.permission, sessionId]);
 
-  const observe = useCallback((rows: readonly ChatMessage[], source: string, reset: boolean) => {
+  const observe = useCallback((rows: readonly ChatMessage[], source: string, reset: boolean,
+    activity: readonly ActivityUpdate[] = [], backgroundRunning?: boolean) => {
     const value = current.current;
-    if (!value?.sent || value.ended || source !== latest.current.sessionId ||
+    if (!value || (!value.sent && !value.pauseRequested) || value.ended || source !== latest.current.sessionId ||
         (value.sessionId && source !== value.sessionId)) return;
     // A replay starts with older user turns. Match the exact current receipt
     // before inspecting any of them, including after a reconnect.
     if (reset) rows = queueReplay(value, rows, latest.current.terminalType);
-    if (!rows.length) return;
+    const sameProcess = (localTurn.current === receipt(value) || (!!value.pauseRequested && !value.sent)) && binding.current();
+    watch.current.observe(value, latest.current.terminalType, rows, reset, activity, backgroundRunning, Date.now(), sameProcess);
+    // The model picker also needs to know about a live turn without a
+    // spinner, including after an unexpected loss of queue ownership.
+    setWorkingTurn(watch.current.working(value) ? receipt(value) : undefined);
+    if (!value.sent || !rows.length) return;
     // Providers sometimes record an error as a public final answer instead
     // of drawing a separate terminal banner. Only accept it after our echo.
     const last = rows[rows.length - 1];
@@ -152,9 +171,10 @@ export function usePromptQueue(target: Target) {
     let stopped = false;
     let timer: number;
     let idleSince = Date.now();
-    let waitingForReply = 0;
+    watch.current.resetIdle();
     let prepared: { ticket: string; paths: string[] } | undefined;
     let failedImages: string | undefined;
+    let pauseStatus = "";
     const waitingAlert = blockerAlert();
     let preference: { note: string; mode: ModelDefaults["queuedMessages"] } | undefined;
     const valid = () => !stopped && alive.current && activeQueue(current.current)
@@ -168,10 +188,12 @@ export function usePromptQueue(target: Target) {
       const io = latest.current;
       const cli = io.terminalType;
       const now = Date.now();
-      if (value.retryAt && value.retryAt > now) { idleSince = now; return; }
+      if (!value.pauseRequested && value.retryAt && value.retryAt > now) { idleSince = now; return; }
       const frame = await io.read().catch(() => null);
       if (!valid() || current.current !== value) return;
       if (!frame) {
+        idleSince = now;
+        watch.current.resetIdle();
         setNotice("Reconnecting to terminal…");
         return;
       }
@@ -184,9 +206,9 @@ export function usePromptQueue(target: Target) {
       const dialog = inspectDialog(frame.lines, cli);
       if (dialog.kind !== "none" || loginPrompt(cli, frame.lines, true)) {
         idleSince = now;
-        waitingForReply = 0;
+        watch.current.resetIdle();
         const same = () => valid() && current.current === value && !io.busy() && !io.state.isPasting();
-        if (dialog.kind === "question" && value.sent && value.received &&
+        if (!value.pauseRequested && dialog.kind === "question" && value.sent && value.received &&
             !value.choices?.some(c => c.item === queueItem(value) && c.question === dialog.question)) {
           const choice = await chooseRoutine(cli, frame, queueItem(value),
             { current: same, read: io.read, write: io.write });
@@ -202,11 +224,19 @@ export function usePromptQueue(target: Target) {
         return;
       }
       waitingAlert(false, now);
+      const working = queueWorking(cli, frame) || watch.current.working(value);
+      if (value.pauseRequested && !value.sent) {
+        // A public result or handoff was saved. Don't release ownership
+        // while a tool is still running or the editor has not returned.
+        if (!working && idleQueueEditor(cli, frame)) commit(savedPause(value), true);
+        else setNotice(working ? "Waiting for the agent to stop…" : "Waiting for an empty terminal input. Check Terminal.");
+        return;
+      }
       if (value.sent) {
         idleSince = now;
-        const idle = idleQueueEditor(cli, frame);
-        if (!idle) waitingForReply = 0;
-        if (!value.received && workingReceipt(value, frame)) {
+        const idle = !working && idleQueueEditor(cli, frame);
+        const quiet = watch.current.idleFor(value, idle && !isTerminalActive(io.terminalId), now);
+        if (!value.received && workingReceipt(value, frame, cli)) {
           commit(acknowledgeQueue(value));
           return;
         }
@@ -215,13 +245,25 @@ export function usePromptQueue(target: Target) {
           commit(recoverFailure(value, problem, now));
           return;
         }
-        const note = steeringRequest(value);
+        const stopping = value.pauseRequested && value.received && !pauseStatus && value.mode !== "report";
+        const note = stopping ? pauseInstruction(value) : steeringRequest(value);
         if (note && cli === "agy" && io.sessionId && io.backend !== "ssh" && preference?.note !== note) {
           const defaults = await readDefaults(cli, io.backend);
           if (!valid() || current.current !== value) return;
           preference = { note, mode: defaults?.queuedMessages };
         }
         if (note && io.sessionId && io.backend !== "ssh" && !io.busy() && !io.state.isPasting() && canSteer(cli, frame, preference?.mode)) {
+          if (stopping) {
+            const same = () => valid() && !!current.current?.pauseRequested && !!current.current.sent &&
+              receipt(current.current) === receipt(value);
+            const result = await steer(cli, note, { current: same, read: io.read, write: io.write }, preference?.mode);
+            if (!same()) return;
+            pauseStatus = result === "sent" ? "Asked the agent to stop at a safe point. Waiting for confirmation…"
+              : result === "review" ? "Check Terminal for an unsent pause request. Waiting for this turn to finish…"
+              : "Waiting for the current turn to finish…";
+            setNotice(pauseStatus);
+            return;
+          }
           const steering = nextNoteIndex(value);
           if (!commit({ ...value, steering })) return;
           const same = () => valid() && current.current?.steering === steering && receipt(current.current) === receipt(value);
@@ -237,25 +279,46 @@ export function usePromptQueue(target: Target) {
         // Give the local transcript time to finish writing after the editor
         // returns. A terminal capture can contain hard-wrapped paths and
         // commands even when the complete answer is just one poll away.
-        if (idle) waitingForReply ||= now;
-        if (io.backend === "ssh" || !io.sessionId || (idle && now - waitingForReply >= 3500)) {
+        if (idle && (io.backend === "ssh" || !io.sessionId || quiet >= 3500)) {
           const reply = liveQueueReply(value, cli, frame);
           if (reply) {
             const next = observeQueue(value, [reply], now, cli);
             if (next !== value) { commit(next); return; }
           }
         }
-        if (!value.received && now - value.sent > deliveryDelay) {
+        if (value.pauseRequested) {
+          if (quiet >= deliveryDelay) {
+            // No verified reply. Keep the item unfinished so Resume can
+            // inspect it, and never inject a report retry while pausing.
+            if (value.received) commit(pauseQueue(recoverInterruptedTurn(value),
+              "Progress saved. No final report was received. Resume will check unfinished work."), true);
+            else commit(pauseQueue(value, unconfirmed));
+          } else setNotice(pauseStatus || "Progress saved. Waiting for the current turn to finish…");
+          return;
+        }
+        if (reconnect.current === receipt(value)) {
+          // A fresh PTY can replay the previous user echo and an unfinished
+          // turn. Give the transcript and live editor time to reconcile.
+          if (quiet >= 6000) commit(recoverInterruptedTurn(value));
+          else setNotice("Checking the previous turn before continuing…");
+          return;
+        }
+        if (!value.received && quiet >= deliveryDelay) {
           commit(pauseQueue(value, unconfirmed));
           return;
         }
         // A missing log entry never counts as success. Ask for the report
         // only after delivery was acknowledged and the editor stayed idle.
-        if (idle && value.received && now - waitingForReply >= deliveryDelay) {
+        if (value.received && quiet >= deliveryDelay) {
           commit(missingQueueReply(value, now));
           return;
         }
         setNotice("");
+        return;
+      }
+      if (working || !frame.bottom) {
+        idleSince = now;
+        setNotice(working ? "Waiting for the current agent turn to finish…" : "Waiting for the live terminal view…");
         return;
       }
       if (io.busy() || io.state.isPasting() || !idleQueueEditor(cli, frame)) {
@@ -264,7 +327,7 @@ export function usePromptQueue(target: Target) {
         return;
       }
       banner.current = problem;
-      waitingForReply = 0;
+      watch.current.resetIdle();
       const expected = turnImages(value);
       let text: string;
       if (expected.length) {
@@ -296,14 +359,20 @@ export function usePromptQueue(target: Target) {
       const pending = dispatchTurn(value, Date.now());
       if (!commit(pending)) return;
       const ticket = receipt(pending);
+      localTurn.current = ticket;
       const same = () => valid() && !!current.current?.sent && receipt(current.current) === ticket;
-      const result = await deliver(cli, text, { read: io.read, write: io.write, current: same });
+      // Suppress a first paste if Pause won the race with read(). Finish
+      // verifying a paste already in flight so it cannot strand a draft.
+      const result = await deliver(cli, text, { read: io.read, current: same,
+        write: keys => current.current?.pauseRequested && keys !== "\r" ? false : io.write(keys) });
       if (!same()) return;
       // The user can add a note while the PTY is redrawing. Keep it on
       // every exit, including a failed transport or a late approval.
       const updated = current.current!;
-      if (result === "sent") {
+      if (result === "sent" || updated.received) {
         io.onSubmit(value.prompts[queueItem(value)] ?? "Prompt list · Final verification");
+      } else if (updated.pauseRequested && (result === "busy" || result === "failed")) {
+        commit(savedPause(attachNotes(value, updated.notes)), true);
       } else if (result === "busy") {
         commit(attachNotes(value, updated.notes));
       } else if (result === "failed") {
@@ -337,6 +406,8 @@ export function usePromptQueue(target: Target) {
   const savedRuns = useCallback(() => checkpoints(scope), [scope]);
   return {
     run, active, power, notice, error, observe,
+    replayTurn: active && run.sent && reconnect.current === receipt(run) ? reconnect.current : undefined,
+    turnWorking: !!run?.sent && run.sessionId === sessionId && workingTurn === receipt(run) && binding.current(),
     addNote: (text: string, item?: number) => {
       const saved = current.current;
       if (!activeQueue(saved) || saved.id !== run?.id || !binding.current()
@@ -359,15 +430,18 @@ export function usePromptQueue(target: Target) {
       return false;
     },
     pause: () => {
-      if (activeQueue(current.current))
-        commit(pauseQueue(current.current, "Paused. The current agent turn can still finish."), true);
+      if (activeQueue(current.current) && !current.current.pauseRequested)
+        commit(requestPause(current.current), true);
     },
     differentConversation: !!run && requiresConversationChoice(run, sessionId),
     resume: (confirmed = false) => {
       const saved = current.current;
       if (!saved || saved.ended || saved !== run || latest.current.sessionId !== sessionId || !state.isCurrent()) return false;
       if (requiresConversationChoice(saved, sessionId) && !confirmed) return false;
-      return arm(resumeQueue(saved, sessionId, Date.now(), confirmed));
+      const next = resumeQueue(saved, sessionId, Date.now(), confirmed);
+      reconnect.current = next.sent && (localTurn.current !== receipt(next) || !binding.current())
+        ? receipt(next) : undefined;
+      return arm(next);
     },
     saved: savedRuns,
     select: (snapshot: PromptQueue | null) => {

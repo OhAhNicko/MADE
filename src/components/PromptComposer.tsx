@@ -450,17 +450,18 @@ export default function PromptComposer({
    * Submitting became asynchronous when `@`-references arrived: the text stays
    * in the textarea across the resolve, so a second Enter — trivially produced
    * by key auto-repeat — re-read it and sent the whole prompt to the CLI again.
-   * A ref rather than state on purpose: this must be visible to the very next
-   * keydown, and a re-render is neither needed nor fast enough.
+   * The ref guards the next keydown synchronously. State also releases
+   * toolbar controls on early exits that would otherwise never render.
    */
   const submitInFlightRef = useRef(false);
+  const [submitting, setSubmitting] = useState(false);
   const queue = usePromptQueue({
     scope: listKey, terminalId, terminalType, workingDir, serverId, backend, sessionId, state, read, write, onSubmit,
     busy: () => submitInFlightRef.current || modelBusy || state.permissionBusy || signingIn,
   });
   const permissionTarget = {
     terminalId, terminalType, state, sessionId, read, write, openTerminal: showTerminal,
-    blocked: queue.active || waiting || submitInFlightRef.current, onError: setAttachmentError,
+    blocked: queue.active || waiting || submitting, onError: setAttachmentError,
   };
   const promptLineIdxRef = useRef(-1); // last known prompt line for re-scanning
   const submittedLineIdxRef = useRef(-1); // line to skip after submit (old echoed >)
@@ -1972,6 +1973,7 @@ export default function PromptComposer({
   }
 
   async function submit(direct?: { text: string; ref?: PromptRef }) {
+    if (queue.run?.pauseRequested) return;
     const ta = textareaRef.current;
     if (!ta) return;
     const original = ta.value;
@@ -1996,6 +1998,7 @@ export default function PromptComposer({
     // The flag goes up AFTER the empty check so pressing Enter on an empty
     // composer stays the no-op it has always been.
     submitInFlightRef.current = true;
+    setSubmitting(true);
     try {
       if (control) {
         await runCliControl(control, original);
@@ -2189,6 +2192,7 @@ export default function PromptComposer({
       return true;
     } finally {
       submitInFlightRef.current = false;
+      setSubmitting(false);
     }
   }
 
@@ -2993,7 +2997,8 @@ export default function PromptComposer({
       <div className={docked ? "mc-entry" : undefined} style={docked ? undefined : { flex: 1, position: "relative", minWidth: 0, top: isAntigravity ? 4 : isCodex ? 4 : 0 }}>
         <textarea
           aria-label="Message"
-          placeholder={docked && !effectiveGhost ? (queue.active ? "Add a note to this run…" : "Ask anything, @ or /") : undefined}
+          placeholder={docked && !effectiveGhost ? (queue.run?.pauseRequested ? "Waiting for the agent to stop…"
+            : queue.active ? "Add a note to this run…" : "Ask anything, @ or /") : undefined}
           ref={textareaRef}
           value={value}
           onChange={(e) => {
@@ -3498,16 +3503,24 @@ export default function PromptComposer({
         <div className="mc-send-tools">
           <ComposerPicker key={JSON.stringify([terminalType, backend, serverId])} serverId={serverId} isTabActive={isTabActive}
             liveModel={agy?.model ?? live?.model} liveFast={live?.fast}
-            {...{ sessionId, backend, terminalId, terminalType, context, state, read, write }}
-            blocked={queue.active || waiting || submitInFlightRef.current} onBusy={setModelBusy} onError={setAttachmentError}
+            {...{ sessionId, backend, terminalId, terminalType, context, state, read, write, screen }}
+            blocked={queue.run?.pauseRequested ? "You can change models when the agent stops."
+              : queue.active ? "Pause the prompt list to change models."
+              : queue.turnWorking ? "You can change models when the agent finishes this turn."
+              : modelBusy ? "Changing model settings…"
+              : state.permissionBusy ? "Changing permissions…"
+              : submitting || sendingCommand ? "Waiting for the current message to send…"
+              : signingIn ? "Sign in to change models." : undefined}
+            onBusy={setModelBusy} onError={setAttachmentError}
             onChange={text => notifyChat.current?.(text)}/>
           <ComposerMeter kind="context" lines={tokens ? [tokens] : []}/>
           <button className="mc-voice" aria-label="Voice typing" data-tooltip="Use Windows voice typing (Win+H)" onClick={() => {
             textareaRef.current?.focus(); setAttachmentError("Press Win+H to dictate into the message field.");
           }}><LuMic size={15}/></button>
           <button className="mc-send" aria-label={queue.active ? "Send note" : "Send"} onClick={() => void submit()}
-            data-tooltip={queue.active ? "Clarify the current task and remaining prompts" : undefined}
-            disabled={queue.active ? !state.ready || (!value.trim() && !localImages.length)
+            data-tooltip={queue.run?.pauseRequested ? "Waiting for the agent to stop"
+              : queue.active ? "Clarify the current task and remaining prompts" : undefined}
+            disabled={queue.active ? !!queue.run?.pauseRequested || !state.ready || (!value.trim() && !localImages.length)
               : !isHistoryCommand(value, chat, ticketPane) && (!state.ready || waiting || (!value.trim() && !localImages.length))}>
             <LuArrowUp size={17}/>
           </button>

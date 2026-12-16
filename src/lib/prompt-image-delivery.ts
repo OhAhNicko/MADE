@@ -6,7 +6,7 @@ import { pngData, type PromptImage } from "./prompt-images";
 import { runImages } from "./prompt-library-db";
 import { toWslPath } from "./terminal-config";
 
-interface ImageTarget {
+export interface ImageTarget {
   terminalId: string;
   backend: TerminalBackend;
   serverId?: string;
@@ -35,6 +35,10 @@ async function prepare(image: PromptImage, current: () => boolean) {
 
 export async function imagePaths(runId: string, item: number, expected: string[], target: ImageTarget, current: () => boolean) {
   const images = await readPromptImages(runId, item, expected);
+  return prepareImagePaths(images, target, current);
+}
+
+export async function prepareImagePaths(images: PromptImage[], target: ImageTarget, current: () => boolean) {
   const paths: string[] = [];
   for (const image of images) {
     if (!current()) return;
@@ -48,6 +52,7 @@ export async function imagePaths(runId: string, item: number, expected: string[]
       if (!serverId || serverId !== target.serverId) throw new Error("The SSH destination changed.");
       path = await resolveImagePath(saved.path, "clipboard", target.terminalId);
     } else if (target.backend === "wsl") path = toWslPath(saved.path);
+    if (!current()) return;
     if (!path || paths.includes(path)) throw new Error("Could not prepare a distinct image file.");
     paths.push(path);
   }

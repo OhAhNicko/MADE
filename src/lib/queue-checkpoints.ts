@@ -33,6 +33,9 @@ function validRef(ref: { id: string; version: number }) {
 function valid({ run, pane }: Checkpoint) {
   return typeof pane === "string" && run && /^[a-f0-9-]{36}$/.test(run.id)
     && (run.sessionId === undefined || typeof run.sessionId === "string")
+    && (run.pauseRequested === undefined || typeof run.pauseRequested === "boolean")
+    && (run.pauseReceipt === undefined || (typeof run.pauseReceipt === "string" && /^MQ-[a-f0-9]{8}-\d+-\d+$/.test(run.pauseReceipt)))
+    && (run.handoff === undefined || (typeof run.handoff === "string" && run.handoff.length <= 4000 && !listError(run.handoff)))
     && (run.correction === undefined || (typeof run.correction === "string" && !listError(run.correction)))
     && (run.choices === undefined || (Array.isArray(run.choices) && run.choices.every(c =>
       Number.isInteger(c?.item) && typeof c.question === "string" && typeof c.selected === "string"
@@ -81,8 +84,10 @@ export function checkpoints(scope: string, storage: Storage = localStorage) {
       if (!row || !valid(row) || key !== prefix(scope) + row.run.id) continue;
       row.runningIn = runningPane(row.run.id);
       if (row.run.suite) row.run.suite = verifiedSuite(row.run.suite);
-      if (!row.runningIn && !row.run.ended && !row.run.paused)
+      if (!row.runningIn && !row.run.ended && !row.run.paused) {
+        row.run.pauseRequested = undefined;
         row.run.paused = "Saved checkpoint. Review the current item before resuming.";
+      }
       saved.push(row);
     } catch { /* An incomplete entry must not hide other intact runs. */ }
   }

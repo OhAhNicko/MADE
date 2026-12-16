@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { inspectDialog } from "../src/lib/composer-dialog.ts";
-import { codexCard, questionButtonLabel, sendQuestionAction } from "../src/lib/codex-questions.ts";
+import { answerWithImages, codexCard, questionButtonLabel, questionKey, sendQuestionAction } from "../src/lib/codex-questions.ts";
 import { idleQueueEditor, canSteer } from "../src/lib/queue-transport.ts";
 import { editorText } from "../src/lib/composer-control.ts";
 
@@ -112,4 +112,52 @@ test("clipped or remapped options, an edited answer and PTY replacement cannot a
   b.current=()=>!b.keys.length;
   assert.equal(await sendQuestionAction(parse(first()),{index:1},b),false);
   assert.deepEqual(b.keys,["\x1b[B"]);
+});
+
+test("pasted screenshots follow only the current answer, including an image alone or a preset", async () => {
+  const paths = ["/mnt/c/Users/Test User/AppData/Local/Temp/made/clipboard-1234.png", "/tmp/b.png"];
+  const attach = async answer => answerWithImages(answer, paths);
+  assert.equal(questionButtonLabel(parse(first()), "", true), "Submit");
+  assert.notEqual(questionKey({...parse(first()), count:2}), questionKey({...parse(first()), count:2, page:2}));
+  for (const [before, action, label] of [[typed(), {text:""}, ""], [first(), {text:"This layout"}, "This layout "],
+    [first(), {index:0}, "Both (Recommended) "]]) {
+    const text = label + 'View images "' + paths[0] + '" "' + paths[1] + '"';
+    const echo = parse(before).options.length ? first(2,text) : typed(text);
+    // Narrow panes can wrap both between words and in the middle of a path.
+    const redraw = frame(...echo.lines.flatMap(row => row.includes(paths[0])
+      ? row.replace("images ", "images\n       ").replace("Temp/made", "Temp/ma\n       de").split("\n") : [row]));
+    const a = io(before,before,redraw);
+    assert.ok(await sendQuestionAction(parse(before), action, {...a,attach}));
+    assert.deepEqual(a.keys, ["\x1b[200~"+text+"\x1b[201~", "\r"]);
+  }
+});
+
+test("image replies fail closed on stale questions, file errors and altered or clipped echoes", async () => {
+  const before = first();
+  const card = parse(before);
+  const paths = ["C:\\Temp\\clipboard-1234.png"];
+  const action = { text:"Use example A" };
+  const attach = async text => answerWithImages(text,paths);
+  for (const stale of [queued, typed(), first(1), first(2,"A draft"), {...before, bottom:false}]) {
+    const a = io(stale);
+    assert.equal(await sendQuestionAction(card, action, {...a,attach:assert.fail}), false);
+    assert.deepEqual(a.keys, []);
+    const b = io(before,stale);
+    assert.equal(await sendQuestionAction(card, action, {...b,attach}), false);
+    assert.deepEqual(b.keys, []);
+  }
+  const c = io(before);
+  assert.equal(await sendQuestionAction(card, action, {...c, attach:async()=>undefined}), false);
+  assert.deepEqual(c.keys, []);
+  const expected = await attach(action.text);
+  for (const changed of [expected.replace("1234", "1235"), expected.replace("example", "exam ple"),
+    expected.slice(0,-4)+"…",action.text]) {
+    const d = io(before,before,first(2,changed));
+    assert.equal(await sendQuestionAction(card, action, {...d,attach}), false);
+    assert.deepEqual(d.keys, ["\x1b[200~"+expected+"\x1b[201~"]);
+  }
+  for (const bad of [[], [""], ['a"b'], ["a\nb"], ["a\x1b[201~"]]) {
+    assert.throws(() => answerWithImages("OK",bad));
+  }
+  assert.throws(() => answerWithImages("x".repeat(4096),paths));
 });

@@ -15,7 +15,21 @@ const review = {kind: "codex-review"} as const;
 const nextKey = "\x1b[1;2D";
 const prevKey = "\x1b[1;2C";
 
-export function codexCard(lines: readonly string[]): CodexCard | undefined {
+// A long file path can wrap mid-word. Only a physical line break may
+// account for a missing space. Never normalize the rest of the answer.
+function readDraft(rows: string[], expected?: string) {
+  const draft = rows.join(" ");
+  if (!expected || rows.length < 2 || draft === expected) return draft;
+  let offset = 0;
+  for (const row of rows) {
+    if (expected[offset] === " ") offset++;
+    if (!expected.startsWith(row, offset)) return draft;
+    offset += row.length;
+  }
+  return offset === expected.length ? expected : draft;
+}
+
+export function codexCard(lines: readonly string[], expectedDraft?: string): CodexCard | undefined {
   let start = lines.length - 1;
   while (start >= 0 && !header.test(lines[start].trim())) start--;
   if (start < 0) return;
@@ -73,6 +87,7 @@ export function codexCard(lines: readonly string[]): CodexCard | undefined {
   const options: string[] = [];
   let draft = "";
   if (split >= 0) {
+    let lastOption = split;
     for (let i = split; i < end; i++) {
       if (!rows[i]) continue;
       const match = option.exec(rows[i]);
@@ -86,6 +101,7 @@ export function codexCard(lines: readonly string[]): CodexCard | undefined {
         if (selected !== -1) return review;
         selected = options.length;
       }
+      lastOption = i;
       options.push(match[3]);
     }
     if (selected < 0 || options.length < 2) return review;
@@ -93,13 +109,13 @@ export function codexCard(lines: readonly string[]): CodexCard | undefined {
     const placeholder = options.some(s => /^other$/i.test(s)) ? "Other (write an answer)" : "Other";
     if (last !== placeholder) {
       if (selected !== options.length) return review;
-      draft = last;
+      draft = readDraft([option.exec(rows[lastOption])![3], ...rows.slice(lastOption+1,end)], expectedDraft);
     }
   } else {
     // A free-text-only question has one input block below its heading.
     split = end - 1;
     while (split > first && rows[split - 1]) split--;
-    draft = rows.slice(split,end).join(" ");
+    draft = readDraft(rows.slice(split,end), expectedDraft);
     if (draft === "Type your answer") draft = "";
     if (rows.slice(first,end).some(s => /^[›»]/u.test(s))) return review;
   }
@@ -109,25 +125,39 @@ export function codexCard(lines: readonly string[]): CodexCard | undefined {
 }
 
 export const questionKey = (q: CodexQuestion) => JSON.stringify([q.title,q.options,q.page,q.count]);
-export function questionButtonLabel(card: CodexQuestion, draft: string) {
-  return draft.trim() ? "Submit" : card.page === card.count ? "Skip and submit" : "Skip";
+export function questionButtonLabel(card: CodexQuestion, draft: string, hasImages = false) {
+  return draft.trim() || hasImages ? "Submit" : card.page === card.count ? "Skip and submit" : "Skip";
 }
 export type QuestionAction = "open" | "previous" | "next" | "skip" | { index: number } | { text: string };
+
+// The follow-up editor accepts a single text answer. A separate paste
+// into the normal composer would go to a different turn.
+export function answerWithImages(answer: string, paths: string[]) {
+  if (!paths.length || paths.some(path => !path.trim() || path.includes('"') || unsafe.test(path)))
+    throw new Error("Could not prepare the image references.");
+  const text = [answer.trim(), paths.length === 1 ? "View image" : "View images",
+    ...paths.map(path => '"' + path + '"')].filter(Boolean).join(" ");
+  if (unsafe.test(answer)) throw new Error("Use a single line of plain text for your reply.");
+  if (text.length > 4096) throw new Error("Shorten the answer or remove an image to fit the question editor.");
+  return text;
+}
+
 interface Transport {
   read: () => Promise<{ lines: string[]; bottom: boolean }>;
   write: (keys: string) => boolean | Promise<boolean>;
   current: () => boolean;
   pause?: () => Promise<void>;
+  attach?: (answer: string) => Promise<string | undefined>;
 }
 
 /** Each operation must still refer to the displayed question. Never assume
  * a delay means the CLI moved, accepted a paste, or is ready for Enter. */
 export async function sendQuestionAction(card: CodexCard, action: QuestionAction,
-  {read,write,current,pause = () => new Promise(resolve => setTimeout(resolve,80))}: Transport) {
-  async function fresh() {
+  {read,write,current,pause = () => new Promise(resolve => setTimeout(resolve,80)),attach}: Transport): Promise<boolean> {
+  async function fresh(expected?: string) {
     if (!current()) return;
     const frame = await read().catch(() => null);
-    return frame?.bottom && current() ? codexCard(frame.lines) : undefined;
+    return frame?.bottom && current() ? codexCard(frame.lines, expected) : undefined;
   }
   const live = await fresh();
   if (!live || !current()) return false;
@@ -141,8 +171,15 @@ export async function sendQuestionAction(card: CodexCard, action: QuestionAction
   if (action === "skip") return !live.draft && await write("\x1d");
   if (typeof action === "string" || live.draft) return false;
 
+  if ("index" in action && (!Number.isInteger(action.index) || action.index < 0 || action.index >= live.options.length)) return false;
+  if (attach) {
+    // Validate the question before creating or uploading images, then
+    // check it again after this potentially slow operation before typing.
+    const text = await attach("index" in action ? live.options[action.index] : action.text);
+    if (!text || !current()) return false;
+    return sendQuestionAction(card, {text}, {read,write,current,pause});
+  }
   if ("index" in action) {
-    if (!Number.isInteger(action.index) || action.index < 0 || action.index >= live.options.length) return false;
     const delta = action.index - live.selected;
     if (!delta) return await write("\r");
     if (!await write((delta < 0 ? "\x1b[A" : "\x1b[B").repeat(Math.abs(delta)))) return false;
@@ -154,7 +191,7 @@ export async function sendQuestionAction(card: CodexCard, action: QuestionAction
   }
   for (let i = 0; i < 15; i++) {
     await pause();
-    const after = await fresh();
+    const after = await fresh("text" in action ? action.text.trim() : undefined);
     if (!after || !current()) return false;
     if (after.kind === "codex-review") continue;
     if (after.kind !== "codex-question" || questionKey(after) !== questionKey(card)) return false;
