@@ -3,6 +3,7 @@ import { LuArrowUpRight, LuPin } from "react-icons/lu";
 import { projectKey, type LibraryInput, type Project } from "../lib/prompt-library";
 import { templateVariables } from "../lib/prompt-workspace";
 import { heading } from "../lib/prompt-queue";
+import PromptImages from "./PromptImages";
 
 export type ProjectChoice = { key: string; project: Project | null; label: string };
 export function PromptForm({ initial, title, projects, folders, busy, onSave, onCancel }: {
@@ -38,12 +39,17 @@ export function PromptForm({ initial, title, projects, folders, busy, onSave, on
           <datalist id={listId}>{folders.map(name => <option key={name} value={name}/>)}</datalist>
         </label>
       </div>
-      {form.prompts.map((text,i) => <label key={i}>
-        {form.kind === "list" ? "Prompt " + (i + 1) : "Prompt"}
-        <textarea aria-label={form.kind === "list" ? "Prompt " + (i + 1) : "Prompt"}
-          value={text} rows={form.kind === "list" ? 3 : 6} placeholder="Describe the task…"
-          onChange={e => setForm({...form, prompts:form.prompts.map((p,j) => i === j ? e.target.value : p)})}/>
-      </label>)}
+      {form.prompts.map((text,i) => <div key={i} className="mp-prompt-body">
+        <label>
+          {form.kind === "list" ? "Prompt " + (i + 1) : "Prompt"}
+          <textarea aria-label={form.kind === "list" ? "Prompt " + (i + 1) : "Prompt"}
+            value={text} rows={form.kind === "list" ? 3 : 6} placeholder="Describe the task…"
+            onChange={e => setForm({...form, prompts:form.prompts.map((p,j) => i === j ? e.target.value : p)})}/>
+        </label>
+        <PromptImages images={form.images?.[i]} number={i+1} disabled={busy}
+          onRemove={id => setForm({...form, images:form.images?.map((row, j) => i === j ? row.filter(image => image.id !== id) : row)})}/>
+      </div>)}
+      {form.images?.some(row => row.length > 0) && <small>Images are saved with this list on this device.</small>}
       <small>{names.length ? "Variables · " + names.join(", ") : "Use {{feature}} to fill in a value each time."}</small>
     </div>
     <div className="mp-actions">

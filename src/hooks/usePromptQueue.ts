@@ -8,8 +8,8 @@ import { sessionPermission } from "../lib/session-permissions";
 import { readDefaults } from "../lib/composer-launch";
 import type { ModelDefaults } from "../lib/composer-models";
 import { checkpoints, forgetQueue, publishQueue, runningPane, saveQueue, watchQueues } from "../lib/queue-checkpoints";
-import { acknowledgeQueue, activeQueue, attachNotes, dispatchTurn, missingQueueReply, newQueue, nextNoteIndex, observeQueue, pauseQueue, queueItem,
-  queueRequest, queueReplay, receipt, requiresConversationChoice, resumeQueue, retryQueue, steeringRequest, withQueueNote,
+import { acknowledgeQueue, activeQueue, attachNotes, blockMissingImages, dispatchTurn, missingQueueReply, newQueue, nextNoteIndex, observeQueue, pauseQueue, queueItem,
+  queueRequest, queueReplay, receipt, requiresConversationChoice, resumeQueue, retryQueue, steeringRequest, turnImages, withQueueNote,
   type PromptQueue, type QueueOptions } from "../lib/prompt-queue";
 import { canSteer, deliver, failureBanner, idleQueueEditor, liveQueueReply, recoverFailure, steer, workingReceipt,
   type Frame, type QueueWriter } from "../lib/queue-transport";
@@ -18,6 +18,9 @@ import { addPaneNotification } from "../lib/pane-notifications";
 import { blockerAlert, chooseRoutine, queueAlert, type QueueAlert } from "../lib/queue-events";
 import { library } from "../lib/prompt-library";
 import { trackPromptRun } from "../lib/prompt-activity";
+import { validImages, type PromptImage } from "../lib/prompt-images";
+import { runImages } from "../lib/prompt-library-db";
+import { imagePaths } from "../lib/prompt-image-delivery";
 
 interface Target extends Pick<ComposerTarget, "terminalType" | "terminalId" | "state" | "sessionId" | "backend"> {
   scope: string;
@@ -150,6 +153,8 @@ export function usePromptQueue(target: Target) {
     let timer: number;
     let idleSince = Date.now();
     let waitingForReply = 0;
+    let prepared: { ticket: string; paths: string[] } | undefined;
+    let failedImages: string | undefined;
     const waitingAlert = blockerAlert();
     let preference: { note: string; mode: ModelDefaults["queuedMessages"] } | undefined;
     const valid = () => !stopped && alive.current && activeQueue(current.current)
@@ -260,8 +265,35 @@ export function usePromptQueue(target: Target) {
       }
       banner.current = problem;
       waitingForReply = 0;
-      const text = queueRequest(value);
-      const pending = dispatchTurn(value, now);
+      const expected = turnImages(value);
+      let text: string;
+      if (expected.length) {
+        const key = receipt(value);
+        const stillHere = () => valid() && current.current !== null && receipt(current.current) === key &&
+          latest.current.scope === io.scope && latest.current.terminalId === io.terminalId;
+        try {
+          if (prepared?.ticket !== key) {
+            setNotice("Preparing images for prompt " + (queueItem(value) + 1) + "…");
+            const paths = await imagePaths(value.id, queueItem(value), expected, io, stillHere);
+            if (!paths || !stillHere()) return;
+            prepared = { ticket: key, paths };
+          }
+          // A note may have arrived while preparing the files. Rebuild the
+          // request on the next tick without uploading them a second time.
+          if (current.current !== value || io.busy() || io.state.isPasting()) return;
+          text = queueRequest(value, prepared.paths);
+        } catch {
+          if (!stillHere() || current.current !== value) return;
+          if (failedImages === key) commit(blockMissingImages(value, Date.now()));
+          else {
+            failedImages = key;
+            prepared = undefined;
+            setNotice("Retrying image preparation…");
+          }
+          return;
+        }
+      } else text = queueRequest(value);
+      const pending = dispatchTurn(value, Date.now());
       if (!commit(pending)) return;
       const ticket = receipt(pending);
       const same = () => valid() && !!current.current?.sent && receipt(current.current) === ticket;
@@ -313,7 +345,19 @@ export function usePromptQueue(target: Target) {
       }
       return commit(withQueueNote(saved, text, item));
     },
-    start: (prompts: string[], options: QueueOptions) => arm(newQueue(prompts, options, sessionId)),
+    start: async (prompts: string[], options: QueueOptions, images?: PromptImage[][]) => {
+      const next = newQueue(prompts, options, sessionId);
+      if (!images) return arm(next);
+      if (!validImages(images, prompts.length)) throw new Error("Check the prompt images before starting.");
+      next.imageIds = images.map(row => row.map(image => image.id));
+      await runImages.save(next.id, images);
+      if (alive.current && latest.current.scope === scope && latest.current.sessionId === sessionId &&
+          latest.current.terminalId === terminalId && allowsPromptList(latest.current.state.permission) && arm(next)) return true;
+      // When checkpoint storage failed, the paused in-memory run still
+      // owns the attachments and can resume after the user frees space.
+      if (current.current?.id !== next.id) await runImages.remove(next.id);
+      return false;
+    },
     pause: () => {
       if (activeQueue(current.current))
         commit(pauseQueue(current.current, "Paused. The current agent turn can still finish."), true);
@@ -343,10 +387,12 @@ export function usePromptQueue(target: Target) {
       setError("");
       setNotice("");
     },
-    forget: (id: string) => {
+    forget: async (id: string) => {
       if (runningPane(id)) return;
+      const hasImages = savedRuns().some(row => row.run.id === id && row.run.imageIds);
       forgetQueue(scope, id);
       if (current.current?.id === id) { current.current = null; setRun(null); }
+      if (hasImages) await runImages.remove(id);
     },
   };
 }

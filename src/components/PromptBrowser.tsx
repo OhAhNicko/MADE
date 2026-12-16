@@ -7,6 +7,7 @@ import { projectKey, type LibraryItem, type Project, type SentPrompt, type SentQ
 import { useSentPrompts } from "../hooks/useSentPrompts";
 import { runningPane } from "../lib/queue-checkpoints";
 import { selectPrompts } from "../lib/prompt-workspace";
+import PromptImages from "./PromptImages";
 
 export type Entry = LibraryItem | SentPrompt;
 export const entryTitle = (entry: Entry) => "kind" in entry ? entry.title : entry.text.trim().split("\n", 1)[0].slice(0, 140);
@@ -204,7 +205,8 @@ export default function PromptBrowser({ tab, entries, project, projectName, term
         const title = entryTitle(entry);
         const isList = item?.kind === "list";
         const selectedIndex = chosen.findIndex(row => row.id === id);
-        const meta = [item?.folder, isList && item.prompts.length + " prompts", sent?.source === "legacy" ? "Earlier history"
+        const images = item?.images?.reduce((total, row) => total + row.length, 0) ?? 0;
+        const meta = [item?.folder, isList && item.prompts.length + " prompts", images && images + (images === 1 ? " image" : " images"), sent?.source === "legacy" ? "Earlier history"
           : scope === "*" && projectName(entry.project), sent && agentLabel(sent.agent), sent && time(sent.at)].filter(Boolean).join(" · ");
         const isOpen = expanded === id;
         const canSend = !isList && !occupied && !/^\s*\//.test(entryText(entry)[0]);
@@ -264,7 +266,10 @@ export default function PromptBrowser({ tab, entries, project, projectName, term
           </div>
           {isOpen && <div className="mp-preview">
             {item && <small>{statusLabel(item)}</small>}
-            {entryText(entry).map((text,i) => <div key={i}>{isList && <small>Prompt {i + 1}</small>}<pre>{text}</pre></div>)}
+            {entryText(entry).map((text,i) => <div key={i}>
+              {isList && <small>Prompt {i + 1}</small>}<pre>{text}</pre>
+              <PromptImages images={item?.images?.[i]} number={i+1}/>
+            </div>)}
             <div className="mp-actions">
               {item && <>
                 <button disabled={busy} onClick={() => act("edit",id)}>Edit</button>

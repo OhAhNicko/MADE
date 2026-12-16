@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useState } from "react";
-import { LuCheck, LuChevronDown, LuCircle, LuCircleAlert, LuCircleCheck, LuDownload, LuCopy, LuLoaderCircle, LuMessageSquare, LuPause, LuPlay, LuX } from "react-icons/lu";
+import { LuCheck, LuChevronDown, LuCircle, LuCircleAlert, LuCircleCheck, LuDownload, LuCopy, LuImage, LuLoaderCircle, LuMessageSquare, LuPause, LuPlay, LuX } from "react-icons/lu";
 import type { Checklist } from "../lib/agy-steps";
 import type { QueueController } from "../hooks/usePromptQueue";
 import type { ComposerState } from "../hooks/useMadeComposer";
@@ -11,6 +11,7 @@ import type { ComposerLinkTarget } from "../lib/composer-links";
 import ComposerReply, { CopyMessage } from "./ComposerReply";
 import QueueFinalAnswer, { type PrepareChange } from "./QueueFinalAnswer";
 import { groupNotes, PromptClarification, QueueNotes } from "./QueueNotes";
+import { RunImages } from "./PromptImages";
 import { saveMarkdown } from "../lib/queue-markdown";
 import { confirmAction } from "../lib/prompt-modal";
 import "./queue.css";
@@ -30,6 +31,7 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
   const { run, active, notice, error, power } = queue;
   const [now, setNow] = useState(Date.now);
   const [message, setMessage] = useState("");
+  const [expanded, setExpanded] = useState<Set<number>>(() => new Set());
   const report = useMemo(() => run ? queueReport(run) : "", [run]);
   const { rows, general } = useMemo(() => groupNotes(run), [run]);
   const suite = useMemo(() => run?.suite && describeSuite(run.suite), [run?.suite]);
@@ -97,13 +99,25 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
         const result = updating ? undefined : run.results[i];
         const current = i === queueItem(run);
         const notes = rows.get(i);
+        const imageIds = run.imageIds?.[i];
         const working = current && active && !waiting && !!run.sent;
-        return <details key={i} className={current ? "mq-current" : ""} data-ctx-surface="composer-chat" data-ctx-label={text}>
+        return <details key={i} className={current ? "mq-current" : ""} data-ctx-surface="composer-chat" data-ctx-label={text}
+          onToggle={imageIds?.length ? e => {
+            const open = e.currentTarget.open;
+            setExpanded(old => {
+              const next = new Set(old);
+              if (open) next.add(i); else next.delete(i);
+              return next;
+            });
+          } : undefined}>
           <summary>
             {result?.status === "done" ? <LuCircleCheck className="mq-done" aria-label="Done"/> :
               result ? <LuCircleAlert className="mq-problem" aria-label="Blocked"/> :
               working ? <LuLoaderCircle className="mq-spin" aria-hidden/> : <LuCircle aria-label="Pending"/>}
             <span title={text}>{heading(text)}</span>
+            {!!imageIds?.length && <small className="mq-note-count" aria-label={imageIds.length + (imageIds.length === 1 ? " image" : " images")}>
+              <LuImage aria-hidden/>{imageIds.length}
+            </small>}
             {notes && <small className="mq-note-count" aria-label={notes.length + (notes.length === 1 ? " note" : " notes")}>
               <LuMessageSquare aria-hidden/>{notes.length}
             </small>}
@@ -111,7 +125,8 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
               : current ? (active ? stage : "Paused") : updating ? "Update queued" : ""}</small>
             <LuChevronDown className="mq-chevron"/>
           </summary>
-          <PromptDetail text={text} result={run.results[i]} links={links}/>
+          <PromptDetail text={text} result={run.results[i]} links={links} runId={run.id} item={i}
+            imageIds={expanded.has(i) ? imageIds : undefined}/>
           <PromptClarification item={i} run={run} notes={notes} addNote={queue.addNote}/>
         </details>;
       })}
@@ -159,14 +174,16 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
   </>;
 }
 
-const PromptDetail = memo(function PromptDetail({ text, result, links }: {
+const PromptDetail = memo(function PromptDetail({ text, result, links, runId, item, imageIds }: {
   text: string; result?: ItemResult; links: ComposerLinkTarget;
+  runId: string; item: number; imageIds?: string[];
 }) {
   const task = result && describeTask(result);
   return <div className="mq-detail">
     <div className="mq-original">
       <div className="mq-label">Original prompt<CopyMessage text={text} label="Copy original prompt"/></div>
       <ComposerReply row={{ role: "user", text }} target={links}/>
+      {!!imageIds?.length && <RunImages runId={runId} item={item} imageIds={imageIds}/>}
     </div>
     {task && <div className="mq-implementation">
       <div className="mq-label">{result?.status === "blocked" ? "Blocker" : "Implementation"}</div>

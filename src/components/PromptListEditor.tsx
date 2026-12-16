@@ -1,12 +1,17 @@
-import { useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type PointerEvent } from "react";
 import { LuArrowDown, LuArrowUp, LuCheck, LuFileDown, LuFileUp, LuGripVertical, LuHistory,
-  LuPlus, LuSave, LuTrash2 } from "react-icons/lu";
+  LuImagePlus, LuPencil, LuPlus, LuSave, LuTrash2 } from "react-icons/lu";
 import type { QueueController } from "../hooks/usePromptQueue";
 import { findAllTerminalLeaves } from "../lib/layout-utils";
 import { promptSurface, usePromptActions } from "../lib/menu/prompt-actions";
 import { MAX_LIST_BYTES } from "../lib/prompt-list";
-import { editListItem, editorProblem, importListItems, moveListItem, pasteBlock,
+import { attachListImages, detachListImage, editListItem, editorProblem, importListItems, moveListItem, pasteBlock,
   type ListItem, type PasteBlock } from "../lib/prompt-list-editor";
+import { imageBlob, promptImage } from "../lib/prompt-images";
+import { readPromptImages } from "../lib/prompt-image-delivery";
+import { pastedImageFiles, readPastedImage } from "../lib/prompt-image-paste";
+import ScreenshotsOverlay from "./ScreenshotsOverlay";
+import PromptImages from "./PromptImages";
 import template from "../lib/prompt-list-template.md?raw";
 import { confirmAction } from "../lib/prompt-modal";
 import { allowsPromptList } from "../lib/composer-permissions";
@@ -55,6 +60,9 @@ export default function PromptListEditor({ queue, target, ready, remote, visible
   const showingHistory = history !== null;
   const [block, setBlock] = useState<PasteBlock>();
   const [editing, setEditing] = useState("");
+  const [marked, setMarked] = useState("");
+  const [picker, setPicker] = useState("");
+  const picking = useRef("");
   const [page, setPage] = useState(0);
   const [team, setTeam] = useState(false);
   const [awake, setAwake] = useState(false);
@@ -76,10 +84,11 @@ export default function PromptListEditor({ queue, target, ready, remote, visible
   const problem = source?.problem || editorProblem(items);
   const disabled = busy || !!problem || !items.length;
   const updating = run && queueProgress(run).updates;
-  const remaining = run?.prompts.filter((_, i) => run.results[i]?.status !== "done" || updating?.has(i));
+  const remaining = run?.prompts.flatMap((_, i) => run.results[i]?.status !== "done" || updating?.has(i) ? [i] : []);
 
   useEffect(() => { latest.current = items; }, [items]);
   useEffect(() => {
+    if (!visible || active || showingHistory) setMarked("");
     if (!visible || active) {
       setHistory(null);
       return;
@@ -124,6 +133,7 @@ export default function PromptListEditor({ queue, target, ready, remote, visible
 
   function editRow(id: string) {
     if (!keys.includes(id)) return;
+    setMarked(id);
     setEditing(id);
     if (!source?.problem) setBlock(undefined);
   }
@@ -134,10 +144,63 @@ export default function PromptListEditor({ queue, target, ready, remote, visible
     order(next);
   }
 
+  function focusRow(id: string) {
+    requestAnimationFrame(() => {
+      const el = panel.current?.querySelector<HTMLElement>('[data-ctx-id="' + id + '"]');
+      if (!el?.getClientRects().length) return;
+      (el.querySelector("textarea") ?? el).focus({preventScroll:true});
+      el.scrollIntoView({block:"nearest"});
+    });
+  }
+
+  function updateImages(next: ListItem[], index: number) {
+    // Keep the row key through edits. Converting the parsed block to
+    // structured rows prevents a later reparse from reassigning images.
+    ids.set(next[index], keys[index]);
+    order(next);
+  }
+
+  async function attach(id: string, files: Blob[], fromPicker = false) {
+    const index = keys.indexOf(id);
+    if (index < 0) throw new Error("This prompt is no longer in the list.");
+    const images = [];
+    for (const file of files) images.push(await promptImage(await readPastedImage(file)));
+    if (!panel.current || (fromPicker && picking.current !== id)) return;
+    if (latest.current !== items) throw new Error("The list changed. Select the prompt again.");
+    updateImages(attachListImages(items, index, images), index);
+  }
+
+  function pasteImages(event: ClipboardEvent, id: string) {
+    const files = pastedImageFiles(event.clipboardData);
+    if (!files.length) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (busy || pending.current || !visible) return;
+    setMarked(id);
+    void perform(() => attach(id, files)).finally(() => focusRow(id));
+  }
+
+  function openPicker(id: string) {
+    if (pending.current || busy || !visible || !keys.includes(id)) return;
+    setMarked(id);
+    setError("");
+    onBusy(true);
+    picking.current = id;
+    setPicker(id);
+  }
+
+  function closePicker() {
+    picking.current = "";
+    setPicker("");
+    onBusy(false);
+    focusRow(picker);
+  }
+
   function add() {
     const item = { text: "" };
     order([...items, item]);
     setPage(Math.floor(items.length / pageSize));
+    setMarked(rowId(item));
     setEditing(rowId(item));
   }
 
@@ -157,8 +220,10 @@ export default function PromptListEditor({ queue, target, ready, remote, visible
     if (next === items) return;
     order(next);
     setPage(Math.floor(to / pageSize));
-    requestAnimationFrame(() => panel.current?.querySelector('[data-list-index="' + to + '"]')
-      ?.scrollIntoView({ block: "nearest" }));
+    // At either end of the list the clicked arrow becomes disabled. Keep
+    // keyboard focus on the moved prompt so the next paste stays with it.
+    setMarked(keys[from]);
+    focusRow(keys[from]);
   }
 
   const drag = useRef<{ pointer: number; id: string } | null>(null);
@@ -186,12 +251,14 @@ export default function PromptListEditor({ queue, target, ready, remote, visible
   function changePage(next: number) {
     setPage(next);
     setEditing("");
+    setMarked("");
     requestAnimationFrame(() => panel.current?.querySelector(".ple-pages")?.scrollIntoView({ block: "start" }));
   }
 
   const reason = busy ? "Wait for the current action" : "Open the list editor";
   usePromptActions(target.terminalId, "builder", {
     edit: editRow,
+    attachImage: openPicker,
     remove,
     up: id => move(keys.indexOf(id), keys.indexOf(id) - 1),
     down: id => move(keys.indexOf(id), keys.indexOf(id) + 1),
@@ -199,7 +266,7 @@ export default function PromptListEditor({ queue, target, ready, remote, visible
       const row = items[keys.indexOf(id)];
       if (row) void navigator.clipboard.writeText(row.text).catch(() => setError("Could not copy the prompt."));
     },
-  }, !visible || busy || active || showingHistory ? { edit: reason, up: reason, down: reason, remove: reason, copy: reason } : undefined);
+  }, !visible || busy || active || showingHistory ? { edit: reason, attachImage: reason, up: reason, down: reason, remove: reason, copy: reason } : undefined);
 
   function switchMode(mode: "auto" | "full" | "check") {
     if (!ready || active || target.blocked) return;
@@ -247,12 +314,17 @@ export default function PromptListEditor({ queue, target, ready, remote, visible
       if (!await confirmAction({ title: "Delete this saved run?", detail: heading(item.prompts[0]),
         confirmLabel: "Delete run", danger: true })) return;
       if (!panel.current) return;
-      queue.forget(item.id);
+      await queue.forget(item.id);
       setHistory(queue.saved());
     });
   }
 
-  return <div ref={panel} className="ple">
+  return <div ref={panel} className="ple" onFocusCapture={e => {
+    if (e.currentTarget.contains(e.target) && !e.target.closest(".ple-row")) setMarked("");
+  }}>
+    {picker && <ScreenshotsOverlay open overlayKey={"prompt-gallery-" + target.terminalId} onClose={closePicker}
+      picker={{label:"Attach to prompt " + (keys.indexOf(picker) + 1),
+        onPick: image => attach(picker, [imageBlob(image.dataUri)], true)}}/>}
     {active && run ? <>
       <p>Expand a prompt to clarify just that task. A note in Chat applies to the current and remaining prompts.</p>
       <footer>
@@ -315,9 +387,10 @@ export default function PromptListEditor({ queue, target, ready, remote, visible
                 onChange(next.items);
               }}/>
             <p>{source?.explicit
-              ? <>Using <code>---</code> or <code>—</code> as dividers. Blank lines stay inside prompts.</>
-              : <>Separate prompts with a blank line. Use <code>---</code> or <code>—</code> on its own line to keep blank lines inside prompts.</>}</p>
+              ? <>Using explicit dividers. Blank lines stay inside prompts.</>
+              : <>Separate prompts with a blank line. Use <code>-</code>, <code>---</code> or <code>—</code> on its own line to keep blank lines inside prompts.</>}</p>
           </>}
+          {!!items.length && <p className="ple-image-hint">Select a prompt and press Ctrl+V to paste an image, or use its gallery button.</p>}
           {pages > 1 && <div className="ple-tools ple-pages">
             <button type="button" disabled={busy || currentPage === 0} onClick={() => changePage(currentPage - 1)}>Previous</button>
             <small>{offset + 1}–{Math.min(offset + pageSize, items.length)} of {items.length}</small>
@@ -329,7 +402,15 @@ export default function PromptListEditor({ queue, target, ready, remote, visible
               const id = keys[index];
               const n = index + 1;
               const selected = id === editing;
-              return <div key={id} role="listitem" className="ple-row" data-list-index={index}
+              return <div key={id} role="listitem" className="ple-row" data-list-index={index} tabIndex={-1}
+                data-prompt-image-target={visible && marked === id ? "" : undefined}
+                onFocusCapture={() => setMarked(id)}
+                onPointerDownCapture={e => {
+                  if (busy) return;
+                  setMarked(id);
+                  if (!(e.target as Element).closest("button:enabled,textarea")) e.currentTarget.focus({preventScroll:true});
+                }}
+                onPaste={event => pasteImages(event,id)}
                 data-ctx-first={index === 0 ? "1" : undefined} data-ctx-last={n === items.length ? "1" : undefined}
                 {...promptSurface(target.terminalId, "builder", id)}
                 data-drop={drop === index ? (keys.indexOf(drag.current?.id ?? "") < index ? "below" : "above") : undefined}>
@@ -353,11 +434,17 @@ export default function PromptListEditor({ queue, target, ready, remote, visible
                     <LuGripVertical size={14}/>
                   </span>
                   <small>{n}</small>
-                  <button type="button" className="ple-title" disabled={busy} aria-expanded={selected}
+                  <button type="button" className="ple-title" disabled={busy} aria-pressed={marked === id}
+                    aria-label={"Select prompt " + n + " for image paste"} data-tooltip="Select for Ctrl+V · Double-click to edit"
+                    onClick={() => setMarked(id)} onDoubleClick={() => editRow(id)}>
+                    <span>{heading(item.text) || "Empty prompt"}</span>
+                  </button>
+                  <button type="button" disabled={busy} aria-label={"Add image to prompt " + n}
+                    data-tooltip="Add image from gallery" onClick={() => openPicker(id)}><LuImagePlus size={15}/></button>
+                  <button type="button" disabled={busy} aria-expanded={selected}
                     aria-label={(selected ? "Done editing prompt " : "Edit prompt ") + n}
                     data-tooltip={selected ? "Done editing" : "Edit this prompt"} onClick={() => selected ? setEditing("") : editRow(id)}>
-                    <span>{heading(item.text) || "Empty prompt"}</span>
-                    {selected && <LuCheck size={14}/>}
+                    {selected ? <LuCheck size={14}/> : <LuPencil size={14}/>}
                   </button>
                   <button type="button" disabled={busy || !index} aria-label={"Move prompt " + n + " up"}
                     data-tooltip="Move up" onClick={() => move(index, index - 1)}><LuArrowUp size={14}/></button>
@@ -374,8 +461,13 @@ export default function PromptListEditor({ queue, target, ready, remote, visible
                       event.stopPropagation();
                       event.preventDefault();
                       setEditing("");
+                      focusRow(id);
                     }
                   }}/>}
+                <PromptImages images={item.images} number={n} disabled={busy} onRemove={imageId => {
+                  updateImages(detachListImage(items, index, imageId), index);
+                  focusRow(id);
+                }}/>
               </div>;
             })}
           </div>}
@@ -383,9 +475,13 @@ export default function PromptListEditor({ queue, target, ready, remote, visible
             <button type="button" disabled={busy} onClick={add}><LuPlus size={14}/>Add prompt</button>
             <button type="button" disabled={busy} onClick={() => onBrowse("saved")}>From Saved</button>
             <button type="button" disabled={busy} onClick={() => onBrowse("sent")}>From Sent</button>
-            {run && !items.length && <button type="button" disabled={busy} onClick={() => {
-              order((remaining?.length ? remaining : run.prompts).map(text => ({ text })));
-            }}>{remaining?.length ? "Edit unfinished prompts" : "Reuse list"}</button>}
+            {run && !items.length && <button type="button" disabled={busy} onClick={() => void perform(async () => {
+              const indices = remaining?.length ? remaining : run.prompts.map((_, i) => i);
+              const rows = await Promise.all(indices.map(async i => ({
+                text: run.prompts[i], images: await readPromptImages(run.id, i, run.imageIds?.[i] ?? []),
+              })));
+              if (latest.current === items && panel.current) order(rows);
+            })}>{remaining?.length ? "Edit unfinished prompts" : "Reuse list"}</button>}
           </div>
           <div className="mq-options">
             <label><input type="checkbox" checked={team} disabled={busy} onChange={e => setTeam(e.target.checked)}/>Agent team</label>
@@ -393,6 +489,8 @@ export default function PromptListEditor({ queue, target, ready, remote, visible
           </div>
           {team && <p>The lead delegates independent work when supported and verifies the result. Otherwise it works solo.</p>}
           {remote && <p>SSH uses visible terminal receipts. Unconfirmed delivery pauses the queue.</p>}
+          {remote && items.some(item => item.images?.length) &&
+            <p>Images will be uploaded to this SSH host when their prompt runs.</p>}
           <p>{permitted ? "Runs one prompt at a time in this conversation, then tests the affected features. Runs are saved locally."
             : target.state.permissionBusy ? "Checking permissions…"
             : "Choose Auto or Full access. MADE tries to switch in this conversation and asks before any restart."}</p>

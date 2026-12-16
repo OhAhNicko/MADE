@@ -161,10 +161,12 @@ export function measureDataUri(dataUri: string): Promise<{ width: number; height
  *
  * Flattening produces a NEW screenshot row and leaves the original alone. When
  * there is nothing to bake, the original is returned untouched and no file is
- * written.
+ * written. With requireExport, a failed export rejects instead of returning
+ * the original, so a queued prompt never receives unedited pixels by mistake.
  */
 export async function materializeMarkup(
   img: ClipboardImage, saveToSession?: (image: ClipboardImage) => void,
+  requireExport = false,
 ): Promise<ClipboardImage> {
   const ann = useAnnotationStore.getState();
   const shapes = ann.shapes[img.id] ?? [];
@@ -176,7 +178,10 @@ export async function materializeMarkup(
   let natural = img.width && img.height ? { w: img.width, h: img.height } : null;
   if (!natural) {
     const measured = await measureDataUri(img.dataUri);
-    if (!measured) return img;
+    if (!measured) {
+      if (requireExport) throw new Error("Could not read the selected screenshot.");
+      return img;
+    }
     natural = { w: measured.width, h: measured.height };
   }
 
@@ -207,12 +212,15 @@ export async function materializeMarkup(
       bytes: dataUriBytes(saved.data_uri),
       source: "clipboard",
     });
+    const derived = useClipboardImageStore.getState().images.find((im) => im.id === id);
+    if (!derived && requireExport) throw new Error("Missing screenshot export.");
     // The markup is a file now; leaving it armed would re-export on next use.
     useAnnotationStore.getState().clear(img.id);
-    return useClipboardImageStore.getState().images.find((im) => im.id === id) ?? img;
+    return derived ?? img;
   } catch {
-    // Never block the user's action on an export failure — hand back what we
-    // have rather than dropping the attach on the floor.
+    // A queued task may run unattended much later. Never substitute the
+    // original when an edit or crop failed to export for that task.
+    if (requireExport) throw new Error("Could not save your markup. Nothing was attached.");
     return img;
   }
 }

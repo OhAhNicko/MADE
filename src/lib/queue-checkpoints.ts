@@ -39,6 +39,8 @@ function valid({ run, pane }: Checkpoint) {
       && Array.isArray(c.alternatives) && c.alternatives.every(option => typeof option === "string")
       && !listError([c.question, c.selected, ...c.alternatives].join("\n")))))
     && Array.isArray(run.prompts) && run.prompts.length > 0
+    && (run.imageIds === undefined || (Array.isArray(run.imageIds) && run.imageIds.length === run.prompts.length
+      && run.imageIds.every(row => Array.isArray(row) && row.every(id => typeof id === "string" && /^[a-f0-9]{64}$/.test(id)))))
     && (run.listRef === undefined || validRef(run.listRef))
     && (run.deliveries === undefined || (Array.isArray(run.deliveries) && run.deliveries.length <= run.prompts.length
       && run.deliveries.every(at => at === null || (Number.isSafeInteger(at) && at > 0))))

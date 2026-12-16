@@ -16,8 +16,13 @@
 .mc-list .ple-scroll .ple-row textarea { height: clamp(84px, 19cqh, 185px); margin: 0 0 6px; }
 .mc-list .ple-scroll p { margin: 6px 0 9px; }
 .mc-list .ple > [role=alert] { margin: 6px 0 0; }
-.ple-order { margin: 10px 0; border-top: 1px solid var(--mc-line); }
-.ple-row { border-bottom: 1px solid var(--mc-line); }
+.ple-order { margin: 8px 0; }
+.ple-row { border-radius: 9px; margin-bottom: 3px; padding-inline: 3px; outline: none; }
+.ple-row:hover { background: #282828; }
+.ple-row[data-prompt-image-target] { background: #303030; box-shadow: inset 0 0 0 1px #555; }
+.ple-row[data-prompt-image-target]:hover { background: #363636; }
+.ple-row[data-prompt-image-target] small { color: white; }
+.ple-row:has(textarea) { padding-bottom: 1px; }
 .ple-row[data-drop=above] { box-shadow: inset 0 2px #cfcfcf; }
 .ple-row[data-drop=below] { box-shadow: inset 0 -2px #cfcfcf; }
 .ple-line { min-height: 36px; gap: 2px; }
@@ -31,17 +36,21 @@
   min-height: 26px; padding-inline: 5px; background: transparent; color: #bfbfbf;
 }
 .mc-surface .mc-list .ple-line button:disabled { opacity: .35; }
-.mc-surface .mc-list .ple-line button:hover:not(:disabled) { background: #343434; color: #fff; }
+.mc-surface .mc-list .ple-line button:hover:not(:disabled) { background: #464646; color: #fff; }
 .mc-surface .mc-list .ple-line button.ple-title {
   flex: 1; min-width: 0; justify-content: start; color: var(--mc-ink); font-size: 13px;
 }
 .ple-title span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ple-title svg { margin-left: auto; flex: none; }
+.mc-surface .mc-list .ple-line button.ple-title:hover:not(:disabled) { background: transparent; }
 .ple .mq-history-row { padding-inline: 1px; }
 .ple .mq-history-row strong { text-align: start; overflow-wrap: anywhere; max-width: 100%; }
 @container (max-width: 380px) {
   .mc-surface .mc-list .ple button { padding-inline: 6px; }
-  .mc-surface .mc-list .ple-line button { padding-inline: 4px; }
+  .mc-surface .mc-list .ple-line button { padding-inline: 3px; }
   .mc-list .ple > footer small { flex: 1; min-width: 88px; }
   .ple-grip { width: 15px; }
+}
+@container (max-width: 290px) {
+  .ple-line { flex-wrap: wrap; justify-content: flex-end; gap: 1px; }
+  .mc-surface .mc-list .ple-line button.ple-title { flex-basis: calc(100% - 44px); }
 }

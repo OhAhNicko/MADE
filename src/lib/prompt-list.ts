@@ -9,7 +9,7 @@ export function parsePromptList(source: string) {
     const trimmed = line.trim();
     if (fence) {
       if (trimmed.startsWith(fence) && /^(`+|~+)$/.test(trimmed)) fence = "";
-    } else if (trimmed === "---" || trimmed === "—") {
+    } else if (trimmed === "-" || trimmed === "---" || trimmed === "—") {
       dividers.push(i);
     } else if (!trimmed) {
       blanks.push(i);

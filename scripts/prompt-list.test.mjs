@@ -36,6 +36,12 @@ test("standalone separators handle BOM, Windows, blank items and repeated prompt
   assert.deepEqual(splitPrompts("a\n----\nb"), ["a\n----\nb"]);
 });
 
+test("a lone hyphen separates prompts without splitting bullets, inline hyphens or double hyphens", () => {
+  const source = "\ufeff-\r\n# First\r\n- Keep this\r\n- [ ] And this\r\n \t- \r\n-\r\nA - B\r\n--\r\nC\r\n—\r\nD\r\n---\r\nE\r\n-";
+  assert.deepEqual(splitPrompts(source), ["# First\n- Keep this\n- [ ] And this", "A - B\n--\nC", "D", "E"]);
+  assert.deepEqual(splitPrompts("One\n-\nTwo"), ["One", "Two"]);
+});
+
 test("blank rows split simple lists, while one newline continues the same prompt", () => {
   const source = "\n\nOne — inline\r\n- detail\r\n \t\r\n\r\nTwo\r\rThree\n\n";
   assert.deepEqual(parsePromptList(source), { explicit: false, prompts: ["One — inline\n- detail", "Two", "Three"] });
@@ -45,7 +51,7 @@ test("blank rows split simple lists, while one newline continues the same prompt
 test("any explicit divider preserves paragraphs on both sides, including before the first divider", () => {
   const one = "# One\n\n- Detail\n- More";
   const two = "Two\n\nMore context";
-  for (const separator of ["---", "—"]) {
+  for (const separator of ["-", "---", "—"]) {
     assert.deepEqual(parsePromptList([one, separator, two].join("\n\n")), { explicit: true, prompts: [one, two] });
     assert.deepEqual(splitPrompts(one + "\n" + separator), [one]);
   }
@@ -68,7 +74,7 @@ test("Add prompt, Markdown append and reusing a single item retain existing boun
 
 test("Markdown samples can contain literal separators and shorter nested fences", () => {
   for (const fence of ["````", "~~~~"]) {
-    const sample = ["Example", fence + "md", fence.slice(1), "---", "—", fence].join("\n");
+    const sample = ["Example", fence + "md", fence.slice(1), "-", "---", "—", fence].join("\n");
     assert.deepEqual(splitPrompts(sample + "\n---\nNext"), [sample, "Next"]);
   }
 });

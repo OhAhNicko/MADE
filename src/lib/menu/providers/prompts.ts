@@ -60,6 +60,7 @@ export function promptMenu(ctx: RowCtx): MenuGroup[] {
       return [
         { id: "target", items: [
           item("edit", "Edit prompt…", "rename"),
+          item("attachImage", "Add image from gallery…"),
           item("copy", "Copy prompt", "copy"),
           item("up", "Move up", undefined, ctx.data.ctxFirst === "1" ? "Already first" : undefined),
           item("down", "Move down", undefined, ctx.data.ctxLast === "1" ? "Already last" : undefined),

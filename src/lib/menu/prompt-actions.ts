@@ -6,7 +6,7 @@ type Area = "library" | "builder";
 type Kind = "panel" | "saved" | "list" | "sent" | "builder";
 export type PromptAction = "new" | "saveDraft" | "saveChat" | "insert" | "useList" | "edit"
   | "duplicate" | "move" | "pin" | "copy" | "delete" | "insertSent" | "saveSent"
-  | "copySent" | "deleteSent" | "up" | "down" | "remove";
+  | "copySent" | "deleteSent" | "up" | "down" | "remove" | "attachImage";
 
 /** Reuse the authored message. Knowledge references are resolved again in
  * the destination project, so never copy their generated source documents. */

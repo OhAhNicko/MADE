@@ -30,6 +30,11 @@ import ScreenshotAnnotationLayer from "./ScreenshotAnnotationLayer";
 import ScreenshotAnnotationToolbar from "./ScreenshotAnnotationToolbar";
 
 interface ScreenshotsOverlayProps {
+  /** Attach to a fixed prompt row instead of the current caret pane. */
+  picker?: {
+    label: string;
+    onPick: (image: ClipboardImage) => void | Promise<void>;
+  };
   /** A conversation owns its own filmstrip. Its project files and transcript
    * images never participate in global screenshot capture or deletion. */
   session?: {
@@ -124,6 +129,7 @@ const WIN_HANDLES: ReadonlyArray<{ anchor: WinAnchor; style: React.CSSProperties
 
 export default function ScreenshotsOverlay({
   session,
+  picker,
   open,
   initialImageId,
   overlayKey,
@@ -135,6 +141,7 @@ export default function ScreenshotsOverlay({
   // Only drives button labels — the actual composer-vs-PTY routing decision
   // lives in attachImage, resolved against the caret pane at attach time.
   const composerEnabled = useAppStore((s) => s.promptComposerEnabled);
+  const attachLabel = picker?.label ?? (composerEnabled ? "Attach to prompt" : "Insert path");
 
   // Native panes are child HWNDs — no DOM z-index can cover them. Without this
   // the terminal paints straight over the overlay.
@@ -328,6 +335,9 @@ export default function ScreenshotsOverlay({
   const [selectedShapeId, setSelectedShapeId] = useState<string | null>(null);
   const [drafting, setDrafting] = useState(false);
   const [saving, setSaving] = useState(false);
+  const pickInFlight = useRef(false);
+  const [picking, setPicking] = useState(false);
+  const [pickError, setPickError] = useState("");
 
   const annShapes = useAnnotationStore((s) => s.shapes);
   const annCrop = useAnnotationStore((s) => s.crop);
@@ -375,6 +385,7 @@ export default function ScreenshotsOverlay({
   useEffect(() => {
     if (!open) return;
     setActiveId(initialImageId ?? images[0]?.id ?? null);
+    setPickError("");
     setArmDelete(false);
     setArmClear(false);
     setExpanded(false);
@@ -554,11 +565,11 @@ export default function ScreenshotsOverlay({
    * flatten, so callers can act on "whatever the user actually sees".
    */
   const flushMarkup = useCallback(
-    async (img: ClipboardImage | null): Promise<ClipboardImage | null> => {
+    async (img: ClipboardImage | null, requireExport = false): Promise<ClipboardImage | null> => {
       if (!img) return null;
       setSaving(true);
       try {
-        const target = await materializeMarkup(img, session?.save);
+        const target = await materializeMarkup(img, session?.save, requireExport);
         if (target.id !== img.id) {
           setSelectedShapeId(null);
           setActiveId(target.id);
@@ -574,14 +585,31 @@ export default function ScreenshotsOverlay({
   const attach = useCallback(
     (img: ClipboardImage | null) => {
       if (!img) return;
-      // Attaching the un-annotated original after the user just marked it up
-      // would be the worst possible outcome, so flatten first.
-      void flushMarkup(img).then((target) => {
-        if (!target) return;
-        void attachImage(target, session?.terminalId);
+      if (!picker) {
+        void flushMarkup(img).then(target => {
+          if (target) void attachImage(target, session?.terminalId);
+        });
+        return;
+      }
+      const owner = winRef.current;
+      if (!owner || pickInFlight.current || saving || drafting) return;
+      pickInFlight.current = true;
+      setPicking(true);
+      setPickError("");
+      void flushMarkup(img, true).then(async target => {
+        // Closing the viewer while a PNG is being written cancels this pick.
+        if (!target || winRef.current !== owner) return;
+        await picker.onPick(target);
+        if (winRef.current === owner) onClose();
+      }).catch(error => {
+        if (winRef.current === owner)
+          setPickError(error instanceof Error ? error.message : "Could not attach the selected screenshot.");
+      }).finally(() => {
+        pickInFlight.current = false;
+        setPicking(false);
       });
     },
-    [flushMarkup, session?.terminalId],
+    [flushMarkup, session?.terminalId, picker, saving, drafting, onClose],
   );
 
   const copyImage = useCallback(
@@ -614,10 +642,12 @@ export default function ScreenshotsOverlay({
 
   const copyPath = useCallback((img: ClipboardImage | null) => {
     if (!img) return;
+    // Copying a path in the picker must not upload to the caret pane's host.
+    if (picker) { void navigator.clipboard.writeText(img.winPath).catch(() => {}); return; }
     void resolveImagePath(img.winPath, "clipboard").then((p) => {
       if (p) navigator.clipboard.writeText(p).catch(() => {});
     });
-  }, []);
+  }, [picker]);
 
   /** Pending single-click on a name row — cancelled when a double-click lands. */
   const cancelPendingNameClick = useCallback(() => {
@@ -642,7 +672,8 @@ export default function ScreenshotsOverlay({
         // Ctrl+Click copies the full path. Unambiguous — fire now, and make
         // sure no queued plain click follows it.
         cancelPendingNameClick();
-        void resolveImagePath(path, "clipboard").then((p) => {
+        const resolved = picker ? Promise.resolve(path) : resolveImagePath(path, "clipboard");
+        void resolved.then((p) => {
           if (p) {
             navigator.clipboard
               .writeText(p)
@@ -661,7 +692,7 @@ export default function ScreenshotsOverlay({
           .catch(() => {});
       }, CLICK_RESOLVE_MS);
     },
-    [cancelPendingNameClick, flashNameCopied],
+    [cancelPendingNameClick, flashNameCopied, picker],
   );
 
   const nameRowReveal = useCallback(
@@ -731,6 +762,8 @@ export default function ScreenshotsOverlay({
         target?.tagName === "TEXTAREA" ||
         target?.isContentEditable;
       if (typing) return;
+      if (picker && ctxMenu) return;
+      if (picker && e.key === "Escape") e.stopPropagation();
 
       // Lightbox mode: only Escape (exit) and the arrows (navigate) apply —
       // every other shortcut drives chrome that is not on screen.
@@ -822,7 +855,7 @@ export default function ScreenshotsOverlay({
           if (!active || target?.closest("button")) return; // let the focused button act
           e.preventDefault();
           attach(active);
-          onClose();
+          if (!picker) onClose();
           return;
         case "Delete":
         case "Backspace":
@@ -873,10 +906,14 @@ export default function ScreenshotsOverlay({
         copyImage(active);
       }
     };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
+    // Prompt lists stop bubbling key events. A picker portal must still
+    // own navigation and attach keys before those events reach the editor.
+    window.addEventListener("keydown", handler, !!picker);
+    return () => window.removeEventListener("keydown", handler, !!picker);
   }, [
     open,
+    picker,
+    ctxMenu,
     images,
     activeIndex,
     active,
@@ -1098,7 +1135,7 @@ export default function ScreenshotsOverlay({
               items: [
                 {
                   actionId: "attach",
-                  label: composerEnabled ? "Attach to prompt" : "Insert path",
+                  label: attachLabel,
                 },
                 { actionId: "copy", label: "Copy image" },
                 { actionId: "copy-path", label: "Copy filepath" },
@@ -1164,6 +1201,11 @@ export default function ScreenshotsOverlay({
 
   return createPortal(
     <div
+      data-prompt-image-picker={picker ? "" : undefined}
+      data-mc-popup={picker ? "" : undefined}
+      role={picker ? "dialog" : undefined}
+      aria-label={picker?.label}
+      aria-modal={picker ? true : undefined}
       style={{
         position: "fixed",
         inset: 0,
@@ -1397,6 +1439,7 @@ export default function ScreenshotsOverlay({
                       key={img.id}
                       data-shot-id={img.id}
                       onClick={() => setActiveId(img.id)}
+                      onDoubleClick={picker ? () => attach(img) : undefined}
                       onContextMenu={(e) => {
                         e.preventDefault();
                         e.stopPropagation();
@@ -1533,7 +1576,7 @@ export default function ScreenshotsOverlay({
                 }}
                 onClearCrop={() => active && setCrop(active.id, null)}
                 dirty={markupDirty}
-                saving={saving}
+                saving={saving || picking}
                 onSave={() => {
                   if (!active) return;
                   setSaving(true);
@@ -1695,6 +1738,11 @@ export default function ScreenshotsOverlay({
             </div>
 
             {/* ── Inspector ────────────────────────────────────────────── */}
+            {picker && pickError && (
+              <div role="alert" style={{ color: "var(--ezy-red)", padding: "6px 14px", overflowWrap: "anywhere" }}>
+                {pickError}
+              </div>
+            )}
             <div
               style={{
                 height: 56,
@@ -1860,10 +1908,11 @@ export default function ScreenshotsOverlay({
               {/* Actions */}
               <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
                 <button
-                  disabled={!active}
+                  disabled={!active || (!!picker && (saving || picking || drafting))}
+                  aria-busy={picking || undefined}
                   onClick={() => {
                     attach(active);
-                    onClose();
+                    if (!picker) onClose();
                   }}
                   style={{
                     height: 28,
@@ -1871,7 +1920,7 @@ export default function ScreenshotsOverlay({
                     borderRadius: "calc(var(--ezy-radius-scale, 1) * 5px)",
                     border: "none",
                     backgroundColor: "var(--ezy-accent)",
-                    color: "#fff",
+                    color: "var(--ezy-on-accent)",
                     fontSize: "calc(var(--ezy-font-scale, 1) * 12px)",
                     fontWeight: 600,
                     fontFamily: "inherit",
@@ -1880,7 +1929,6 @@ export default function ScreenshotsOverlay({
                     alignItems: "center",
                     gap: 6,
                   }}
-                 
                 >
                   <svg width="11" height="11" viewBox="0 0 12 12" aria-hidden="true">
                     <path
@@ -1892,7 +1940,7 @@ export default function ScreenshotsOverlay({
                       strokeLinejoin="round"
                     />
                   </svg>
-                  {composerEnabled ? "Attach to prompt" : "Insert path"}
+                  {picking ? "Attaching…" : attachLabel}
                 </button>
 
                 <GhostButton

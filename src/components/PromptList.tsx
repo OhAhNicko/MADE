@@ -10,6 +10,7 @@ import { requestSettingsSection } from "../lib/settings-section";
 import { exportPrompts, fillVariables, importPrompts, MAX_BUNDLE_BYTES, templateVariables } from "../lib/prompt-workspace";
 import { promptSurface, usePromptActions, type PromptAction } from "../lib/menu/prompt-actions";
 import { savePromptExport } from "../lib/queue-markdown";
+import { imageRows, sameImages } from "../lib/prompt-images";
 import { confirmAction } from "../lib/prompt-modal";
 import type { QueueOptions } from "../lib/prompt-queue";
 import type { QueueController } from "../hooks/usePromptQueue";
@@ -172,7 +173,7 @@ export default function PromptList({ queue, target, ready, remote, project, draf
   }
   function saveList(rows: ListItem[]) {
     setEdit({title:"Save reusable list",builder:true,initial:{kind:"list",project,title:"",folder:"",
-      prompts:rows.map(row => row.text)}});
+      prompts:rows.map(row => row.text), images:imageRows(rows)}});
     setError("");setNotice("");
   }
   function save(input: LibraryInput) {
@@ -180,7 +181,9 @@ export default function PromptList({ queue, target, ready, remote, project, draf
       const saved = await library.save(input);
       if (edit?.builder) {
         setSourceList(saved);
-        setItems(old => saved.prompts.map((text,i) => old[i]?.text === text ? old[i] : {text}));
+        setItems(old => saved.prompts.map((text,i) => ({
+          text, images:saved.images?.[i], ref:old[i]?.text === text ? old[i].ref : undefined,
+        })));
       } else {
         setTab("saved");
         setScope(projectKey(saved.project));
@@ -191,7 +194,8 @@ export default function PromptList({ queue, target, ready, remote, project, draf
   }
   function addToList(entries: Entry[]) {
     if (active || busy || !entries.length) return;
-    const additions = entries.flatMap(row => entryText(row).map(text => ({
+    const additions = entries.flatMap(row => entryText(row).map((text,i) => ({
+      images: "kind" in row ? row.images?.[i] : undefined,
       text, ref: "kind" in row ? (row.kind === "prompt" ? reference(row) : undefined) : row.ref,
     })));
     const first = entries[0];
@@ -206,11 +210,17 @@ export default function PromptList({ queue, target, ready, remote, project, draf
     const prompts = fillVariables(op.items.map(item => item.text), values);
     if (op.options) {
       const sameList = sourceList && sourceList.prompts.length === prompts.length
-        && op.items.every((item,i) => item.text === sourceList.prompts[i]);
+        && op.items.every((item,i) => item.text === sourceList.prompts[i] && sameImages(item.images, sourceList.images?.[i]));
       const refs = op.items.map(item => item.ref ?? null);
-      if (!ready || !queue.start(prompts, {...op.options, listRef:sameList ? reference(sourceList) : undefined,
-        promptRefs:refs.some(Boolean) ? refs : undefined})) throw new Error("Check the agent input and permissions before running.");
-      setSourceList(undefined);
+      setBusy(true);
+      try {
+        const started = ready && await queue.start(prompts, {
+          ...op.options, listRef:sameList ? reference(sourceList) : undefined,
+          promptRefs:refs.some(Boolean) ? refs : undefined,
+        }, imageRows(op.items));
+        if (!started) throw new Error("Check the agent input and permissions before running.");
+        setSourceList(undefined);
+      } finally { setBusy(false); }
     } else await applyPrompt(prompts[0], op.send, op.items[0].ref);
   }
   async function request(op: Operation) {
@@ -276,8 +286,8 @@ export default function PromptList({ queue, target, ready, remote, project, draf
     copy: saved(row => perform(() => navigator.clipboard.writeText(row.prompts.join("\n\n---\n\n")))),
     pin: saved(row => perform(() => library.pin(row.id, !row.pinned))),
     duplicate: saved(row => perform(async () => {
-      const { project, folder, title, kind, prompts } = row;
-      await library.save({ project, folder, title: title + " (copy)", kind, prompts });
+      const { project, folder, title, kind, prompts, images } = row;
+      await library.save({ project, folder, title: title + " (copy)", kind, prompts, images });
       setNotice("Copy saved");
     })),
     delete: saved(row => perform(async () => {
@@ -308,6 +318,7 @@ export default function PromptList({ queue, target, ready, remote, project, draf
     <div hidden={!open} ref={panel} data-mc-popup={open ? "" : undefined}
       {...promptSurface(terminalId,"panel")} className="mp-panel" role="dialog" aria-label="Prompts"
       onKeyDown={e => {
+        if (!e.currentTarget.contains(e.target as Node)) return;
         e.stopPropagation();
         if (e.key !== "Escape" || busy || e.nativeEvent.isComposing) return;
         e.preventDefault();
@@ -350,7 +361,13 @@ export default function PromptList({ queue, target, ready, remote, project, draf
         picking={picking} cancelPicking={()=>browse("lists")}
         focusSearch={focusSearch} act={(action,id="")=>handlers[action]?.(id)} onUse={applyEntry}
         onList={addToList} reorder={(from,to) => void perform(()=>library.reorder(from,to))}
-        onImport={()=>file.current?.click()} onExport={rows=>void perform(()=>savePromptExport(exportPrompts(rows)))}
+        onImport={()=>file.current?.click()} onExport={rows=>void perform(async () => {
+          if (rows.some(row => row.images?.some(images => images.length)) && !await confirmAction({
+            title:"Export prompt text only?", detail:"Attached images stay on this device. The JSON file will contain only prompt text and organization.",
+            confirmLabel:"Export text",
+          })) return;
+          await savePromptExport(exportPrompts(rows));
+        })}
         onClear={filter=>void perform(()=>clearHistory(filter))}/>}
       <input hidden ref={file} type="file" accept=".json,application/json" onChange={e=>{
         const chosen=e.target.files?.[0]; e.target.value="";

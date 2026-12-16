@@ -1,4 +1,5 @@
 import type { LibraryItem, SentPrompt } from "./prompt-library.ts";
+import type { PromptImage } from "./prompt-images.ts";
 import { emptyHistory, historySignature, mightContain, mutateHistory, projectKey,
   type HistoryAction, type HistoryState, type SentPage, type SentQuery } from "./sent-history.ts";
 import { sentInSession } from "./prompt-workspace.ts";
@@ -47,8 +48,8 @@ async function transaction<T>(tx: IDBTransaction, work: () => Promise<T>): Promi
   }
 }
 
-function projectRange(scope: string) {
-  return IDBKeyRange.bound([scope], [scope, []]);
+function prefixRange(key: string) {
+  return IDBKeyRange.bound([key], [key, []]);
 }
 
 // Version 1 stored one global array of history IDs next to the saved items.
@@ -81,7 +82,7 @@ async function upgrade(tx: IDBTransaction) {
   if (ids.size) throw new Error("Missing prompt history entries");
   for (const [scope, bucket] of projects) {
     if (bucket.count > history.limit) {
-      const keys = await request(index.index("byProject").getAllKeys(projectRange(scope)));
+      const keys = await request(index.index("byProject").getAllKeys(prefixRange(scope)));
       for (const key of keys.slice(history.limit)) { sent.delete(key); index.delete(key); }
       bucket.count = history.limit;
     }
@@ -169,21 +170,21 @@ function syncRows<T extends { id: string }>(store: IDBObjectStore, before: T[], 
   for (const id of previous.keys()) store.delete(id);
 }
 
-export function promptDatabase(): PromptStorage {
-  let db: IDBDatabase | undefined;
-  let revision = 0;
-
-  async function connect() {
-    if (db) return db;
-    return new Promise<IDBDatabase>((resolve, reject) => {
-      const open = indexedDB.open("made-prompts", 2);
-      let blocked = false;
-      open.onupgradeneeded = event => {
-        if (!event.oldVersion) {
-          open.result.createObjectStore("items", { keyPath: "id" });
-          open.result.createObjectStore("sent", { keyPath: "id" });
-          open.result.createObjectStore("meta");
-        }
+// Share the pending open as well as the connection. Startup and restoring a
+// run can request the database at the same time.
+let db: Promise<IDBDatabase> | undefined;
+function connect(): Promise<IDBDatabase> {
+  if (db) return db;
+  const opening = new Promise<IDBDatabase>((resolve, reject) => {
+    const open = indexedDB.open("made-prompts", 3);
+    let blocked = false;
+    open.onupgradeneeded = event => {
+      if (!event.oldVersion) {
+        open.result.createObjectStore("items", { keyPath: "id" });
+        open.result.createObjectStore("sent", { keyPath: "id" });
+        open.result.createObjectStore("meta");
+      }
+      if (event.oldVersion < 2) {
         const keys = open.result.createObjectStore("sentIndex", { keyPath: "id" });
         keys.createIndex("byProject", ["scope", "time", "tie"]);
         keys.createIndex("byTime", ["time", "tie"]);
@@ -191,24 +192,54 @@ export function promptDatabase(): PromptStorage {
         keys.createIndex("byProjectAgent", ["scope", "agent", "time", "tie"]);
         const tx = open.transaction!;
         if (event.oldVersion === 1) void upgrade(tx).catch(() => tx.abort());
+      }
+      open.result.createObjectStore("runImages", { keyPath: ["runId", "item"] });
+    };
+    open.onblocked = () => {
+      blocked = true;
+      reject(new Error("Close other MADE windows and try again."));
+    };
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const connection = open.result;
+      if (blocked) { connection.close(); return; }
+      connection.onclose = connection.onversionchange = () => {
+        connection.close();
+        if (db === opening) db = undefined;
       };
-      open.onblocked = () => {
-        blocked = true;
-        reject(new Error("Close other MADE windows and try again."));
-      };
-      open.onerror = () => reject(open.error);
-      open.onsuccess = () => {
-        const connection = open.result;
-        if (blocked) { connection.close(); return; }
-        connection.onclose = connection.onversionchange = () => {
-          connection.close();
-          if (connection === db) db = undefined;
-        };
-        db = connection;
-        resolve(connection);
-      };
+      resolve(connection);
+    };
+  });
+  db = opening;
+  void opening.catch(() => { if (db === opening) db = undefined; });
+  return opening;
+}
+
+// Keep binary data out of checkpoint JSON. A single transaction replaces
+// the entire run, including removal of rows that no longer have attachments.
+async function replaceRunImages(runId: string, rows: PromptImage[][]): Promise<void> {
+  const tx = (await connect()).transaction("runImages", "readwrite");
+  await transaction(tx, async () => {
+    const store = tx.objectStore("runImages");
+    store.delete(prefixRange(runId));
+    rows.forEach((images, item) => {
+      if (images.length) store.add({ runId, item, images });
     });
-  }
+  });
+}
+
+export const runImages = {
+  save: replaceRunImages,
+  async read(runId: string, item: number): Promise<PromptImage[]> {
+    const tx = (await connect()).transaction("runImages");
+    const row = await request(tx.objectStore("runImages").get([runId, item]));
+    return row?.images ?? [];
+  },
+  remove: (runId: string) => replaceRunImages(runId, []),
+};
+
+export function promptDatabase(): PromptStorage {
+  let revision = 0;
 
   return {
     async load() {
@@ -255,7 +286,7 @@ export function promptDatabase(): PromptStorage {
             index.clear();
           },
           async oldest(scope, n) {
-            const order = index.index("byProject"), range = projectRange(scope);
+            const order = index.index("byProject"), range = prefixRange(scope);
             if (n === 1) {
               const cursor = await request(order.openKeyCursor(range, "prev"));
               return cursor ? [String(cursor.primaryKey)] : [];

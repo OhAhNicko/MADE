@@ -27,6 +27,9 @@ export interface PromptQueue extends QueueOptions {
   id: string;
   sessionId?: string;
   prompts: string[];
+  // Only opaque identifiers go in the JSON checkpoint. The PNGs are kept
+  // separately in IndexedDB and local paths are resolved at dispatch time.
+  imageIds?: string[][];
   results: ItemResult[];
   // First accepted delivery per original prompt. Retries must not recreate
   // a history entry the user has since cleared, even after a reload.
@@ -173,11 +176,17 @@ function clarifications(run: PromptQueue, item: number) {
   }).join("\n");
 }
 
+export function turnImages(run: PromptQueue) {
+  return inReview(run) || run.mode === "report" ? [] : run.imageIds?.[queueItem(run)] ?? [];
+}
+
 /** The agent only sees this item. MADE owns the cursor and schedules the suite. */
-export function queueRequest(run: PromptQueue): string {
+export function queueRequest(run: PromptQueue, paths: string[] = []): string {
   const marker = receipt(run);
   const review = inReview(run);
   const item = queueItem(run);
+  if (paths.length !== turnImages(run).length || paths.some(path => !path.trim() || /[\r\n"]/.test(path) || listError(path)))
+    throw new Error("Could not verify the images for this prompt.");
   const task = review ? "Final verification" : `Task ${item + 1} of ${run.prompts.length}` +
     (run.revisit === undefined ? "" : " · Follow-up");
   const notes = clarifications(run, item);
@@ -220,6 +229,8 @@ Change: how to switch later`;
         "Preserve unrelated work and limit changes to the requested scope. During substantial work, post occasional public estimates on a line like Progress: 40% when supported."].filter(Boolean).join(" "),
     prior && run.mode !== "report" && "Recorded earlier outcomes for context only:\n" + prior,
     !review && run.mode !== "report" && "Requested work:\n" + run.prompts[item],
+    paths.length > 0 && "Reference images for prompt " + (item + 1) + " only. Open and inspect each file as visual context for this task. If you cannot view a required image, report BLOCKED. Omit these temporary paths from your report.\n" +
+      paths.map((path, i) => `Image ${i+1}: "${path}"`).join("\n"),
     notes && "User clarifications in order. Respect each scope. Later notes take precedence within that scope:\n" + notes,
     (run.followUp || run.revisit !== undefined) && run.mode !== "report" &&
       "This is a clarification of this item. Inspect the work already done and apply only the adjustments needed for the notes. Do not redo completed work. Verify the adjusted result and return the complete updated report for this item, retaining relevant decisions and alternatives.",
@@ -389,11 +400,22 @@ function finish(run: PromptQueue, response: string, now: number): PromptQueue {
   if (review) {
     return { ...nextTurn(run, now), ended: now, paused: undefined, suite: { status: outcome as Suite["status"], body } };
   }
+  return recordItem(run, now, outcome as ItemResult["status"], body, unverified);
+}
+
+function recordItem(run: PromptQueue, now: number, status: ItemResult["status"], body: string, unverified?: string) {
   const results = [...run.results];
   const item = queueItem(run);
-  results[item] = { status: outcome as ItemResult["status"], body, unverified, notesThrough: run.notes?.length,
+  results[item] = { status, body, unverified, notesThrough: run.notes?.length,
     duration: (results[item]?.duration ?? 0) + Math.max(0, now - run.itemStarted) };
   return nextTurn({ ...run, results }, now);
+}
+
+export function blockMissingImages(run: PromptQueue, now: number) {
+  if (!activeQueue(run) || run.sent || !turnImages(run).length) return run;
+  return recordItem(run, now, "blocked",
+    "Result: Could not prepare the attached images. This prompt was not sent.\nChecks: Not run.\n" +
+    "Test: 1. Check the images and connection. 2. Reattach the images and retry this prompt.");
 }
 
 export function queueReplay(run: PromptQueue, rows: readonly ChatMessage[], cli: TerminalType) {

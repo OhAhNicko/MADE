@@ -1,6 +1,7 @@
 import { emptyHistory, HistoryChanged, type HistoryAction, type HistoryState, type SentQuery } from "./sent-history.ts";
 export { SENT_LIMIT, SENT_LIMITS, projectKey, type SentQuery, type SentPage } from "./sent-history.ts";
 import { listError } from "./prompt-list.ts";
+import { sameImages, validImages, type PromptImage } from "./prompt-images.ts";
 import { promptDatabase, type PromptData, type PromptStorage } from "./prompt-library-db.ts";
 
 export type Project = { path: string; serverId?: string };
@@ -14,6 +15,7 @@ export type LibraryItem = PromptRef & {
   folder: string;
   pinned: boolean;
   prompts: string[];
+  images?: PromptImage[][];
   status?: PromptStatus;
   lastUsed?: number;
   runId?: string;
@@ -21,7 +23,7 @@ export type LibraryItem = PromptRef & {
 };
 
 export type LibraryInput = Pick<LibraryItem, "project" | "kind" | "title" | "folder" | "prompts">
-  & Partial<Pick<LibraryItem, "id" | "version" | "pinned">>;
+  & Partial<Pick<LibraryItem, "id" | "version" | "pinned" | "images">>;
 
 export interface SentPrompt {
   id: string;
@@ -58,14 +60,17 @@ function savedItem(input: LibraryInput, prior?: LibraryItem): LibraryItem {
     || (input.pinned !== undefined && typeof input.pinned !== "boolean")) throw new Error("Invalid prompt details.");
   const problem = listError(prompts.join("\n\n")) || listError(input.title + "\n" + input.folder);
   if (problem) throw new Error(problem);
+  if (input.images !== undefined && (kind !== "list" || !validImages(input.images, prompts.length)))
+    throw new Error("Check the images attached to this list.");
   const title = input.title.trim() || prompts[0].trim().split("\n", 1)[0].replace(/^#{1,6}\s+/, "").slice(0, 100);
   const same = prior && prior.kind === kind && prior.prompts.length === prompts.length
-    && prior.prompts.every((p, i) => p === prompts[i]);
+    && prior.prompts.every((p, i) => p === prompts[i] && sameImages(prior.images?.[i], input.images?.[i]));
   // Moving or renaming an item keeps the delivery state. A content edit
   // invalidates all outstanding references, even if the text is edited back.
   return {
     ...(same ? prior : { id: prior?.id ?? crypto.randomUUID(), version: (prior?.version ?? 0) + 1 }),
     kind, project, title, folder: input.folder.trim(), pinned: input.pinned ?? prior?.pinned ?? false, prompts,
+    images: input.images,
   };
 }
 
