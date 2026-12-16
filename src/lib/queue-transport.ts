@@ -24,28 +24,17 @@ function safeFrame(cli: TerminalType, frame: Frame) {
     && !queueWorking(cli, frame);
 }
 
-export const codexFooterRow = /^(?:gpt-[\w.-]+\b.*(?:\bcontext\b|\d+% left)|\? for shortcuts\b)/i;
+export { codexFooterRow } from "./composer-control.ts";
 
 export function editorInput(cli: TerminalType, frame: Frame, steering = false, allowRunning = false) {
-  // The unbordered editor fallback must not override a working marker.
+  const ordinary = editorText(cli, frame, allowRunning || steering);
+  if (ordinary !== undefined || cli !== "agy") return ordinary;
   if (!steering && !allowRunning && queueWorking(cli, frame)) return;
-  const ordinary = editorText(cli, frame, allowRunning);
-  if (ordinary !== undefined) return ordinary;
   const lines = frame.lines.map(s => s.trim());
   // A multiline Neon paste can use substantially more than the standard
   // 16-line editor scan. Require both borders of that editor.
   for (let i = lines.length - 1; i >= 0; i--) {
-    if (cli === "codex" && /^[›»](?:\s|$)/u.test(lines[i])) {
-      // Only the last editor can receive input. A blank first line may
-      // still have a multiline draft or text after a pasted chip.
-      const footer = lines.findIndex((line, n) => n > i && (codexFooterRow.test(line) ||
-        (steering && /^(?:esc to interrupt\s+·\s+)?(?:tab to queue|enter to steer)\b/i.test(line))));
-      if (footer < 0) return;
-      const body = lines.slice(i + 1, footer).filter(Boolean);
-      if (/^[─━═]{3,}$/u.test(body[body.length - 1] ?? "")) body.pop();
-      return [lines[i].slice(1), ...body].join(" ").trim();
-    }
-    if (cli !== "agy" || i === 0 || !/^>(?:\s|$)/.test(lines[i]) || !/^[─━═]{3,}$/u.test(lines[i - 1])) continue;
+    if (i === 0 || !/^>(?:\s|$)/.test(lines[i]) || !/^[─━═]{3,}$/u.test(lines[i - 1])) continue;
     const end = lines.findIndex((line, n) => n > i && /^[─━═]{3,}(?:\s+ctx\s+[\d.,kmg%/]+\s+[─━═]+)?$/iu.test(line));
     if (end > i) return [lines[i].slice(1), ...lines.slice(i + 1, end)].join(" ").trim();
   }

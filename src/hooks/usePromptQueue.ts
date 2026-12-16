@@ -25,6 +25,7 @@ import { trackPromptRun } from "../lib/prompt-activity";
 import { validImages, type PromptImage } from "../lib/prompt-images";
 import { runImages } from "../lib/prompt-library-db";
 import { imagePaths } from "../lib/prompt-image-delivery";
+import type { ModelSwitch } from "./usePendingModel";
 
 interface Target extends Pick<ComposerTarget, "terminalType" | "terminalId" | "state" | "sessionId" | "backend"> {
   scope: string;
@@ -33,6 +34,7 @@ interface Target extends Pick<ComposerTarget, "terminalType" | "terminalId" | "s
   read: () => Promise<Frame>;
   write: QueueWriter;
   busy: () => boolean;
+  changes: ModelSwitch;
   onSubmit: (text: string) => void;
 }
 
@@ -60,7 +62,6 @@ export function usePromptQueue(target: Target) {
   const [run, setRun] = useState<PromptQueue | null>(() => previous(target));
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
-  const [workingTurn, setWorkingTurn] = useState<string>();
   const current = useRef(run);
   const watch = useRef(queueWatch());
   const latest = useRef(target);
@@ -81,7 +82,6 @@ export function usePromptQueue(target: Target) {
     alive.current = true;
     watch.current = queueWatch();
     localTurn.current = reconnect.current = undefined;
-    setWorkingTurn(undefined);
     const saved = previous(latest.current);
     current.current = saved;
     setRun(saved);
@@ -144,9 +144,6 @@ export function usePromptQueue(target: Target) {
     if (reset) rows = queueReplay(value, rows, latest.current.terminalType);
     const sameProcess = (localTurn.current === receipt(value) || (!!value.pauseRequested && !value.sent)) && binding.current();
     watch.current.observe(value, latest.current.terminalType, rows, reset, activity, backgroundRunning, Date.now(), sameProcess);
-    // The model picker also needs to know about a live turn without a
-    // spinner, including after an unexpected loss of queue ownership.
-    setWorkingTurn(watch.current.working(value) ? receipt(value) : undefined);
     if (!value.sent || !rows.length) return;
     // Providers sometimes record an error as a public final answer instead
     // of drawing a separate terminal banner. Only accept it after our echo.
@@ -326,6 +323,13 @@ export function usePromptQueue(target: Target) {
         else setNotice("Waiting for an empty agent input…");
         return;
       }
+      // The queue is the only writer between turns. Apply the latest
+      // choice before the next task and read a new frame on the next tick.
+      if (io.changes.hasPending()) {
+        await io.changes.apply(value.id);
+        idleSince = Date.now();
+        return;
+      }
       banner.current = problem;
       watch.current.resetIdle();
       const expected = turnImages(value);
@@ -343,7 +347,7 @@ export function usePromptQueue(target: Target) {
           }
           // A note may have arrived while preparing the files. Rebuild the
           // request on the next tick without uploading them a second time.
-          if (current.current !== value || io.busy() || io.state.isPasting()) return;
+          if (current.current !== value || io.busy() || io.state.isPasting() || io.changes.hasPending()) return;
           text = queueRequest(value, prepared.paths);
         } catch {
           if (!stillHere() || current.current !== value) return;
@@ -363,8 +367,15 @@ export function usePromptQueue(target: Target) {
       const same = () => valid() && !!current.current?.sent && receipt(current.current) === ticket;
       // Suppress a first paste if Pause won the race with read(). Finish
       // verifying a paste already in flight so it cannot strand a draft.
+      let deferred = false;
       const result = await deliver(cli, text, { read: io.read, current: same,
-        write: keys => current.current?.pauseRequested && keys !== "\r" ? false : io.write(keys) });
+        write: keys => {
+          if (keys !== "\r" && (current.current?.pauseRequested || io.changes.hasPending())) {
+            deferred = true;
+            return false;
+          }
+          return io.write(keys);
+        } });
       if (!same()) return;
       // The user can add a note while the PTY is redrawing. Keep it on
       // every exit, including a failed transport or a late approval.
@@ -373,7 +384,7 @@ export function usePromptQueue(target: Target) {
         io.onSubmit(value.prompts[queueItem(value)] ?? "Prompt list · Final verification");
       } else if (updated.pauseRequested && (result === "busy" || result === "failed")) {
         commit(savedPause(attachNotes(value, updated.notes)), true);
-      } else if (result === "busy") {
+      } else if (result === "busy" || deferred) {
         commit(attachNotes(value, updated.notes));
       } else if (result === "failed") {
         commit(retryQueue(updated, "Terminal write failed", Date.now() + 5000));
@@ -407,7 +418,6 @@ export function usePromptQueue(target: Target) {
   return {
     run, active, power, notice, error, observe,
     replayTurn: active && run.sent && reconnect.current === receipt(run) ? reconnect.current : undefined,
-    turnWorking: !!run?.sent && run.sessionId === sessionId && workingTurn === receipt(run) && binding.current(),
     addNote: (text: string, item?: number) => {
       const saved = current.current;
       if (!activeQueue(saved) || saved.id !== run?.id || !binding.current()

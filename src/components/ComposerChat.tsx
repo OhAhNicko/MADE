@@ -127,13 +127,15 @@ type ChatProps = ComposerTarget & {
   setSent: (sent: null) => void;
   openTerminal: () => void;
   queue: QueueController;
+  modelPending: boolean;
+  observeModelWork: (working: boolean) => void;
   prepareChange: PrepareChange;
   notifyChat: React.RefObject<((text: string) => void) | null>;
 };
 
 export default function ComposerChat({ sessionId, terminalType, backend, workingDir, terminalId, serverId,
   screen, read, write, sent, sentImages, showImages, setShowImages, onImageCount,
-  setSent, visible, openTerminal, state, queue, prepareChange, expectTranscript = false,
+  setSent, visible, openTerminal, state, queue, prepareChange, modelPending, observeModelWork, expectTranscript = false,
   hasHistory = false, openHistory, notifyChat, commandOpen }: ChatProps) {
   const expectHistory = expectTranscript || hasHistory;
   const saveStatus = useChatSaveStatus(terminalId);
@@ -293,7 +295,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
       setActivity(emptyActivity());
       return;
     }
-    if (!visible && !queueActive) return;
+    if (!visible && !queueActive && !modelPending) return;
     if (!sessionId || backend === "ssh") {
       if (!expectHistory) return;
       const timer = window.setTimeout(() => setStatus("missing"), backend === "ssh" ? 0 : 2500);
@@ -362,7 +364,7 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
     };
     void poll();
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [visible, state.chat, sessionId, backend, target, attempt, expectHistory, observeQueue, queueActive, replayTurn, state.ready]);
+  }, [visible, state.chat, sessionId, backend, target, attempt, expectHistory, observeQueue, queueActive, replayTurn, state.ready, modelPending]);
 
   function retry() {
     generation.current++;
@@ -401,6 +403,12 @@ export default function ComposerChat({ sessionId, terminalType, backend, working
   const working = agy ? editor === "working" : screen.bottom && hasWorkingMarker(terminalType, screen.lines);
   const fallbackBusy = terminalType === "codex" && !structured && busy && !activity.ended;
   const openWork = !agy && (fallbackBusy || hasOpenWork(activity, working, dialog.kind !== "none"));
+  // The screen can look idle while a tool is running. Forward only live
+  // transcript state here. The switch itself always re-reads the editor.
+  useLayoutEffect(() => {
+    observeModelWork(agy ? backgroundRunning : activity.live && hasOpenWork(activity, false, false));
+    return () => observeModelWork(false);
+  }, [observeModelWork, agy, backgroundRunning, activity]);
   const rendered = useMemo(() => visibleQueueChat(
     agy ? agyDisplayRows(timeline, confirmed) : responseRows(timeline, openWork), queue.run?.id, queueAnchor,
   ).map(row => displayMessage(row, sentImages)),

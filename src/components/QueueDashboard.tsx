@@ -50,7 +50,8 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
   const { updates, done, blocked } = queueProgress(run);
   const permitted = state.ready && allowsPromptList(state.permission);
   const stage = pausing ? "Pausing" : waiting ? "Waiting" : !run.sent ? "Queued" : !run.received ? "Sending…"
-    : run.mode === "report" ? "Reporting" : run.followUp || run.revisit !== undefined ? "Applying notes" : steps ? `${steps.done}/${steps.total} steps`
+    : run.mode === "report" ? "Reporting" : run.results[queueItem(run)]?.recovery === "pending" ? "Resuming"
+    : run.followUp || run.revisit !== undefined ? "Applying notes" : steps ? `${steps.done}/${steps.total} steps`
     : run.estimate != null ? `~${run.estimate}%` : "Working";
   const status = error || run.paused || notice || (pausing && "Progress saved. Wait for the agent to stop before closing MADE.");
   const activity = active && run.received && !status && !waiting && (steps?.action || (action !== "Working…" && action));
@@ -128,7 +129,8 @@ export default function QueueDashboard({ queue, state, openTerminal, steps, acti
               <LuMessageSquare aria-hidden/>{notes.length}
             </small>}
             <small>{result ? (result.status === "blocked" ? "Blocked" : result.duration < 1000 ? "<1s" : elapsedLabel(0, result.duration))
-              : current ? (active ? stage : "Paused") : updating ? "Update queued" : ""}</small>
+              : current ? (active ? stage : "Paused") : run.results[i]?.recovery === "pending" ? "Retry queued"
+              : updating ? "Update queued" : ""}</small>
             <LuChevronDown className="mq-chevron"/>
           </PromptSummary>
           <PromptDetail text={text} result={run.results[i]} links={links} runId={run.id} item={i}

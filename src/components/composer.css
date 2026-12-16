@@ -180,6 +180,13 @@
 .mc-attachments span { bottom: 4px; left: 4px; font-size: calc(var(--mc-scale) * 10px); }
 .mc-surface .mc-attachments button:last-child { top: -1px; right: -3px; height: 16px; width: 16px; }
 .mc-picker { margin-left: auto; min-width: 0; flex: 0 1 auto; }
+.mc-model-pending {
+  display: flex; align-items: center; flex-wrap: wrap; min-width: 0; width: 100%; gap: 3px 7px;
+  padding: 6px 6px 2px; border-top: 1px solid var(--mc-line); font-size: calc(12px * var(--mc-scale));
+}
+.mc-model-pending strong { font-weight: 550; }
+.mc-model-pending span { flex: 1 1 8em; color: #bfbfbf; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.mc-surface .mc-dock .mc-model-pending button { margin-left: auto; width: 22px; height: 22px; color: #ccc; }
 .mc-surface .mc-picker .mc-model {
   color: #999; max-width: 100%; height: 28px; padding: 0 7px; white-space: nowrap;
   font-size: calc(var(--mc-scale) * 12px);

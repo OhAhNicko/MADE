@@ -54,7 +54,8 @@ import { inspectDialog } from "../lib/composer-dialog";
 import type { ChatImage } from "../lib/composer-turns";
 import { displayMessage, recalledImages, rememberImages } from "../lib/composer-images";
 import ComposerChat, { type Sent } from "./ComposerChat";
-import ComposerPicker, { type ComposerTarget } from "./ComposerPicker";
+import ComposerPicker, { PendingModel, type ComposerTarget } from "./ComposerPicker";
+import { usePendingModel } from "../hooks/usePendingModel";
 import ComposerPermissions from "./ComposerPermissions";
 import { codexPermissionMenu, sessionPermission } from "../lib/session-permissions";
 import PromptList from "./PromptList";
@@ -261,7 +262,10 @@ export default function PromptComposer({
   const [commandPanel, setCommandPanel] = useState<(ChatCommand & { before?: string[] }) | null>(null);
   const [sendingCommand, setSendingCommand] = useState(false);
   useEffect(() => { setCommandPanel(null); }, [chat, sessionId, state.isCurrent]);
-  const [modelBusy, setModelBusy] = useState(false);
+  // The ref guards the next keydown and model switch synchronously. State
+  // releases toolbar controls even when an async submit exits early.
+  const submitInFlightRef = useRef(false);
+  const [submitting, setSubmitting] = useState(false);
   const notifyChat = useRef<((text: string) => void) | null>(null);
   const compactRequest = useRef<{ expires: number; count: number } | null>(null);
   const contextMode = useAppStore(s => s.composerContextMode);
@@ -370,7 +374,13 @@ export default function PromptComposer({
   }, [screen, docked, terminalType, state.isCurrent, state.permissionBusy, state.launchedPermission, state.reportPermission, signingIn]);
   const inputDialog = chat ? inspectDialog(screen.lines, terminalType) : undefined;
   const codexQuestion = !!inputDialog?.kind.startsWith("codex-");
-  const waiting = sendingCommand || modelBusy || state.permissionBusy || signingIn || (!!inputDialog && inputDialog.kind !== "none");
+  const changes = usePendingModel({
+    terminalId, cli: terminalType, scope: listKey, sessionId, state, read, write,
+    liveModel: agy?.model ?? live?.model,
+    busy: () => submitInFlightRef.current || sendingCommand || signingIn || (!!sent && Date.now() - sent.at < 3000),
+    onChange: text => notifyChat.current?.(text), onError: setAttachmentError,
+  });
+  const waiting = sendingCommand || changes.applying || state.permissionBusy || signingIn || (!!inputDialog && inputDialog.kind !== "none");
   const [hidden, setHidden] = useState(false);
   const hiddenRef = useRef(false);
   const visible = !signingIn && (docked ? chat : (nativeInline ? offset != null : !hidden));
@@ -444,20 +454,9 @@ export default function PromptComposer({
     return p?.status === "ready" || p?.status === "readonly";
   });
   const knowledgeRevision = useKnowledgeStore((s) => s.projects[knowledgeKey]?.revision ?? 0);
-  /**
-   * True while a submit is between reading the textarea and clearing it.
-   *
-   * Submitting became asynchronous when `@`-references arrived: the text stays
-   * in the textarea across the resolve, so a second Enter — trivially produced
-   * by key auto-repeat — re-read it and sent the whole prompt to the CLI again.
-   * The ref guards the next keydown synchronously. State also releases
-   * toolbar controls on early exits that would otherwise never render.
-   */
-  const submitInFlightRef = useRef(false);
-  const [submitting, setSubmitting] = useState(false);
   const queue = usePromptQueue({
-    scope: listKey, terminalId, terminalType, workingDir, serverId, backend, sessionId, state, read, write, onSubmit,
-    busy: () => submitInFlightRef.current || modelBusy || state.permissionBusy || signingIn,
+    scope: listKey, terminalId, terminalType, workingDir, serverId, backend, sessionId, state, read, write, onSubmit, changes,
+    busy: () => submitInFlightRef.current || changes.isApplying() || state.permissionBusy || signingIn,
   });
   const permissionTarget = {
     terminalId, terminalType, state, sessionId, read, write, openTerminal: showTerminal,
@@ -1984,7 +1983,7 @@ export default function PromptComposer({
       setAttachmentError("A prompt list is running. This saved prompt was kept out of its notes.");
       return;
     }
-    if (submitInFlightRef.current || (!queue.active && runHistoryCommand(text))) return;
+    if (submitInFlightRef.current || changes.isApplying() || (!queue.active && runHistoryCommand(text))) return;
     const control = chat && !queue.active && !direct && chatCommand(terminalType, text, userSkills);
     if (control && (localImages.length || consoleSnippet)) {
       setAttachmentError("Remove attachments before running a slash command.");
@@ -2727,6 +2726,7 @@ export default function PromptComposer({
     {docked && !signingIn && <ComposerChat key={terminalId + terminalType} {...{ sessionId, expectTranscript, backend, terminalId, terminalType, context, state, workingDir, serverId, screen, read, write, sent }}
       hasHistory={live?.hasHistory} openHistory={ticketPane ? undefined : openSessionHistory}
       queue={queue} prepareChange={prepareChange} notifyChat={notifyChat}
+      modelPending={!!changes.pending} observeModelWork={changes.observeWork}
       commandOpen={commandPanel?.action === "live"} visible={isTabActive && chat} openTerminal={showTerminal} setSent={setSent}
       sentImages={imageSession.current && imageSession.current !== mediaKey ? [] : sentImages} onImageCount={setImageCount} showImages={showImages} setShowImages={setShowImages}/>}
     <div
@@ -3473,6 +3473,7 @@ export default function PromptComposer({
         </div>
       )}
       </div>
+      {docked && <PendingModel changes={changes}/>}
       <div className={docked ? "mc-toolbar" : undefined} style={docked ? undefined : { display: "contents" }}>
       {docked && <>
         <button aria-label="Attach files" data-tooltip="Attach files" onClick={() => void attachFiles()}><LuPlus size={16}/></button>
@@ -3503,16 +3504,7 @@ export default function PromptComposer({
         <div className="mc-send-tools">
           <ComposerPicker key={JSON.stringify([terminalType, backend, serverId])} serverId={serverId} isTabActive={isTabActive}
             liveModel={agy?.model ?? live?.model} liveFast={live?.fast}
-            {...{ sessionId, backend, terminalId, terminalType, context, state, read, write, screen }}
-            blocked={queue.run?.pauseRequested ? "You can change models when the agent stops."
-              : queue.active ? "Pause the prompt list to change models."
-              : queue.turnWorking ? "You can change models when the agent finishes this turn."
-              : modelBusy ? "Changing model settings…"
-              : state.permissionBusy ? "Changing permissions…"
-              : submitting || sendingCommand ? "Waiting for the current message to send…"
-              : signingIn ? "Sign in to change models." : undefined}
-            onBusy={setModelBusy} onError={setAttachmentError}
-            onChange={text => notifyChat.current?.(text)}/>
+            {...{ sessionId, backend, terminalId, terminalType, context, state, changes }}/>
           <ComposerMeter kind="context" lines={tokens ? [tokens] : []}/>
           <button className="mc-voice" aria-label="Voice typing" data-tooltip="Use Windows voice typing (Win+H)" onClick={() => {
             textareaRef.current?.focus(); setAttachmentError("Press Win+H to dictate into the message field.");

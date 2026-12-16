@@ -36,6 +36,30 @@ const rule = /^[─━═]{3,}$/u;
 const agyRule = /^[─━═]{3,}\s+ctx\s+[\d.,]+[kmg%]?(?:\/[\d.,]+[kmg]?)?\s+[─━═]+$/iu;
 const trim = (line: string) => line.trim().replace(/^[│┃]\s*|\s*[│┃]$/gu, "").trim();
 
+export const codexFooterRow = /^(?:(?:gpt-[\w.-]+|o\d[\w.-]*)\b.*(?:\bcontext\b|\d+% left)|\? for shortcuts\b)/i;
+const modelRow = /^(?:gpt-[\w.-]+|o\d[\w.-]*)\b/i;
+
+// Codex can draw an editor with no dividers. Only accept that layout if
+// the model status or shortcut footer identifies where the input ends.
+function codexInput(lines: string[], start: number, allowRunning: boolean) {
+  const below = lines.slice(start + 1).filter(Boolean);
+  const top = rule.test(lines[start - 1] ?? "");
+  const footer = below.findIndex((line, i) => codexFooterRow.test(line) ||
+    (modelRow.test(line) && ((top && rule.test(below[i - 1] ?? "")) ||
+      /^(?:[·•│]\s*)?context\b/i.test(below[i + 1] ?? ""))) ||
+    (allowRunning && /^(?:esc to interrupt\s+·\s+)?(?:tab to queue|enter to steer)\b/i.test(line)));
+  const end = footer < 0 ? below.length - 1 : footer;
+  // Match the live footer depth used by codexFooter. A previous prompt
+  // higher in the transcript cannot establish an idle editor.
+  if (end < 0 || below.length - end > 10) return;
+  if (footer < 0 && !(top && rule.test(below[end]))) return;
+  const body = below.slice(0, end);
+  // A blank first line may still have a multiline draft or text after
+  // a pasted chip. Only a final divider belongs to the editor chrome.
+  if (footer >= 0 && rule.test(body[body.length - 1] ?? "")) body.pop();
+  return [lines[start].slice(1), ...body].join(" ").trim();
+}
+
 /** A selection on an approval screen can have the same chevron. Require
  * the live editor and, before Enter, its complete echo of our own command. */
 export function editorText(cli: TerminalType, screen: Screen, allowRunning = false): string | undefined {
@@ -45,13 +69,15 @@ export function editorText(cli: TerminalType, screen: Screen, allowRunning = fal
   // The pane's activity badge can stay lit after an earlier switch.
   // Check the fresh TUI frame, including right before pressing Enter.
   const blocked = (rows: string[]) => inspectDialog(rows, cli).kind !== "none" || loginPrompt(cli, rows, true) ||
-    (!allowRunning && /esc to (?:interrupt|cancel)|ctrl\+b to run in background|[↓↑]\s*[\d.,]+k?\s*tokens/i.test(rows.slice(-18).join(" ")));
+    (!allowRunning && editorWorking(cli, { lines: rows, bottom: true }));
   if (blocked(screen.lines) || (editor !== screen.lines && blocked(editor))) return;
-  const lines = editor.map(trim);
+  const lines = editor.map(line => cli === "codex" ? line.trim() : trim(line));
   while (lines.length && !lines[lines.length - 1]) lines.pop();
   const prompt = cli === "codex" ? /^[›»](?:\s|$)/u : cli === "claude" ? /^❯(?:\s|$)/u : /^>(?:\s|$)/;
-  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 16); i--) {
+  const limit = cli === "codex" ? 0 : Math.max(0, lines.length - 16);
+  for (let i = lines.length - 1; i >= limit; i--) {
     if (!prompt.test(lines[i])) continue;
+    if (cli === "codex") return codexInput(lines, i, allowRunning);
     if (cli === "agy" && /^[│┃]/u.test(editor[i].trimStart())) {
       return lines[i].slice(1).trim();
     }
@@ -94,12 +120,14 @@ export function emptyInput(cli: TerminalType, text?: string) {
 /** Browsing is always safe. Keep a temporary lock on changes separate
  * from a CLI that genuinely does not support a live switch. */
 export function modelChangeBlock(cli: TerminalType, screen: Screen) {
+  if (!screen.lines.some(line => line.trim())) return "Waiting for the agent input to appear…";
   if (!screen.bottom) return "Scroll to the bottom of Terminal to change models.";
   if (inspectDialog(screen.lines, cli).kind !== "none" || loginPrompt(cli, screen.lines, true))
     return "Finish the open terminal prompt to change models.";
   if (editorWorking(cli, screen)) return "You can change models when the agent finishes this turn.";
   const text = editorText(cli, screen);
-  if (text !== undefined && !emptyInput(cli, text)) return "Check the unsent draft in Terminal before changing models.";
+  if (text === undefined) return "Waiting for the agent input to appear…";
+  if (!emptyInput(cli, text)) return "Check the unsent draft in Terminal before changing models.";
 }
 
 // Only new CLI acknowledgments count. Ignore earlier successes retained on
@@ -127,7 +155,8 @@ export function changeResult(cli: TerminalType, change: ModelChange, before: str
     const previous = codexFooter(before).model;
     if (!change.speed && current?.id.toLowerCase() === id.toLowerCase() &&
         (!effort || current.effort === effort) &&
-        (current.id !== previous?.id || current.effort !== previous?.effort)) return "applied";
+        (current.id.toLowerCase() !== previous?.id.toLowerCase() || current.effort !== previous?.effort) &&
+        emptyInput("codex", editorText("codex", { lines: after, bottom: true }))) return "applied";
     return;
   }
   if (cli === "agy" && change.variantName) {
@@ -146,10 +175,12 @@ export function changeResult(cli: TerminalType, change: ModelChange, before: str
   if (added(new RegExp("^" + prefix + phrase + "\\s+[\u0060'\"]?(?:claude )?" + escaped + "(?=\\s|$|[.:\u0060'\"])", "gm"))) return "applied";
 }
 
+// Only a blocked result is safe to retry automatically. An ambiguous
+// write may already have reached the terminal, even if the IPC failed.
 type Result = "applied" | "rejected" | "unsupported" | "review" | "cancelled" | { blocked: string };
 interface Transport {
   current: () => boolean;
-  write: (keys: string) => void;
+  write: (keys: string) => void | boolean | Promise<void | boolean>;
   read: () => Promise<Screen>;
   observed?: () => ModelChoice | undefined;
   pause?: (ms: number) => Promise<void>;
@@ -160,28 +191,38 @@ interface Transport {
 export async function changeLive(cli: TerminalType, change: ModelChange,
   { current, write, read, observed, pause = ms => new Promise(resolve => setTimeout(resolve, ms)) }: Transport): Promise<Result> {
   const command = changeCommand(cli, change);
+  if (!command) return "unsupported";
+  if (!current()) return "cancelled";
   const initial = observed?.();
   const before = await read().catch(() => null);
   if (!current()) return "cancelled";
-  if (!before) return "review";
+  if (!before) return { blocked: "Waiting for the terminal to reconnect…" };
   const blocked = modelChangeBlock(cli, before);
   if (blocked) return { blocked };
-  if (!command || editorText(cli, before) === undefined) return "unsupported";
-  write("\x1b[200~" + command + "\x1b[201~");
+  try {
+    if (await write("\x1b[200~" + command + "\x1b[201~") === false) return "review";
+  } catch { return "review"; }
   for (let i = 0; i < 10; i++) {
     await pause(i === 0 && cli === "claude" ? 160 : 75);
     if (!current()) return "cancelled";
     const frame = await read().catch(() => null);
     if (!current()) return "cancelled";
-    if (!frame || editorWorking(cli, frame) || inspectDialog(frame.lines, cli).kind !== "none") return "review";
-    if (editorText(cli, frame) !== command) continue;
-    write("\r");
+    if (!frame?.bottom || editorWorking(cli, frame) || inspectDialog(frame.lines, cli).kind !== "none"
+        || loginPrompt(cli, frame.lines, true)) return "review";
+    const echo = editorText(cli, frame);
+    if (echo !== command) {
+      if (echo && !emptyInput(cli, echo) && !command.startsWith(echo)) return "review";
+      continue;
+    }
+    try {
+      if (await write("\r") === false) return "review";
+    } catch { return "review"; }
     for (let step = 0; step < 32; step++) {
       await pause(125);
       if (!current()) return "cancelled";
       const result = await read().catch(() => null);
       if (!current()) return "cancelled";
-      if (!result || loginPrompt(cli, result.lines, true) || inspectDialog(result.lines, cli).kind !== "none") return "review";
+      if (!result?.bottom || loginPrompt(cli, result.lines, true) || inspectDialog(result.lines, cli).kind !== "none") return "review";
       const outcome = changeResult(cli, change, before.editorLines ?? before.lines, result.editorLines ?? result.lines);
       if (outcome) return outcome;
       // Antigravity can acknowledge with a display name rather than the

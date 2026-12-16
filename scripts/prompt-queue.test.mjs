@@ -13,6 +13,23 @@ const answer = (q, status = "DONE", body = "Result: fixed A\nChecks: npm test A 
 const advance = (q, status) => observeQueue(dispatched(q),[user(q),answer(q,status)],500);
 const review = () => advance(advance(run()));
 
+test("the user's prompt is the first content and unrelated reports never crowd out the next request", () => {
+  const q = run();
+  const wire = queueRequest(q);
+  assert.ok(wire.startsWith(receipt(q) + " · Task 1 of 2\n" + q.prompts[0] + "\n"));
+  assert.ok(wire.length - q.prompts[0].length <= 520);
+  assert.equal(wire.split(q.prompts[0]).length, 2);
+  assert.match(wire, /running app at desktop and mobile widths/);
+  assert.ok(wire.split("\n").at(-1).includes(receipt(q)));
+  const blocked = advance(q,"BLOCKED");
+  assert.doesNotMatch(queueRequest(blocked),/fixed A|Fix search|expect B/);
+  const missing = retryQueue(dispatched(q), "Missing report", 300, true);
+  const followup = queueRequest(missing);
+  assert.ok(followup.length < 280);
+  assert.doesNotMatch(followup,/Fix search|running app|Delegate independent/);
+  assert.ok(followup.split("\n").at(-1).includes(receipt(missing)));
+});
+
 test("one task at a time, optional delegation, a separate review and scoped tests", () => {
   const q = run();
   assert.ok(queueRequest(q).includes(q.prompts[0]));

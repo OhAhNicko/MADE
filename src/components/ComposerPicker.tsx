@@ -1,20 +1,18 @@
-import { changeLive, modelChangeBlock, type ChangeKind } from "../lib/composer-control";
-import { queueOwners } from "../lib/queue-checkpoints";
-import { activeAgyModel, agyLabel, agySelection, agyVariant, matchesAgyChoice, type AgyEntry } from "../lib/agy-models";
+import type { ChangeKind } from "../lib/composer-control";
+import { modelSelection } from "../lib/model-selection";
+import type { ModelSwitch } from "../hooks/usePendingModel";
+import { activeAgyModel, agyLabel, agyVariant, matchesAgyChoice, type AgyEntry } from "../lib/agy-models";
 import { AI_CLI_LABEL, cliTarget, isAiCli } from "../lib/cli-availability";
 import { modelCatalog, type ModelList } from "../lib/composer-catalog";
 import { useWslProjectLocation } from "../lib/wsl-cache";
 import { pickExecShell } from "../lib/remote-cli-shells";
-import type { Screen } from "../hooks/useComposerScreen";
 import { useAppStore } from "../store";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { LuCheck, LuChevronDown, LuRefreshCw, LuSearch, LuZap } from "react-icons/lu";
+import { LuCheck, LuChevronDown, LuClock3, LuX, LuRefreshCw, LuSearch, LuZap } from "react-icons/lu";
 import { SiClaude, SiOpenai } from "react-icons/si";
 import { AntigravityIcon } from "./AntigravityIcon";
-import { confirmAction } from "../lib/prompt-modal";
-import { getTerminalActions } from "../lib/terminal-actions";
-import { builtinModels, choiceFromArgs, modelArgs, validSlug, type ComposerModel, type ModelChoice } from "../lib/composer-models";
+import { builtinModels, validSlug, type ComposerModel, type ModelChoice } from "../lib/composer-models";
 import type { ComposerState } from "../hooks/useMadeComposer";
 import type { TerminalType, TerminalBackend } from "../types";
 import type { ContextInfo } from "../lib/context-parser";
@@ -35,13 +33,7 @@ interface PickerProps extends ComposerTarget {
   liveFast?: boolean;
   serverId?: string;
   isTabActive: boolean;
-  read: () => Promise<Screen>;
-  write: (keys: string) => void;
-  screen: Screen;
-  blocked?: string;
-  onBusy: (busy: boolean) => void;
-  onChange: (text: string) => void;
-  onError: (message: string) => void;
+  changes: ModelSwitch;
 }
 
 const empty = { models: [], cached: false, loading: false, revision: 0 };
@@ -88,7 +80,6 @@ function usePickerModels(cli: TerminalType, backend: TerminalBackend, serverId: 
 }
 
 const same = (a?: string, b?: string) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
-type Selection = { model: ComposerModel; choice: ModelChoice; fast: boolean; args: string[]; announce: boolean; kind: ChangeKind };
 
 // Keep one copy of the label. A second selection during fade-out replaces
 // the pending text without starting over or flashing an intermediate value.
@@ -137,21 +128,17 @@ function PickerLabel({ name, effort }: { name: string; effort?: string }) {
   </span>;
 }
 
-export default function ComposerPicker({ terminalId, terminalType: cli, backend, sessionId, context, state,
-  liveModel, liveFast, serverId, isTabActive, read, write, screen, blocked, onBusy, onChange, onError }: PickerProps) {
+export default function ComposerPicker({ terminalType: cli, backend, sessionId, context, state,
+  liveModel, liveFast, serverId, isTabActive, changes }: PickerProps) {
+  const { applying, pending, confirmed, followLive } = changes;
   const box = useRef<HTMLDivElement>(null);
+  const label = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const [filter, setFilter] = useState("");
   const { models, cached, loading, retry } = usePickerModels(cli, backend, serverId, open && state.ready,
     isTabActive && state.chat, state.ready);
-  const label = useRef<HTMLButtonElement>(null);
-  const observed = useRef(liveModel);
-  observed.current = liveModel;
-  const changing = useRef(false);
   const dragging = useRef(false);
   const keyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const restart = useRef<Selection | null>(null);
-  const [confirmed, setConfirmed] = useState<Selection>();
   const [effort, setEffort] = useState("");
   const fast = confirmed?.fast ?? liveFast ?? !!state.args?.includes("service_tier=fast");
   const [highlight, setHighlight] = useState(0);
@@ -165,14 +152,15 @@ export default function ComposerPicker({ terminalId, terminalType: cli, backend,
   const agy = cli === "agy" ? agyLabel(active) : undefined;
   const modelName = current?.name || agy?.name || active.replace(/^gpt-/, "GPT-").replace(/-[a-z]/g, s => s.toUpperCase()) ||
     (cli === "codex" ? "Codex" : cli === "claude" ? "Claude" : "Antigravity CLI");
-  const options = current?.efforts ?? [];
+  const editing = pending?.model ?? current;
+  const options = editing?.efforts ?? [];
   // Fixed Orchestrator IDs have no effort selector. A stale status line
   // from the previous model must not add an effort to their label.
-  const activeEffort = cli === "agy" && current && !options.length ? undefined :
+  const activeEffort = cli === "agy" && current && !current.efforts.length ? undefined :
     confirmed ? confirmed.choice.effort :
     agy?.effort || liveModel?.effort || (agy && current && agyVariant(current, active)?.effort) ||
     context?.effort || (same(state.launchedModel?.id, active) ? state.launchedModel?.effort : "");
-  const level = [effort, activeEffort, current?.defaultEffort, "high"].find(e => e && options.includes(e)) ?? options[0] ?? "";
+  const level = [effort, pending?.choice.effort, activeEffort, editing?.defaultEffort, "high"].find(e => e && options.includes(e)) ?? options[0] ?? "";
   const query = filter.trim().toLowerCase();
   const shown = models.filter(m => (m.name + " " + m.id).toLowerCase().includes(query) ||
     m.variants?.some(v => (v.name + " " + v.id).toLowerCase().includes(query)));
@@ -182,7 +170,7 @@ export default function ComposerPicker({ terminalId, terminalType: cli, backend,
   // A stale/offline catalog must not replace the live selection with its
   // first item or offer reasoning levels the CLI never advertised.
   const unlisted = cli === "codex" && !!active && !current;
-  const footer = [unlisted ? modelName : "", effortName(level || activeEffort || "")].filter(Boolean).join(" · ") || provider;
+  const footer = [unlisted && !pending ? modelName : "", effortName(level || activeEffort || "")].filter(Boolean).join(" · ") || provider;
 
   useEffect(() => {
     if (!open) return;
@@ -191,121 +179,57 @@ export default function ComposerPicker({ terminalId, terminalType: cli, backend,
     return () => window.removeEventListener("pointerdown", dismiss, true);
   }, [open]);
 
-  // Browsing never writes to the PTY. Keep the menu interactive while a
-  // paused list's current turn finishes, and unlock it on the next idle frame.
   const reason = !state.ready ? "Waiting for the terminal to start…"
-    : blocked ?? (open ? modelChangeBlock(cli, screen) : undefined);
+    : applying ? "Changing model settings…" : undefined;
   // A refresh or a new turn can invalidate a pending slider gesture.
-  const effortScope = JSON.stringify([current?.id, options]);
+  const effortScope = JSON.stringify([editing?.id, options]);
   useLayoutEffect(() => {
     dragging.current = false;
     setEffort("");
     return () => clearTimeout(keyTimer.current);
   }, [open, effortScope, reason, isTabActive, state.chat, sessionId]);
 
-  function finish(pick: Selection) {
-    setConfirmed(pick);
-    useAppStore.getState().rememberComposerModel(cli, pick.choice);
-    state.setModel({ type: cli, args: pick.args });
-    if (pick.announce) onChange("Model changed to " + pick.model.name);
-    if (pick.kind === "speed" && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+  useEffect(() => {
+    if (confirmed?.kind === "speed" && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
       label.current?.animate([{ backgroundColor: "#474747" }, { backgroundColor: "transparent" }],
         { duration: 250, easing: "ease-out" });
     }
-  }
-
-  // A restart is a request until the replacement PTY actually spawns.
-  useEffect(() => {
-    const pick = restart.current;
-    if (!state.ready) { setConfirmed(undefined); return; }
-    if (!pick || !same(pick.choice.id, state.launchedModel?.id)) return;
-    restart.current = null;
-    finish(pick);
-  }, [state.ready, state.launchedModel]);
+  }, [confirmed]);
 
   // Once the live status catches up, follow future terminal changes again.
   useEffect(() => {
     if (cli === "agy" && confirmed) {
-      const variant = agySelection(confirmed.model, confirmed.choice.effort);
-      if (matchesAgyChoice(liveModel, confirmed.choice, variant?.name)) setConfirmed(undefined);
+      if (matchesAgyChoice(liveModel, confirmed.choice, confirmed.variantName)) followLive();
       return;
     }
     if (confirmed && same(liveModel?.id, confirmed.choice.id) &&
         (liveFast == null || liveFast === confirmed.fast) &&
-        (!confirmed.choice.effort || liveModel?.effort === confirmed.choice.effort)) setConfirmed(undefined);
-  }, [cli, confirmed, liveModel?.id, liveModel?.effort, liveFast]);
+        (!confirmed.choice.effort || liveModel?.effort === confirmed.choice.effort)) followLive();
+  }, [cli, confirmed, liveModel?.id, liveModel?.effort, liveFast, followLive]);
 
-  async function commit(model: ComposerModel, kind: ChangeKind, selected?: string) {
-    if (changing.current || !state.isCurrent() || reason || state.isPasting() || queueOwners.has(terminalId)) return;
+  function commit(model: ComposerModel, kind: ChangeKind, selected?: string) {
+    if (reason || !state.isCurrent()) return;
     clearTimeout(keyTimer.current);
-    const nextFast = !!model.fast && (kind === "speed" ? !fast : fast);
-    const variant = cli === "agy" ? agySelection(model, selected) : undefined;
-    if (cli === "agy" && !variant) return;
-    const nextEffort = variant ? variant.effort : selected ?? (model.efforts.includes(activeEffort || "") ? activeEffort :
-      cli === "codex" ? model.defaultEffort : undefined);
-    const args = modelArgs(cli, variant ? { ...model, id: variant.id } : model, nextEffort || "", nextFast);
-    const choice = choiceFromArgs(args);
-    if (!choice) return;
-    const different = !same(model.id, current?.id ?? active);
-    if (!different && ((kind === "model" && (!selected || selected === activeEffort)) ||
-        (kind === "effort" && selected === activeEffort))) {
-      setOpen(false);
-      return;
-    }
-    const pick = { model, args, choice, fast: nextFast, announce: different, kind };
+    const pick = modelSelection(cli, model, kind, { id: current?.id ?? active, effort: activeEffort, fast }, pending, selected);
+    if (pick === undefined) return;
     setOpen(false);
     setEffort("");
-    onError("");
-    const target = getTerminalActions(terminalId);
-    const valid = () => !!box.current?.isConnected && state.isCurrent() && getTerminalActions(terminalId) === target
-      && !queueOwners.has(terminalId);
-    changing.current = true;
-    onBusy(true);
-    try {
-      const result = await changeLive(cli, {
-        choice, kind, variantName: variant?.name, speed: fast === nextFast ? undefined : nextFast ? "fast" : "standard",
-      }, { read, write, observed: () => observed.current,
-        current: () => valid() && !!box.current?.getClientRects().length });
-      if (!valid() || result === "cancelled") return;
-      if (typeof result === "object") { onError(result.blocked); return; }
-      if (result === "applied") { finish(pick); return; }
-      if (result === "rejected") {
-        onError("The CLI rejected this setting. Check Terminal for details.");
-        return;
-      }
-      if (result === "review") {
-        onError("The CLI hasn’t confirmed this change. Check Terminal before trying again.");
-        return;
-      }
-      if (!target || !await confirmAction({
-        title: "Restart this pane with " + model.name + "?",
-        detail: "Live switching is unavailable right now. " +
-          (sessionId ? "MADE will try to resume this conversation." : "A new conversation will start.") +
-          " Running work will stop." + (nextFast ? " Fast mode may cost more." : ""),
-        confirmLabel: "Restart pane",
-      })) return;
-      if (!valid()) return;
-      restart.current = pick;
-      state.setModel({ type: cli, args });
-      target.restart();
-    } finally {
-      changing.current = false;
-      onBusy(false);
-    }
+    if (pick) changes.select(pick);
+    else changes.cancel();
   }
 
   function select(m: ComposerModel) {
-    void commit(m, "model", agyVariant(m, query)?.effort);
+    commit(m, "model", agyVariant(m, query)?.effort);
   }
 
   function commitEffort(index: number) {
     clearTimeout(keyTimer.current);
-    if (current && options[index]) void commit(current, "effort", options[index]);
+    if (editing && options[index]) commit(editing, "effort", options[index]);
   }
 
   return <div ref={box} className="mc-picker">
     <button ref={label} data-mc-command="model" className="mc-model" aria-label="Choose model" aria-expanded={open}
-      aria-haspopup="dialog" aria-busy={changing.current}
+      aria-haspopup="dialog" aria-busy={applying}
       data-tooltip={[modelName, effortName(activeEffort || "")].filter(Boolean).join(" · ")}
       onClick={() => {
         setOpen(!open); setFilter(""); setHighlight(0); setEffort(""); dragging.current = false;
@@ -337,7 +261,7 @@ export default function ComposerPicker({ terminalId, terminalType: cli, backend,
       <div className="mc-models" aria-busy={loading}>
         {shown.map((m, i) => <button key={m.id} disabled={!!reason} onPointerMove={() => setHighlight(i)}
           aria-current={current?.id === m.id} className={highlight === i ? "highlight" : ""} onClick={() => select(m)}>
-          {m.name}{current?.id === m.id && <LuCheck size={14}/>}
+          {m.name}{pending?.model.id === m.id ? <LuClock3 size={14} aria-label="Pending"/> : current?.id === m.id && <LuCheck size={14}/>}
         </button>)}
         {!shown.length && (loading ? <p role="status">Reading CLI models…</p>
           : custom ? <button disabled={!!reason} onClick={() => select(customModel)}>Use {filter}</button>
@@ -378,9 +302,23 @@ export default function ComposerPicker({ terminalId, terminalType: cli, backend,
           aria-label="Refresh models" data-tooltip={cached ? "Showing saved models. Retry the CLI lookup."
             : "Current model missing from the list. Refresh Codex models."}
           onClick={retry}><LuRefreshCw size={13}/></button>}
-        {current?.fast && <button disabled={!!reason} aria-pressed={fast} data-tooltip="Fast mode may cost more"
-          onClick={() => void commit(current, "speed")}><LuZap size={12}/> Fast</button>}
+        {editing?.fast && <button disabled={!!reason} aria-pressed={pending?.fast ?? fast} data-tooltip="Fast mode may cost more"
+          onClick={() => commit(editing, "speed")}><LuZap size={12}/> Fast</button>}
       </div>
     </div>}
+  </div>;
+}
+
+export function PendingModel({ changes }: { changes: ModelSwitch }) {
+  const { pending, applying, cancel } = changes;
+  if (!pending) return null;
+  const detail = [pending.model.name, effortName(pending.choice.effort ?? ""), pending.fast ? "Fast" : ""]
+    .filter(Boolean).join(" · ");
+  return <div className="mc-model-pending" role="status">
+    <LuClock3 size={14} aria-hidden/>
+    <strong>Model change pending</strong>
+    <span data-tooltip={detail}>{detail}</span>
+    {!applying && <button type="button" aria-label="Cancel model change" data-tooltip="Cancel model change"
+      onClick={cancel}><LuX size={14}/></button>}
   </div>;
 }

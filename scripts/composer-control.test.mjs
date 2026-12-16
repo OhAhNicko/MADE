@@ -4,6 +4,7 @@ import { changeCommand, changeLive, changeResult, editorText, modelChangeBlock }
 import { beforeClear, conversationTurns, withChatNotices } from "../src/lib/composer-turns.ts";
 import { mergeMessages, imageKey } from "../src/lib/composer-images.ts";
 import { codexFooter } from "../src/lib/cli-statusline.ts";
+import { editorInput, idleQueueEditor } from "../src/lib/queue-transport.ts";
 
 const codex = { kind: "model", choice: { id: "gpt-6.3-astra", effort: "medium" } };
 const rule = "─".repeat(58);
@@ -62,6 +63,7 @@ test("the paused list's double-chevron Codex footer keeps the current model acro
   const screen = (value, model, ...hints) => frame(rule, "» " + value, rule,
     model + " · Context 73% left · demo · main · Context 27%", "used · weekly 30% left · Standard", ...hints);
   const initial = "GPT-6.3-Astra ultra";
+  assert.equal(modelChangeBlock("codex",frame(rule, "»", rule, initial, "? for shortcuts")), undefined);
   const pasted = screen("[Pasted Content 1562 chars]", initial, "tab to queue message");
   const footer = codexFooter(pasted.lines);
   assert.deepEqual(footer.model, {id:"GPT-6.3-Astra",effort:"ultra"});
@@ -74,6 +76,76 @@ test("the paused list's double-chevron Codex footer keeps the current model acro
   const io = driver([ready,screen(command,initial),screen("", "GPT-6.3-Astra medium", "? for shortcuts")]);
   assert.equal(await changeLive("codex",codex,io),"applied");
   assert.deepEqual(io.writes, ["\x1b[200~"+command+"\x1b[201~", "\r"]);
+});
+
+test("queue and model controls recognize the same unbordered Codex editor after a list finishes", async () => {
+  for (const chevron of ["›", "»"]) {
+    const screen = (value, model = "GPT-6.3-Astra persistent") => frame(
+      "• Verification finished", "", chevron + " " + value, "", model + " ·", "Context 73% left · demo · main",
+      "Context 27% used · weekly 30% left · Standard", "← for agents · ? for shortcuts", "");
+    const ready = screen("Explain this codebase");
+    const after = screen("Ask Codex to do anything", "GPT-6.3-Astra medium");
+    assert.ok(idleQueueEditor("codex", ready));
+    assert.equal(modelChangeBlock("codex", ready), undefined);
+    assert.equal(editorInput("codex", ready), editorText("codex", ready));
+    const io = driver([ready, screen(command), after]);
+    assert.equal(await changeLive("codex", { ...codex, kind:"effort" }, io), "applied");
+    assert.deepEqual(io.writes, ["\x1b[200~" + command + "\x1b[201~", "\r"]);
+  }
+});
+
+test("redraws, unreadable frames and drafts defer a model change without touching the terminal", async () => {
+  const footer = "GPT-6.3-Astra persistent · Context 80% left";
+  for (const input of [
+    frame(), frame("»"), frame("» Ask Codex to do anything", "Unrecognized footer"), frame("shell $"),
+    frame("»", "my draft", footer), frame("»", rule, "another line", footer), prompt("│"),
+    frame(rule, "»", rule, "user@machine $"), frame("»", footer, ...Array(12).fill("unrelated output")),
+    frame("› [Pasted Content 1562 chars]", footer), frame("›", footer, "tab to queue message"),
+    frame("• Working (esc to interrupt)", ...Array(24).fill(""), "›", footer),
+  ]) {
+    assert.ok(modelChangeBlock("codex", input));
+    const io = driver([input]);
+    assert.ok((await changeLive("codex", codex, io)).blocked);
+    assert.deepEqual(io.writes, []);
+  }
+  for (const cli of ["codex", "claude", "agy"]) {
+    const io = driver([]);
+    io.read = async () => { throw new Error("terminal reconnecting"); };
+    assert.ok((await changeLive(cli, codex, io)).blocked);
+    assert.deepEqual(io.writes, []);
+  }
+});
+
+test("a draft, scrollback or login arriving after paste suppresses Enter even if a matching echo arrives later", async () => {
+  for (const interrupted of [prompt("another draft"), { ...prompt(command), bottom:false },
+    frame("Select a login method", "› 1. Sign in with ChatGPT", "2. Use your own API key"),
+    frame("» " + command, "another line", "? for shortcuts")]) {
+    const io = driver([prompt(), interrupted, prompt(command), prompt("",[success])]);
+    assert.equal(await changeLive("codex", codex, io), "review");
+    assert.deepEqual(io.writes, ["\x1b[200~" + command + "\x1b[201~"]);
+  }
+});
+
+test("failed asynchronous writes and ambiguous acknowledgements never authorize an automatic resend", async () => {
+  for (const failAt of [1,2]) {
+    for (const reject of [false,true]) {
+      const io = driver([prompt(), prompt(command), prompt("", [success])]);
+      io.write = async keys => {
+        io.writes.push(keys);
+        if (io.writes.length !== failAt) return true;
+        if (reject) throw new Error("IPC failed");
+        return false;
+      };
+      assert.equal(await changeLive("codex", codex, io), "review");
+      assert.equal(io.writes.length, failAt);
+    }
+  }
+  for (const unverified of [frame("GPT-6.3-Astra medium · Context 72% left"),
+    { ...prompt("", [success]), bottom:false }, prompt()]) {
+    const io = driver([prompt(), prompt(command), unverified]);
+    assert.equal(await changeLive("codex", codex, io), "review");
+    assert.equal(io.writes.length, 2);
+  }
 });
 
 test("busy dialogs, another draft and stale processes never receive automatic Enter", async () => {

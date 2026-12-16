@@ -52,7 +52,7 @@ test("steering uses the exact note index even when future, current and general n
   q = withQueueNote(q, "Only the second", 1);
   q = withQueueNote(q, "General reminder");
   assert.equal(nextNoteIndex(q), 1);
-  assert.match(steeringRequest(q), /Note 2\nApply this clarification to prompt 1 only/);
+  assert.match(steeringRequest(q), /Note 2 · Prompt 1 only\nOnly the first$/);
   assert.doesNotMatch(steeringRequest(q), /third|second|reminder/);
   const stale = observeQueue({...q,steering:0},[{role:"user", text:steeringRequest(q)}]);
   assert.equal(stale.sentNotes, 0);

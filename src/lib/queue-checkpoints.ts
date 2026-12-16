@@ -1,4 +1,4 @@
-import { queueProgress, type PromptQueue } from "./prompt-queue.ts";
+import { inReview, interruptedWork, queueProgress, type PromptQueue } from "./prompt-queue.ts";
 import { listError } from "./prompt-list.ts";
 import { verifiedSuite } from "./queue-evidence.ts";
 
@@ -62,7 +62,11 @@ function valid({ run, pane }: Checkpoint) {
     && run.results.every(row => ["done", "blocked"].includes(row?.status)
       && (row.notesThrough === undefined || (Number.isInteger(row.notesThrough)
         && row.notesThrough >= 0 && row.notesThrough <= (run.notes?.length ?? 0)))
-      && typeof row.body === "string" && !listError(row.body))
+      && typeof row.body === "string" && !listError(row.body)
+      && (row.recovery === undefined || row.recovery === "attempted" ||
+        (row.recovery === "pending" && row.status === "blocked" && !row.unverified && interruptedWork(row.body))))
+    && (run.suiteRetried === undefined || (run.suiteRetried === true && inReview(run)))
+    && (!inReview(run) || !run.results.some(row => row.recovery === "pending"))
     && (run.revisit === undefined || (!run.ended && queueProgress(run).updates.has(run.revisit)))
     && (!run.ended || !queueProgress(run).updates.size)
     && (!run.suite || (run.results.length === run.prompts.length

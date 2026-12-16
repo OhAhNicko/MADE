@@ -8,6 +8,8 @@ import type { PromptRef } from "./prompt-library.ts";
 
 export type ItemResult = {
   status: "done" | "blocked"; body: string; duration: number; unverified?: string;
+  // Independent of transport/report retries, which reset between turns.
+  recovery?: "pending" | "attempted";
   // Length of the note log when this version of the result was recorded.
   notesThrough?: number;
 };
@@ -37,6 +39,7 @@ export interface PromptQueue extends QueueOptions {
   // A clarification can update a reported item without rewinding the list.
   revisit?: number;
   suite?: Suite;
+  suiteRetried?: boolean;
   started: number;
   itemStarted: number;
   ended?: number;
@@ -94,17 +97,22 @@ function appliesTo(note: QueueNote, item: number) {
 
 // Insertion order batches notes on the same row without losing the order
 // in which the user requested changes to different prompts.
-function pendingUpdates(run: PromptQueue) {
+function pendingUpdates(run: PromptQueue, includeInterrupted = run.results.length === run.prompts.length) {
   const updates = new Set<number>();
   run.notes?.forEach((note, i) => {
     const result = run.results[note.item];
     if (note.scope === "prompt" && result && i >= (result.notesThrough ?? 0)) updates.add(note.item);
   });
+  // Prioritize explicit notes. Automatically revisit interrupted items in
+  // list order only after all independent prompts have had their first turn.
+  if (includeInterrupted) run.results.forEach((result, item) => {
+    if (result.recovery === "pending") updates.add(item);
+  });
   return updates;
 }
 
 export function queueProgress(run: PromptQueue) {
-  const updates = pendingUpdates(run);
+  const updates = pendingUpdates(run, true);
   const done = run.results.filter((r, i) => r.status === "done" && !updates.has(i)).length;
   return { updates, done, blocked: run.results.length - updates.size - done };
 }
@@ -163,12 +171,18 @@ export function steeringRequest(run: PromptQueue) {
   const index = nextNoteIndex(run);
   const note = run.notes?.[index];
   if (!note || !run.received || !run.sent || run.mode === "report" || run.steering !== undefined) return;
-  const scope = note.scope === "prompt" ? `prompt ${note.item + 1} only` : "your current work";
-  return `${receipt(run)} · Note ${index + 1}\nApply this clarification to ${scope} and keep the original final reply format.\n${note.text}`;
+  const scope = note.scope === "prompt" ? `Prompt ${note.item + 1} only` : "Current and remaining tasks";
+  return `${receipt(run)} · Note ${index + 1} · ${scope}\n${note.text}`;
+}
+
+function taskOutcome(result: ItemResult) {
+  return reportFields(result.body)("result").replace(/\s+/g, " ").trim().slice(0, 160);
 }
 
 function summary(run: PromptQueue) {
-  return run.results.map((r, i) => `${i + 1}. ${heading(run.prompts[i])} [${r.status}] ${r.body.slice(0, 450)}`).join("\n").slice(-18000);
+  return run.results.map((r, i) =>
+    `${i + 1}. [${r.status}] ${heading(run.prompts[i])} — ${taskOutcome(r)}`
+  ).join("\n").slice(0, 18000);
 }
 
 function clarifications(run: PromptQueue, item: number) {
@@ -190,62 +204,47 @@ export function queueRequest(run: PromptQueue, paths: string[] = []): string {
   const marker = receipt(run);
   const review = inReview(run);
   const item = queueItem(run);
+  const interrupted = run.results[item]?.recovery === "pending";
   if (paths.length !== turnImages(run).length || paths.some(path => !path.trim() || /[\r\n"]/.test(path) || listError(path)))
     throw new Error("Could not verify the images for this prompt.");
   const task = review ? "Final verification" : `Task ${item + 1} of ${run.prompts.length}` +
-    (run.revisit === undefined ? "" : " · Follow-up");
+    (interrupted ? " · Resume interrupted task" : run.revisit === undefined ? "" : " · Follow-up");
+  const header = marker + " · " + task;
+  const report = run.mode === "report";
+  // Keep the receipt in the visible tail of a scrolled Neon draft. The
+  // first line routes the reply, then the user's words come before ours.
+  const status = review ? "PASS, FAIL or BLOCKED" : "DONE or BLOCKED";
+  const reply = `First line: ${marker} followed by ${status}.`;
+  if (report) {
+    const guidance = review && run.correction
+      ? "Correct the verification report once. Do not edit files. " + run.correction
+      : "Only return the missing report. Do not repeat work. If interrupted, say so in Checks.";
+    const labels = review ? "Checks: counts\nReview: issues" : "Result: change or blocker\nChecks: outcome\nTest: steps\nDecision: choice or none";
+    return [header, guidance, labels, reply].join("\n");
+  }
+
   const notes = clarifications(run, item);
-  const team = run.team
-    ? "Lead a team when your CLI supports delegation. Delegate independent, non-overlapping work to available agents. Integrate their results, wait for every worker and verify the combined change yourself. Otherwise work solo. Mention which you used."
+  const scope = run.team
+    ? "Delegate independent parts if supported. Wait for helpers and verify their work."
     : "Work as a single agent.";
-  const prior = run.revisit !== undefined ? run.results[item].body.slice(0, 4000)
-    : review || run.mode === "recover" ? summary(run) :
-    run.results.map((r, i) => r.status === "blocked" ? `#${i + 1} ${heading(run.prompts[i])}: ${r.body.slice(0, 280)}` : "").filter(Boolean).join("\n");
-  const work = review
-    ? "Run the complete test suite for all affected files and features only. Inspect the changes, fix relevant failures and rerun. Report real commands and outcomes. Use BLOCKED if tests could not run, FAIL for remaining failures. Do not claim unverified success. Highlight any decisions and alternatives from this review, and any corrections to the per-item test steps."
-    : run.revisit !== undefined
-    ? "Revisit only this prompt. Apply the new clarification to the existing result or address the earlier blocker. Run focused checks on the adjustment. Report BLOCKED if it still cannot be completed."
-    : "Implement this one prompt fully. Run focused checks where useful, fix regressions and retest. If it depends on blocked work or remains blocked after reasonable attempts, explain the blocker and how to unblock it. Do not start another item.";
-  const format = review
-    ? `${marker} PASS (or FAIL or BLOCKED)
-Checks: final run only, N/N tests passed or the actual failed/blocked counts and affected scope, no commands or paths
-Review: one short sentence on remaining risks, fixes or corrections to test steps
-Caveat: skipped checks, pre-existing errors or limitations, or none`
-    : `${marker} DONE (or BLOCKED)
-Result: one precise sentence (max 24 words) describing the user-visible change or blocker, no paths
-Implementation: one useful detail about how it works, no file lists
-Checks: one short outcome with counts or why skipped
-Test: 1–3 short numbered manual steps with expected results, one per line`;
-  const decisions = `Decision: none
-For each real decision replace "Decision: none" with this group of separate lines. Repeat Alternative for each viable option. Do not invent choices.
-Decision: short question the user can revisit
-Selected: recommended option you implemented
-Reason: why you chose it, one sentence
-Alternative: one specific alternative
-Change: how to switch later`;
+  const taskScope = interrupted ? "Resume this interrupted task only. Verify existing changes and finish what’s missing."
+    : run.mode === "recover" ? "Inspect existing work first. Finish only what remains."
+    : run.followUp || run.revisit !== undefined ? "Make only the adjustments requested in the notes."
+    : "Finish this task only.";
   return [
-    `${marker} · ${task}`,
-    "This is an unattended run. Resolve routine decisions yourself using your recommended reversible choice. Do not pause to ask the user or present a choice menu. Record the choice, reasoning and alternatives for review afterward. Stay within authorized permissions. If a necessary action is not authorized, use a safe alternative or report the item BLOCKED so independent work can continue.",
-    review && run.correction
-      ? `Correct the verification report once using the existing evidence. ${run.correction} Do not edit files or repeat work. Provide the actual final test counts or the exact check and outcome. Report FAIL for unresolved failures and BLOCKED if tests were not run or cannot be verified.`
-      : run.mode === "report"
-      ? "Your previous reply lacked the required result. Only return the missing report for that same task from the available evidence. Do not repeat work. If uncertain use BLOCKED."
-      : [team, work, run.mode === "recover" && "This is a retry. Inspect existing work first and resume only what is unfinished. Never repeat irreversible actions.",
-        "Preserve unrelated work and limit changes to the requested scope. During substantial work, post occasional public estimates on a line like Progress: 40% when supported."].filter(Boolean).join(" "),
-    run.handoff && run.mode === "recover" &&
-      "Resume this same task from the saved stopping point. Verify the current files and checks first. Continue only unfinished work. Treat this previous status as context only:\n" + run.handoff,
-    prior && run.mode !== "report" && "Recorded earlier outcomes for context only:\n" + prior,
-    !review && run.mode !== "report" && "Requested work:\n" + run.prompts[item],
-    paths.length > 0 && "Reference images for prompt " + (item + 1) + " only. Open and inspect each file as visual context for this task. If you cannot view a required image, report BLOCKED. Omit these temporary paths from your report.\n" +
+    header + "\n" + (review
+      ? "Run the complete test suite for all affected files and features only. Fix issues and retest. Use FAIL for failures or BLOCKED if untested."
+      : run.prompts[item]),
+    notes && "Notes (latest wins):\n" + notes,
+    paths.length > 0 && "Inspect these images for this task:\n" +
       paths.map((path, i) => `Image ${i+1}: "${path}"`).join("\n"),
-    notes && "User clarifications in order. Respect each scope. Later notes take precedence within that scope:\n" + notes,
-    (run.followUp || run.revisit !== undefined) && run.mode !== "report" &&
-      "This is a clarification of this item. Inspect the work already done and apply only the adjustments needed for the notes. Do not redo completed work. Verify the adjusted result and return the complete updated report for this item, retaining relevant decisions and alternatives.",
-    // Keep the receipt in the visible tail so a scrolled Neon editor can
-    // verify the paste before submitting it.
-    "End this turn with a concise final reply using these labels. Replace the hints. Keep commands and file paths in Evidence only.\n" +
-      format + "\n" + decisions + "\nEvidence: exact commands, outcomes and relevant files for the technical log\n\n" +
-      `Start the reply with ${marker} and ONE status only. Omit parentheses.`,
+    run.handoff && run.mode === "recover" && "Last stopping point:\n" + run.handoff,
+    review ? summary(run) : run.revisit !== undefined && "Previously: " + taskOutcome(run.results[item]),
+    [!review && taskScope, scope, "Do not pause to ask about routine defaults. Respect permissions.",
+      !review && "Test and refine. Check UI in the running app at desktop and mobile widths. Match nearby elements or explain any gaps."].filter(Boolean).join(" "),
+    review ? "Report briefly:\nChecks: test counts\nReview: fixes and risks\nEvidence: commands"
+      : "Brief lines:\nResult: change or why blocked\nChecks: outcome\nTest: steps + expected results\nDecision: none or question with Selected: Reason: Alternative: Change:\nOptional: Implementation: Evidence:",
+    reply,
   ].filter(Boolean).join("\n\n");
 }
 
@@ -262,7 +261,8 @@ export function queueReport(run: PromptQueue): string {
     ...run.prompts.map((text, i) => {
       const result = run.results[i];
       const body = result?.body.replace(/^(Result|Implementation|Checks|Test|Decision|Selected|Reason|Alternative|Change|Evidence):[ \t]*/gim, "\n**$1**  \n").trim();
-      const state = updates.has(i) ? "UPDATE PENDING · Previous result" : result?.status.toUpperCase();
+      const state = result?.recovery === "pending" ? "RETRY PENDING · Interrupted"
+        : updates.has(i) ? "UPDATE PENDING · Previous result" : result?.status.toUpperCase();
       return `## ${i + 1}. ${heading(text)}\n\n${result ? "**" + state + "**\n\n" + body : "Unverified"}`;
     }),
     "## Final focused suite\n\n" + (run.suite ? "**" + run.suite.status.toUpperCase() + "**\n\n" + run.suite.body : "Awaiting verification"),
@@ -387,11 +387,31 @@ function recordChoices(run: PromptQueue, body: string) {
 // The receipt's middle number identifies the next slot in the original
 // sequence. Revisions share that slot and must always get a new attempt.
 function nextTurn(run: PromptQueue, now: number): PromptQueue {
-  return { ...run, handoff: undefined, pauseReceipt: undefined, itemStarted: now, revisit: pendingUpdates(run).values().next().value,
+  const revisit = pendingUpdates(run).values().next().value;
+  const interrupted = revisit !== undefined && run.results[revisit].recovery === "pending";
+  return { ...run, handoff: undefined, pauseReceipt: undefined, itemStarted: now, revisit, suiteRetried: undefined,
     sent: undefined, received: false, steering: undefined, sentNotes: undefined,
     candidate: undefined, followUp: false, correction: undefined, unverified: undefined,
-    estimate: undefined, retries: 0, mode: "implement", attempt: run.attempt + 1,
+    estimate: undefined, retries: 0, mode: interrupted ? "recover" : "implement", attempt: run.attempt + 1,
     retryAt: undefined, retryReason: undefined };
+}
+
+const stopReasons = [
+  /\b(?:permission\w*|approv\w*|authori[sz]\w*|authenticat\w*|access|denied|forbidden|credentials?|password|sign[- ]?in|api key|secrets?)\b/i,
+  /\b(?:quota|rate limit|network|offline|external|unavailable|dependenc(?:y|ies)|missing (?:file|key|token|data|tool)|failed|failures?|timeout|timed out)\b/i,
+  /\b(?:cancell?ed|by (?:the )?user|user[- ](?:requested|interrupted|stopped)|requires? (?:the )?user|do not (?:retry|resume|continue))\b/i,
+];
+
+// Only an explicit interruption in a verified BLOCKED report can schedule
+// work. Silence, malformed replies, quoted evidence and test failures cannot.
+export function interruptedWork(body: string, review = false) {
+  const field = reportFields(body);
+  const result = field(review ? "review" : "result");
+  const checks = field("checks");
+  if (!result || !checks || stopReasons.some(reason => reason.test(body))) return false;
+  const outcome = result + "\n" + checks;
+  return /\breport(?:-only)? (?:request|prompt) (?:interrupted|cut short)\b/i.test(outcome) ||
+    /(?:^|\b(?:work|implementation|task|turn|testing|verification|review|execution|run)\s+(?:(?:was|is|got|had been|has been)\s+)?)(?:interrupted|cut short)(?=$|[.,:]|\s+(?:during|while|before|by (?:(?:the|a) )?report)\b)/im.test(outcome);
 }
 
 function finish(run: PromptQueue, response: string, now: number): PromptQueue {
@@ -448,6 +468,8 @@ function finish(run: PromptQueue, response: string, now: number): PromptQueue {
   }
   body = recordChoices(run, body);
   if (review) {
+    if (outcome === "blocked" && run.mode === "report" && !run.correction && !run.suiteRetried && interruptedWork(body, true))
+      return { ...nextTurn(run, now), mode: "recover", suiteRetried: true };
     return { ...nextTurn(run, now), ended: now, paused: undefined, pauseRequested: undefined,
       suite: { status: outcome as Suite["status"], body } };
   }
@@ -457,7 +479,9 @@ function finish(run: PromptQueue, response: string, now: number): PromptQueue {
 function recordItem(run: PromptQueue, now: number, status: ItemResult["status"], body: string, unverified?: string) {
   const results = [...run.results];
   const item = queueItem(run);
-  results[item] = { status, body, unverified, notesThrough: run.notes?.length,
+  const recovery = results[item]?.recovery ? "attempted"
+    : !results[item] && status === "blocked" && !unverified && interruptedWork(body) ? "pending" : undefined;
+  results[item] = { status, body, unverified, recovery, notesThrough: run.notes?.length,
     duration: (results[item]?.duration ?? 0) + Math.max(0, now - run.itemStarted) };
   return nextTurn({ ...run, results }, now);
 }
