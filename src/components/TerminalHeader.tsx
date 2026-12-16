@@ -14,7 +14,7 @@ import { liveSessionIds, ownsSession, validSessionId } from "../lib/session-owne
 import { sessionStillExists } from "../lib/session-exists";
 import { supportsSessionResume } from "../lib/session-resume";
 import { readSessionsIndex, resolveSessionName, readSessionFirstPrompt, slugify } from "../lib/sessions-index";
-import { truncateSessionTitle } from "../lib/session-title";
+import { automaticSessionTitle, truncateSessionTitle } from "../lib/session-title";
 import { openDevServerUrl, wantsInAppOpen } from "../lib/open-dev-server-url";
 import { getQuickOpenServer } from "../lib/dev-server-lookup";
 import { useAppStore } from "../store";
@@ -332,9 +332,10 @@ function SessionPicker({
       const indexEntry = index.get(s.id);
       const autoName = indexEntry ? resolveSessionName(indexEntry) : undefined;
       const fallbackSlug = fallbackSlugs[s.id];
+      const fallback = s.id === currentSessionId && contextSessionName || s.id.slice(0, 8);
       merged.push({
         id: s.id,
-        name: s.isRenamed ? s.name : (s.name || autoName || fallbackSlug || (s.id === currentSessionId ? (contextSessionName || s.id.slice(0, 8)) : s.id.slice(0, 8))),
+        name: s.isRenamed ? s.name : automaticSessionTitle(s.name || autoName || fallbackSlug || fallback),
         isFromStore: true,
         isCurrent: s.id === currentSessionId,
         isRenamed: s.isRenamed,
@@ -347,7 +348,7 @@ function SessionPicker({
       if (storeIds.has(entry.sessionId)) continue;
       merged.push({
         id: entry.sessionId,
-        name: resolveSessionName(entry),
+        name: entry.customTitle ? resolveSessionName(entry) : automaticSessionTitle(resolveSessionName(entry)),
         isFromStore: false,
         isCurrent: entry.sessionId === currentSessionId,
         isRenamed: false,
@@ -822,7 +823,8 @@ export default function TerminalHeader({
   const contextName = contextInfo?.sessionName;
   const cappedContextName = contextName ? truncateSessionTitle(contextName) : null;
   const sessionDisplayName = sessionResumeId
-    ? currentSession?.name || cappedContextName || sessionResumeId.slice(0, 8)
+    ? currentSession?.isRenamed ? currentSession.name :
+      automaticSessionTitle(currentSession?.name || cappedContextName || sessionResumeId.slice(0, 8))
     : null;
 
   useEffect(() => {
@@ -1396,7 +1398,8 @@ export default function TerminalHeader({
                   // Capped: the input is 120px wide, and seeding it with a
                   // raw first message would make the user delete a
                   // paragraph before they can type a name.
-                  setInlineRenameValue(currentSession?.name || cappedContextName || "");
+                  setInlineRenameValue(currentSession?.isRenamed ? currentSession.name :
+                    automaticSessionTitle(currentSession?.name || cappedContextName || ""));
                   setShowSessionPicker(false);
                   setInlineRenaming(true);
                 }
@@ -1741,7 +1744,8 @@ export default function TerminalHeader({
       {showSessionPicker && isResumable && !jiraOwner && (
         composerView && isAiCli(terminalType) && workingDir ? (
           <ComposerHistory
-            key={JSON.stringify([terminalId, terminalType, sessionResumeId, workingDir, backend, serverId])}
+            key={JSON.stringify([terminalId, terminalType, workingDir, backend, serverId])}
+            currentSessionId={sessionResumeId}
             source={{ terminalId, cli: terminalType, cwd: workingDir,
               backend: serverId ? "ssh" : backend ?? useAppStore.getState().terminalBackend ?? "wsl", serverId }}
             anchorRef={historyAnchor}

@@ -1,5 +1,6 @@
 import type { AiCli } from "./cli-catalog";
 import type { TerminalBackend } from "../types";
+import { automaticSessionTitle } from "./session-title.ts";
 
 /** Only a standalone v2 command belongs to MADE. Explicit CLI targets
  * and mentions in a longer prompt must still reach the agent. */
@@ -16,6 +17,7 @@ export interface HistorySource {
   serverId?: string;
 }
 export interface HistorySummary {
+  promptListId?: string | null;
   preview?: string;
   previewRole?: "user" | "assistant" | null;
   model?: string | null;
@@ -29,6 +31,7 @@ export interface HistoryRow extends HistorySummary {
   cli: AiCli;
   cwd: string;
   title: string;
+  customTitle?: boolean;
   registryPath?: string;
   group: string;
   external: boolean;
@@ -89,6 +92,18 @@ export function historyAction(current: HistorySource, row: HistoryRow) {
     return "replace";
   }
   return "new";
+}
+
+// Titles change independently of the transcript. A background name poll
+// must not discard previews or cause a new directory scan.
+export function historyTitle(row: HistoryRow, registered?: HistoryRow, renamed?: string) {
+  if (renamed) return renamed;
+  if (row.customTitle) return row.title;
+  return automaticSessionTitle(registered?.title ?? row.title, row.promptListId);
+}
+
+export function historyMembership(verified: ReadonlyMap<string, HistoryRow>, paths: ReadonlyMap<string, string>, external: boolean) {
+  return JSON.stringify([Array.from(verified.keys()).sort(), external ? Array.from(paths.keys()).sort() : []]);
 }
 
 export function filterHistory(rows: HistoryRow[], query: string, cli: string, byName: boolean) {

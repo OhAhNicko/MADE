@@ -232,6 +232,16 @@ fn unavailable(id: &str, status: &str) -> Value {
         "messageCount":null, "modifiedMs":null, "transcriptStatus":status})
 }
 
+// Only return the short receipt, never the first prompt. A later list in an
+// existing conversation must not take over that conversation's name.
+fn prompt_list_id(prompt: &str) -> Option<&str> {
+    static HEADER: OnceLock<regex::Regex> = OnceLock::new();
+    let pattern = HEADER.get_or_init(|| regex::Regex::new(
+        r"^MQ-([a-f0-9]{8})-[1-9][0-9]*-[1-9][0-9]* · Task [1-9][0-9]* of [1-9][0-9]*(?: · .*)?$",
+    ).unwrap());
+    Some(pattern.captures(prompt.lines().next()?)?.get(1)?.as_str())
+}
+
 fn summarize(cli: &str, id: &str, path: &Path) -> io::Result<Value> {
     type Cache = HashMap<PathBuf, (SystemTime, u64, Value)>;
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
@@ -246,6 +256,8 @@ fn summarize(cli: &str, id: &str, path: &Path) -> io::Result<Value> {
     let mut role: Option<String> = None;
     let mut model = None;
     let mut count = 0u64;
+    let mut first_user = true;
+    let mut list_id = None;
     let mut public = Vec::new();
     scan(File::open(path)?, meta.len(), |event, _, _| {
         if let Some(name) = model_name(cli, event) {
@@ -261,6 +273,10 @@ fn summarize(cli: &str, id: &str, path: &Path) -> io::Result<Value> {
             let Some(who @ ("user" | "assistant")) = row["role"].as_str() else { continue };
             count += 1;
             let text = row["text"].as_str().unwrap_or("").trim();
+            if first_user && who == "user" {
+                first_user = false;
+                list_id = prompt_list_id(text).map(str::to_owned);
+            }
             preview = if text.is_empty() && row["images"].is_array() {
                 "Image attachment".into()
             } else {
@@ -271,7 +287,7 @@ fn summarize(cli: &str, id: &str, path: &Path) -> io::Result<Value> {
     })?;
     let status = if count > 0 { "available" } else { "empty" };
     let ms = modified.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-    let summary = json!({"sessionId":id, "preview":preview, "previewRole":role,
+    let summary = json!({"sessionId":id, "promptListId":list_id, "preview":preview, "previewRole":role,
         "model":model, "messageCount":count, "modifiedMs":ms, "transcriptStatus":status});
     if let Ok(mut map) = cache.lock() {
         if map.len() >= 512 { map.clear(); }
@@ -387,6 +403,30 @@ mod tests {
         fs::remove_file(path).unwrap();
         fs::remove_file(db_path).unwrap();
         fs::remove_dir(dir).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn history_recognizes_only_a_list_that_started_the_conversation() {
+        let root = scratch();
+        let path = root.join("run.jsonl");
+        let question = |text: &str| json!({"type":"event_msg","payload":{
+            "type":"user_message","message":text
+        }});
+        let task = question("MQ-cb2bc41d-1-1 · Task 1 of 7\nPrivate task body");
+        let answer = json!({"type":"response_item","payload":{
+            "type":"message","role":"assistant","content":"Finished"
+        }});
+        fs::write(&path, format!("{task}\n{answer}\n")).unwrap();
+        let row = summarize("codex",ID,&path).unwrap();
+        assert_eq!(row["promptListId"], "cb2bc41d");
+        assert_eq!(row["preview"], "Finished");
+        assert!(!row.to_string().contains("Private task body"));
+        fs::write(&path, format!("{}\n{task}\n{answer}\n",question("Ordinary chat"))).unwrap();
+        assert!(summarize("codex",ID,&path).unwrap()["promptListId"].is_null());
+        assert_eq!(prompt_list_id("MQ-01234567-3-15 · Task 3 of 7 · Follow-up"),Some("01234567"));
+        assert_eq!(prompt_list_id("Explain MQ-cb2bc41d-1-1 · Task 1 of 7"),None);
+        fs::remove_file(path).unwrap();
         fs::remove_dir(root).unwrap();
     }
 

@@ -8,7 +8,8 @@ import { readSessionsIndex } from "./sessions-index";
 import { historyPath, includesProject, type HistoryRow, type HistoryScope, type HistorySource, type HistorySummary } from "./session-history";
 import { toWslPath } from "./terminal-config";
 import { getCachedDistro } from "./wsl-cache";
-import type { PaneLeaf } from "../types";
+import type { PaneLeaf, ProjectSession } from "../types";
+import { automaticSessionTitle } from "./session-title";
 
 export function historyLocation(source: HistorySource, cwd: string) {
   return source.backend === "wsl" ? toWslPath(cwd) : cwd;
@@ -33,9 +34,8 @@ export function openHistoryRows() {
 
 /** All is scoped to the current host and its known MADE projects. Never
  * contact another server or query external history just by opening History. */
-export async function readHistory(
-  source: HistorySource, scope: HistoryScope, external: boolean, active: () => boolean,
-  publish: (rows: HistoryRow[]) => void,
+export function historyCatalog(
+  source: HistorySource, scope: HistoryScope, registry: Record<string, ProjectSession[]>,
 ) {
   const store = useAppStore.getState();
   const normalize = (cwd: string) => historyPath(historyLocation(source, cwd), source.backend);
@@ -65,7 +65,7 @@ export async function readHistory(
   const verified = new Map<string, HistoryRow>();
   const names = new Map<string, string>();
   const group = (dir: string) => dir.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || dir;
-  for (const [dir, sessions] of Object.entries(store.projectSessions)) {
+  for (const [dir, sessions] of Object.entries(registry)) {
     for (const row of sessions) {
       if (!isAiCli(row.type) || row.archived || row.ticket) continue;
       const path = row.cwd || dir;
@@ -80,7 +80,16 @@ export async function readHistory(
         group: group(cwd), modifiedMs: row.createdAt, external: false });
     }
   }
-  const rows = external ? new Map<string, HistoryRow>() : verified;
+  return { paths, verified, names, group };
+}
+
+export async function readHistory(
+  source: HistorySource, catalog: ReturnType<typeof historyCatalog>, external: boolean,
+  active: () => boolean, publish: (rows: HistoryRow[]) => void,
+) {
+  const { paths, verified, names, group } = catalog;
+  // Metadata belongs to this read, never to the live registry projection.
+  const rows = external ? new Map<string, HistoryRow>() : new Map(verified);
   const post = () => { if (active()) publish(Array.from(rows.values())); };
   post();
   const targets = Array.from(paths.values()).flatMap(cwd => AI_CLIS.map(cli => ({ cli, cwd })));
@@ -97,7 +106,8 @@ export async function readHistory(
         if (verified.has(key)) continue;
         rows.set(key, {
           key, cli, cwd, group: group(cwd), id: entry.sessionId, external: true,
-          title: names.get(key) || entry.customTitle || entry.summary || entry.firstPrompt || "",
+          title: names.get(key) || entry.customTitle || automaticSessionTitle(entry.summary || entry.firstPrompt || ""),
+          customTitle: !!(names.get(key) || entry.customTitle),
           modifiedMs: entry.updatedMs || Date.parse(entry.modified) || undefined,
           preview: entry.firstPrompt, previewRole: "user", messageCount: entry.messageCount || null,
         });

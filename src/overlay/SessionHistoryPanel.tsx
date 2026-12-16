@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { LuArrowDown, LuArrowUp, LuCheck, LuChevronDown, LuChevronRight, LuFilter,
   LuFolder, LuPencil, LuPlus, LuRefreshCw, LuSearch, LuServer, LuTrash2, LuX } from "react-icons/lu";
@@ -25,6 +25,27 @@ export function SessionHistoryPanel({ msg, registerEl, closeLocal }: {
   const ref = useCallback((el: HTMLElement | null) => registerEl(msg.id, el), [registerEl, msg.id]);
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
+  // A metadata batch can add preview lines or move newer sessions above the
+  // reader. Keep the same keyed row just below the sticky project heading.
+  const pinned = useRef<{ row: Element; offset: number } | null>(null);
+  const rememberPosition = useCallback(() => {
+    const el = list.current;
+    pinned.current = null;
+    if (!el || el.scrollTop <= 0) return;
+    const rect = el.getBoundingClientRect();
+    const header = el.querySelector<HTMLElement>(".sh-group")?.offsetHeight ?? 0;
+    const row = document.elementFromPoint(rect.left + rect.width / 2, rect.top + header + 2)?.closest(".sh-row");
+    if (row && el.contains(row)) pinned.current = { row, offset: row.getBoundingClientRect().top - rect.top };
+  }, []);
+  useLayoutEffect(() => {
+    const el = list.current;
+    const pin = pinned.current;
+    if (el && pin && el.contains(pin.row)) {
+      const delta = pin.row.getBoundingClientRect().top - el.getBoundingClientRect().top - pin.offset;
+      if (Math.abs(delta) >= 1) el.scrollTop += delta;
+    }
+    rememberPosition();
+  }, [p.rows, rememberPosition]);
   const [query, setQuery] = useState("");
   const [cli, setCli] = useState("");
   const [byName, setByName] = useState(false);
@@ -56,6 +77,7 @@ export function SessionHistoryPanel({ msg, registerEl, closeLocal }: {
   const reset = () => {
     setCurrent(undefined); setExpanded(undefined); setEdit(undefined); setRemove(undefined);
     setCollapsed(new Set());
+    pinned.current = null;
     if (list.current) list.current.scrollTop = 0;
   };
   useEffect(() => {
@@ -145,7 +167,7 @@ export function SessionHistoryPanel({ msg, registerEl, closeLocal }: {
             {pending ? "Resume session" : "Start fresh"}
           </button></div>
       </div>}
-      <div ref={list} className="sh-list" aria-busy={p.loading}>
+      <div ref={list} className="sh-list" onScroll={rememberPosition} aria-busy={p.loading}>
         {groups.map(([cwd, group]) => <div key={cwd}>
           <button className="sh-group" aria-expanded={!collapsed.has(cwd)} disabled={disabled} onClick={() => {
             const next = new Set(collapsed);

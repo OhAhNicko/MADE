@@ -1,4 +1,5 @@
-import { ownsSession } from "../lib/session-ownership";
+import { ownsSession } from "../lib/session-ownership.ts";
+import { automaticSessionTitle } from "../lib/session-title.ts";
 import type { StateCreator } from "zustand";
 import type { ProjectSession, TerminalType } from "../types";
 
@@ -162,18 +163,17 @@ export const createSessionSlice: StateCreator<
 
   updateProjectSessionAutoName: (projectPath, sessionId, name) => {
     const key = normalizePath(projectPath);
-    set((state) => {
-      const existing = state.projectSessions[key];
-      if (!existing) return state;
-      return {
-        projectSessions: {
-          ...state.projectSessions,
-          [key]: existing.map((s) =>
-            s.id === sessionId && !s.isRenamed ? { ...s, name } : s
-          ),
-        },
-      };
-    });
+    const existing = get().projectSessions[key];
+    const index = existing?.findIndex(row => row.id === sessionId) ?? -1;
+    const session = existing?.[index];
+    // Multiple panes poll independently. Skip even the persist write when
+    // this poll has no actual change to a session's displayed title.
+    if (!session || session.isRenamed) return;
+    const title = automaticSessionTitle(name);
+    if (session.name === title) return;
+    const updated = existing.slice();
+    updated[index] = { ...session, name: title };
+    set(state => ({ projectSessions: { ...state.projectSessions, [key]: updated } }));
   },
 
   /**

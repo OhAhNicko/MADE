@@ -1,18 +1,19 @@
 import { refreshPaneSession } from "../lib/session-probe";
 import { readSessionsIndex } from "../lib/sessions-index";
-import { useEffect, useId, useMemo, useRef, useState, type RefObject } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { useAppStore } from "../store";
 import { backendLabel, serverById } from "../lib/cli-availability";
 import { isTerminalActive } from "../lib/terminal-activity";
 import { sessionStillExists } from "../lib/session-exists";
 import { ownsSession, sessionBinding } from "../lib/session-ownership";
 import { sessionInUse } from "../lib/session-dedup";
-import { historyAction, type HistoryPayload, type HistoryRow, type HistoryScope, type HistorySource } from "../lib/session-history";
-import { focusExisting, historyBinding, historyLocation, launchHistoryPane, openHistoryRows, readHistory } from "../lib/session-history-index";
+import { historyAction, historyMembership, historyTitle, type HistoryPayload, type HistoryRow, type HistoryScope, type HistorySource } from "../lib/session-history";
+import { focusExisting, historyBinding, historyCatalog, historyLocation, launchHistoryPane, openHistoryRows, readHistory } from "../lib/session-history-index";
 import { useOverlayPopupAnchor } from "../native-term/useOverlayPopupAnchor";
 
 interface Props {
   source: HistorySource;
+  currentSessionId?: string;
   anchorRef: RefObject<HTMLElement | null>;
   onSwitch: (id?: string) => void;
   onClose: () => void;
@@ -20,12 +21,12 @@ interface Props {
 
 /** All actions resolve to a row from this open picker. The overlay never
  * supplies a path, launch flags or a session id to the PTY directly. */
-export default function ComposerHistory({ source, anchorRef, onSwitch, onClose }: Props) {
+export default function ComposerHistory({ source, currentSessionId, anchorRef, onSwitch, onClose }: Props) {
   const id = useId();
   const [scope, setScope] = useState<HistoryScope>("workspace");
   const [external, setExternal] = useState(false);
   const [refresh, setRefresh] = useState(0);
-  const [rows, setRows] = useState<HistoryRow[]>([]);
+  const [result, setResult] = useState<{ view: string; rows: HistoryRow[] }>();
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
@@ -39,23 +40,50 @@ export default function ComposerHistory({ source, anchorRef, onSwitch, onClose }
   const open = useMemo(() => openHistoryRows(), [tabs]);
   const { terminalId, cli, backend, serverId, cwd } = source;
   const target = historyBinding(source, cli, cwd);
+  const catalog = useMemo(() => historyCatalog({ terminalId, cli, backend, serverId, cwd }, scope, registry),
+    [terminalId, cli, backend, serverId, cwd, target, scope, registry, refresh]);
+  const membership = useMemo(() => historyMembership(catalog.verified, catalog.paths, external), [catalog, external]);
+  const view = JSON.stringify([terminalId, target, scope, external]);
+  const session = useRef(currentSessionId);
+  useLayoutEffect(() => {
+    session.current = currentSessionId;
+    setConfirm(undefined);
+  }, [currentSessionId, view]);
   useEffect(() => { refreshPaneSession(terminalId); }, [terminalId, refresh]);
   useEffect(() => {
     const current = ++generation.current;
     const active = () => current === generation.current;
-    setLoading(true);
-    setRows([]);
+    const refreshing = result?.view === view && !!result.rows.length;
+    let latest: HistoryRow[] | undefined;
+    if (!refreshing) setLoading(true);
     setNotice("");
-    setConfirm(undefined);
-    void readHistory({ terminalId, cli, backend, serverId, cwd }, scope, external, active, setRows)
-      .catch(() => { if (active()) setNotice("Couldn’t read this history. Try refreshing."); })
+    void readHistory({ terminalId, cli, backend, serverId, cwd }, catalog, external, active, rows => {
+      latest = rows;
+      // Stream the first load. For same-view refreshes replace the old
+      // complete snapshot only once, after the new previews are ready.
+      if (!refreshing && active()) setResult({ view, rows });
+    }).then(() => {
+      if (refreshing && active() && latest) setResult({ view, rows: latest });
+    }).catch(() => { if (active()) setNotice("Couldn’t read this history. Try refreshing."); })
       .finally(() => { if (active()) setLoading(false); });
     return () => { generation.current++; };
-  }, [terminalId, cli, backend, serverId, cwd, target, scope, external, refresh, registry]);
-  const listed = useMemo(() => rows.map(row => {
-    const hit = open.get(row.key);
-    return { ...row, open: !!hit, current: hit?.terminalId === terminalId };
-  }), [rows, open]);
+    // Registry titles are read below. Only membership changes require I/O.
+  }, [terminalId, cli, backend, serverId, cwd, view, membership, refresh]);
+  const listed = useMemo(() => {
+    if (!result || result.view !== view) return [];
+    return result.rows.flatMap(row => {
+      const registered = catalog.verified.get(row.key);
+      // Membership can change before the refreshed metadata arrives.
+      if (row.external !== external || catalog.verified.has(row.key) === external) return [];
+      const hit = open.get(row.key);
+      return [{ ...row, title: historyTitle(row, registered, catalog.names.get(row.key)),
+        open: !!hit, current: hit?.terminalId === terminalId }];
+    });
+  }, [result, view, catalog, external, open, terminalId]);
+
+  useLayoutEffect(() => {
+    if (confirm && confirm !== "new" && !listed.some(row => row.key === confirm)) setConfirm(undefined);
+  }, [confirm, listed]);
 
   async function pick(row: HistoryRow, confirmed: boolean) {
     if (checking.current || external !== row.external || (confirmed && confirm !== row.key)) return;
@@ -82,7 +110,8 @@ export default function ComposerHistory({ source, anchorRef, onSwitch, onClose }
         (await readSessionsIndex(historyLocation(source, row.cwd), backend, serverId, row.cli))
           .some(entry => entry.sessionId === row.id && !entry.isSidechain);
       const exists = listed && await sessionStillExists(row.cli, row.id, row.cwd, backend, serverId, "switch");
-      if (current !== generation.current || historyBinding(source, row.cli, row.cwd) !== binding) return;
+      if (current !== generation.current || session.current !== currentSessionId ||
+          historyBinding(source, row.cli, row.cwd) !== binding) return;
       if (!exists) {
         setNotice("This session is unavailable. Your current pane is unchanged.");
         return;
@@ -143,11 +172,9 @@ export default function ComposerHistory({ source, anchorRef, onSwitch, onClose }
       if (external) return;
       if (action === "rename" && typeof fields?.title === "string" && fields.title.trim()) {
         store.renameProjectSession(row.registryPath ?? row.cwd, row.id, fields.title.trim().slice(0, 150));
-        setRefresh(n => n + 1);
       }
       if (action === "remove" && !openHistoryRows().has(row.key)) {
         store.removeProjectSession(row.registryPath ?? row.cwd, row.id);
-        setRefresh(n => n + 1);
       }
     },
   });

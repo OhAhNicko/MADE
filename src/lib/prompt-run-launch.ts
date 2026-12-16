@@ -78,7 +78,7 @@ function open(args: PromptRunLaunch, reopen: boolean) {
   }
   parkPromptSpawn(terminalId, plan);
   store.addTerminal(terminalId, cli, path);
-  const tabId = store.addTabWithLayout("Prompt list · " + runId.slice(0, 8), path, leaf, undefined, {backend});
+  const tabId = store.addTabWithLayout("Prompt list " + runId.slice(0, 8), path, leaf, undefined, {backend});
   focus(tabId, terminalId);
   return { terminalId, forked: !!plan.forkArgs.length };
 }

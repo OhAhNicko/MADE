@@ -37,3 +37,11 @@ export function truncateSessionTitle(raw: string, max = SESSION_TITLE_MAX): stri
   const body = lastSpace > max * 0.66 ? cut.slice(0, lastSpace) : cut;
   return `${body.trimEnd()}…`;
 }
+
+/** Queue receipts end in a task number and attempt. Neither belongs in a
+ * conversation name. Apply only to generated titles, never a user's rename. */
+export function automaticSessionTitle(title: string, promptListId?: string | null): string {
+  const id = promptListId && /^[a-f0-9]{8}$/i.test(promptListId) ? promptListId
+    : /(?:^|\s)mq-([a-f0-9]{8})-\d+-\d+(?=$|\s|[.:,·…]|-task\b)/i.exec(title)?.[1];
+  return id ? "Prompt list " + id.toLowerCase() : title;
+}
